@@ -318,14 +318,20 @@ def code_problems(label: str, record: Any, published: set[str]) -> list[str]:
     return problems[:MAX_PROBLEMS_PER_DOCUMENT]
 
 
+def record_problems(validator: Any, records: list[tuple[str, Any]], published: set[str] | None) -> list[str]:
+    problems = []
+    for label, record in records:
+        problems.extend(document_problems(validator, label, record))
+        if published is not None:
+            problems.extend(code_problems(label, record, published))
+    return problems
+
+
 def validated(validator: Any, label: str, text: str, ndjson: bool,
               published: set[str] | None = None, *,
               expected_status: Literal['success', 'error'] | None = None) -> list[str]:
     records, problems = parsed_records(label, text, ndjson)
-    for record_label, record in records:
-        problems.extend(document_problems(validator, record_label, record))
-        if published is not None:
-            problems.extend(code_problems(record_label, record, published))
+    problems.extend(record_problems(validator, records, published))
     if expected_status is not None and not problems and records:
         record_label, record = records[-1]
         if ndjson:
@@ -347,19 +353,39 @@ def validated(validator: Any, label: str, text: str, ndjson: bool,
     return problems
 
 
-def output_example_paths(root: Path) -> list[Path]:
-    documents = root / 'examples' / 'documents'
-    return sorted([*documents.glob('output-*.json'), *documents.glob('output-*.ndjson')])
+def is_output_identity(value: object) -> bool:
+    return isinstance(value, str) and value.startswith('packetcraftr.output/')
 
 
-def example_problems(root: Path, validator: Any, published: set[str]) -> list[str]:
-    paths = output_example_paths(root)
-    problems = [] if paths else [f'{root / "examples/documents"}: no output examples found']
-    for path in paths:
-        text = path.read_bytes().decode('utf-8')
-        problems.extend(validated(validator, str(path.relative_to(root)), text,
-                                  path.suffix == '.ndjson', published))
-    return problems
+def read_examples(root: Path, registered: set[str], validator: Any,
+                  published: set[str]) -> tuple[dict[str, list[Any]], list[str]]:
+    directory = root / 'examples/documents'
+    candidates = registered | {p.relative_to(root).as_posix() for p in directory.glob('*')
+                               if p.suffix in ('.json', '.ndjson')}
+    examples: dict[str, list[Any]] = {}
+    problems: list[str] = []
+    for relative in sorted(candidates):
+        path = root / relative
+        if not path.is_file():
+            continue
+        ndjson = path.suffix == '.ndjson'
+        if relative in registered or ndjson or path.name.startswith('output-'):
+            records, errors = parsed_records(relative, path.read_bytes().decode('utf-8'), ndjson)
+            problems.extend(errors)
+        else:
+            try:
+                candidate = read_json(path)
+            except ValueError:
+                # The input-document checker reports malformed JSON without an output designation.
+                continue
+            if not isinstance(candidate, dict) or not is_output_identity(candidate.get('schema')):
+                continue
+            records = [(relative, candidate)]
+        problems.extend(record_problems(validator, records, published))
+        examples[relative] = [record for _, record in records]
+    if not examples:
+        problems.append(f'{directory}: no output examples found')
+    return examples, problems
 
 
 def runtime_problems(binary: Path, root: Path, validator: Any, published: set[str],
@@ -477,33 +503,18 @@ def _source_types(sources: dict[Path, str]) -> tuple[set[str], set[str]]:
     return declared, streams
 
 
-def registry_problems(root: Path, schema: RegistrySchema, jsonschema: Any, published: set[str],
+def registry_problems(root: Path, schema: RegistrySchema, validator: Any, published: set[str],
                       sources: dict[Path, str]) -> list[str]:
     """The contract registry must agree with the schema, sources, and examples."""
-    problems: list[str] = []
     sources = {path: text for path, text in sources.items() if path.is_relative_to(CLI_SRC)}
     declared, streams = _source_types(sources)
     rows = read_registry('\n'.join(sources.values()))
+    examples, problems = read_examples(root, {row.example for row in rows}, validator, published)
     if not rows:
-        return [f'{REGISTRY}: no PublishedType rows found']
+        problems.append(f'{REGISTRY}: no PublishedType rows found')
+        return problems
     definitions = schema.definitions
-    examples: dict[str, list[Any]] = {}
-    output_examples = set(output_example_paths(root))
-
-    def example_records(relative: str) -> list[Any]:
-        if relative not in examples:
-            path = root / relative
-            if not path.is_file():
-                examples[relative] = []
-            else:
-                text = path.read_text(encoding='utf-8')
-                records, parse_problems = parsed_records(relative, text, path.suffix == '.ndjson')
-                examples[relative] = [record for _, record in records]
-                if path not in output_examples:
-                    problems.extend(parse_problems)
-                    for label, record in records:
-                        problems.extend(code_problems(label, record, published))
-        return examples[relative]
+    validator_type = load_jsonschema().Draft202012Validator
 
     claimed: dict[str, set[str]] = {}
     seen: set[tuple[str, str]] = set()
@@ -528,18 +539,18 @@ def registry_problems(root: Path, schema: RegistrySchema, jsonschema: Any, publi
                 problems.append(f'{label}: rust type {rust_type} is not defined')
             if 'output' not in rust_type.split('::'):
                 problems.append(f'{label}: rust type {rust_type} is outside an output module')
-        if not (root / row.example).is_file():
+        if row.example not in examples:
             problems.append(f'{label}: example {row.example} does not exist')
             continue
         modes = sorted(schema.modes.get(row.definition, {}).get(row.command, ()))
         if not modes:
             problems.append(f'{label}: no success branch for this command')
             continue
-        validator = jsonschema.Draft202012Validator(
+        payload_validator = validator_type(
             {'$ref': f'#/$defs/{row.definition}', '$defs': definitions})
         if not any(isinstance(record, dict) and record.get('status') == 'success'
                    and record.get('command') == row.command and record.get('mode') in modes
-                   and validator.is_valid(record) for record in example_records(row.example)):
+                   and payload_validator.is_valid(record) for record in examples[row.example]):
             problems.append(f'{label}: {row.example} has no successful {"/".join(modes)} '
                             f'record for {row.command!r} matching {row.definition}')
 
@@ -568,10 +579,9 @@ def check(root: Path, binary: Path | None = None) -> list[str]:
     sources = production_sources(root)
     published = published_codes(sources.values())
     try:
-        problems.extend(registry_problems(root, schema_set.registry, load_jsonschema(), published, sources))
+        problems.extend(registry_problems(root, schema_set.registry, schema_set.validator, published, sources))
     except CheckError as error:
         raise CheckError(f'{identity.schema_path}: {error}') from error
-    problems.extend(example_problems(root, schema_set.validator, published))
     if binary is not None:
         problems.extend(runtime_problems(binary, root, schema_set.validator, published))
     return problems

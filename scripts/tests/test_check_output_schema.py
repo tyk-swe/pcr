@@ -105,11 +105,13 @@ class DocumentValidationTests(unittest.TestCase):
             documents.mkdir(parents=True)
             (documents / 'output-good.json').write_text(json.dumps(VALID))
             (documents / 'packet-ignored.json').write_text('{}')
-            (documents / 'output-stream.ndjson').write_text(
+            (documents / 'legacy.json').write_text(json.dumps(dict(VALID, status='bogus')))
+            (documents / 'stream.ndjson').write_text(
                 json.dumps(VALID) + '\n' + json.dumps(dict(VALID, status='bogus')) + '\n')
-            problems = checker.example_problems(Path(directory), self.validator, set())
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn('output-stream.ndjson:2', problems[0])
+            _, problems = checker.read_examples(Path(directory), {'examples/documents/output-good.json'}, self.validator, set())
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any('legacy.json' in p for p in problems))
+        self.assertTrue(any('stream.ndjson:2' in p for p in problems))
 
     def test_ndjson_keeps_unicode_line_separators_inside_strings(self):
         document = dict(VALID, label='first\u0085second\u2028third\u2029fourth')
@@ -361,9 +363,9 @@ class RegistryTests(unittest.TestCase):
                 'impl StreamRecord for Complete {\n'
                 '    fn event_name(&self) -> &\'static str { "complete" }\n}\n',
             'examples/documents/output-build-success.json':
-                json.dumps({'command': 'build', 'mode': 'aggregate', 'status': 'success'}),
+                json.dumps(dict(VALID, command='build', mode='aggregate')),
             'examples/documents/output-build-complete.json':
-                json.dumps({'command': 'build', 'mode': 'stream', 'event': 'complete', 'status': 'success'}),
+                json.dumps(dict(VALID, command='build', mode='stream', event='complete')),
         }
         for relative, text in files.items():
             path = root / relative
@@ -375,7 +377,7 @@ class RegistryTests(unittest.TestCase):
         root = self.workspace(REGISTRY_SOURCE)
         sources = production_sources(root)
         self.assertEqual(
-            checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), sources),
+            checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), sources),
             [],
         )
 
@@ -399,7 +401,7 @@ class RegistryTests(unittest.TestCase):
                                      ('read', 'aggregate', True)]:
             with self.subTest(command=command, mode=mode):
                 path.write_text(json.dumps({'command': command, 'mode': mode, 'status': 'success'}))
-                problems = checker.registry_problems(root, schema, checker.load_jsonschema(), set(), sources)
+                problems = checker.registry_problems(root, schema, checker.load_validator({}), set(), sources)
                 self.assertEqual(problems, [] if valid else [
                     f'{checker.REGISTRY}: buildSuccess/read: {relative} has no successful aggregate '
                     "record for 'read' matching buildSuccess",
@@ -407,7 +409,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_non_string_command_and_event_declarations_are_diagnosed(self):
         root = self.workspace(REGISTRY_SOURCE)
-        jsonschema = checker.load_jsonschema()
+        validator = checker.load_validator({})
         sources = production_sources(root)
         for definition, field, declaration in (
             ('buildSuccess', 'command', {'const': {}}),
@@ -416,19 +418,22 @@ class RegistryTests(unittest.TestCase):
             schema = deepcopy(REGISTRY_SCHEMA)
             schema.definitions[definition]['properties'][field] = declaration
             with self.subTest(field=field), self.assertRaisesRegex(checker.CheckError, field):
-                checker.registry_problems(root, schema, jsonschema, set(), sources)
+                checker.registry_problems(root, schema, validator, set(), sources)
 
     def test_registered_examples_outside_output_glob_require_published_codes(self):
         relative = 'examples/documents/build.json'
         root = self.workspace(REGISTRY_SOURCE.replace('examples/documents/output-build-success.json', relative))
         (root / relative).write_text(json.dumps({
-            'command': 'build', 'mode': 'aggregate', 'status': 'success', 'result': {'code': 'cli.unpublished'},
+            'schema': 'packetcraftr.packet/v1', 'command': 'build', 'mode': 'aggregate',
+            'status': 'success', 'result': {'code': 'cli.unpublished'},
         }))
         sources = production_sources(root)
-        self.assertEqual(
-            checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), sources),
-            [f"{relative}: /result/code: unpublished code 'cli.unpublished'"],
-        )
+        problems = checker.registry_problems(
+            root, REGISTRY_SCHEMA, checker.load_validator(SCHEMA), set(), sources)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any(problem.startswith(f'{relative}: /schema:') and IDENTITY.identifier in problem
+                            for problem in problems), problems)
+        self.assertIn(f"{relative}: /result/code: unpublished code 'cli.unpublished'", problems)
 
     def test_registry_ignores_comments_and_test_only_records(self):
         root = self.workspace(REGISTRY_SOURCE + '\n/*\n' + REGISTRY_SOURCE + '\n*/\n')
@@ -450,12 +455,12 @@ impl StreamRecord for CommentedRecord {
 ''')
         sources = production_sources(root)
         self.assertEqual(
-            checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), sources),
+            checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), sources),
             [],
         )
         output.write_text(source.replace('pub struct Report {}', '/* pub struct Report {} */'))
         sources = production_sources(root)
-        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), sources)
+        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), sources)
         self.assertEqual(len(problems), 1)
         self.assertIn('rust type crate::output::build::Report is not defined', problems[0])
 
@@ -484,7 +489,7 @@ impl crate::output::stream::StreamRecord for Complete {
         child.parent.mkdir(parents=True, exist_ok=True)
         child.write_text('pub struct Report;\n')
         problems = checker.registry_problems(
-            root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), production_sources(root))
+            root, REGISTRY_SCHEMA, checker.load_validator({}), set(), production_sources(root))
         self.assertEqual(problems, [
             f'{checker.REGISTRY}: buildSuccess/build: rust type crate::output::build::Report is not defined',
         ])
@@ -495,20 +500,20 @@ impl crate::output::stream::StreamRecord for Complete {
                     'crate::output::build::Report', f'crate::output::build::{owner}::Report'))
                 self.assertEqual(
                     checker.registry_problems(
-                        root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), production_sources(root)),
+                        root, REGISTRY_SCHEMA, checker.load_validator({}), set(), production_sources(root)),
                     [],
                 )
 
     def test_reports_unused_schema_definitions(self):
         root = self.workspace(REGISTRY_SOURCE.replace('buildSuccess"', 'goneSuccess"'))
-        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), production_sources(root))
+        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), production_sources(root))
         self.assertTrue(any('no such schema definition' in problem for problem in problems))
         self.assertTrue(any('buildSuccess claims' in problem for problem in problems))
 
     def test_unregistered_stream_type_is_reported(self):
         source = REGISTRY_SOURCE.replace('"crate::output::build::PacketEvent", ', '')
         root = self.workspace(source)
-        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), production_sources(root))
+        problems = checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), production_sources(root))
         self.assertTrue(any('PacketEvent' in problem for problem in problems))
 
     def registered_at(self, module):
@@ -518,7 +523,7 @@ impl crate::output::stream::StreamRecord for Complete {
         path = root / checker.CLI_SRC / f'{relative}.rs'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('pub struct Report {}\n')
-        return checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_jsonschema(), set(), production_sources(root))
+        return checker.registry_problems(root, REGISTRY_SCHEMA, checker.load_validator({}), set(), production_sources(root))
 
     def test_published_type_in_a_command_output_module_passes(self):
         self.assertEqual(self.registered_at('crate::commands::packet::build::output'), [])

@@ -89,7 +89,7 @@ def check_documents(root: Path = ROOT) -> list[str]:
                 if shown.as_posix() not in SCHEMA_OPTIONAL_DOCUMENTS:
                     problems.append(f"{shown}: expected a top-level 'schema' string")
                 continue
-            if identity.startswith("packetcraftr.output/"):
+            if check_output_schema.is_output_identity(identity):
                 continue
             schema = schema_path(root, identity)
             if schema is None:

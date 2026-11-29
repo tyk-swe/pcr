@@ -17,6 +17,11 @@ pub enum Error {
         field: &'static str,
         message: String,
     },
+    #[error("conflicting sources for variant {variant_index} attempt {attempt_seq}")]
+    ConflictingReception {
+        variant_index: u16,
+        attempt_seq: u32,
+    },
     #[error("differential timeout {value:?} is invalid; maximum is {maximum:?}")]
     InvalidTimeout { value: Duration, maximum: Duration },
     #[error(
@@ -62,6 +67,11 @@ impl Classified for Error {
                 crate::code::CliDifferentialLimit,
                 Kind::Usage,
                 Some("use finite non-zero repeats, payload length, timeout, and duration limits"),
+            ),
+            Self::ConflictingReception { .. } => Classification::new(
+                packetcraftr_core::error::Code::CliError,
+                Kind::Usage,
+                Some("inspect the source log for inconsistent observations of this attempt"),
             ),
             Self::DurationLimit { .. } => Classification::new(
                 crate::code::PolicyDifferentialResourceLimit,

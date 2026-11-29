@@ -351,12 +351,9 @@ pub fn nat_mapping(
             .insert(key, record.source)
             .is_some_and(|source| source != record.source)
         {
-            return Err(super::Error::InvalidRequest {
-                field: "receptions",
-                message: format!(
-                    "conflicting sources for variant {} attempt {}",
-                    record.variant_index, record.attempt_seq
-                ),
+            return Err(super::Error::ConflictingReception {
+                variant_index: record.variant_index,
+                attempt_seq: record.attempt_seq,
             });
         }
     }

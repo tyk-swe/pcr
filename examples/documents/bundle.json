@@ -6,15 +6,15 @@
     "label": "lab-segment",
     "digest": "127aea6817ee857b095337f87234f805872775e20578adfa3a63a90ceced317f"
   },
-  "inputs_digest": "3393aa96d223c4c8d440022fab57c310cb6c1c3bfb7c6fd699b68350d4892ffd",
+  "inputs_digest": "bf4c7278466f57a3df0e00815636776eeb457674956e93449792d30783c6adae",
   "sources": [
     {
       "path": "examples/documents/output-scan-success.json",
-      "sha256": "8e3ba3b94db5eafa047d1f63275703f0ed217f9979f2585e230e208ceb88b3aa"
+      "sha256": "9152361d3723fcf3108ac047ec47a5426526a2cc3032aa6c27c81da3f840d9c2"
     },
     {
       "path": "examples/documents/output-differential-success.json",
-      "sha256": "9bea1a1fefbb9a3b63a654b6f67342f081ea85275d16547f4b92320bdc087a72"
+      "sha256": "e9ea53f61653462a41f5e89f0aa4e78371306cea0d18323d1d852f3dc1526a90"
     }
   ],
   "report": {
@@ -82,11 +82,11 @@
     "sources": [
       {
         "path": "examples/documents/output-scan-success.json",
-        "sha256": "8e3ba3b94db5eafa047d1f63275703f0ed217f9979f2585e230e208ceb88b3aa"
+        "sha256": "9152361d3723fcf3108ac047ec47a5426526a2cc3032aa6c27c81da3f840d9c2"
       },
       {
         "path": "examples/documents/output-differential-success.json",
-        "sha256": "9bea1a1fefbb9a3b63a654b6f67342f081ea85275d16547f4b92320bdc087a72"
+        "sha256": "e9ea53f61653462a41f5e89f0aa4e78371306cea0d18323d1d852f3dc1526a90"
       }
     ]
   }

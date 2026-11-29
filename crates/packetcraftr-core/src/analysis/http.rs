@@ -6,7 +6,7 @@
 use super::{
     FrameRecord, ScopedFlowKey, Summary as RunSummary,
     application::{self, Error, Limits, Retained, TcpStreamFilter},
-    provenance::{Accumulator, SourceSet},
+    provenance::{Accumulator, SourceFrame, SourceSet},
     scope::Definition,
     session::{self, CollectorNeeds},
 };
@@ -15,7 +15,10 @@ use crate::protocol::application::http::{self, Body, BodyDecoder, Head, Header};
 use bytes::Bytes;
 use memchr::memchr;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +47,7 @@ pub struct Message {
     pub body_bytes: u64,
     pub trailers: Vec<Header>,
     pub error: Option<http::Error>,
+    pub response_order_uncertain: bool,
     pub sources: SourceSet,
 }
 pub type Issue = application::StreamIssue<Status>;
@@ -65,7 +69,7 @@ pub struct Summary {
 struct Pending {
     index: u64,
     method: String,
-    first_frame: u64,
+    first_source: SourceFrame,
 }
 struct Live {
     index: u64,
@@ -74,6 +78,7 @@ struct Live {
     body: Option<BodyDecoder>,
     framing: Option<Body>,
     request: Option<u64>,
+    response_order_uncertain: bool,
     sources: Accumulator,
 }
 impl Live {
@@ -111,12 +116,12 @@ impl Direction {
         self.waiting_response().is_some()
     }
 
-    fn waiting_response(&self) -> Option<(u64, u16)> {
+    fn waiting_response(&self) -> Option<(SourceFrame, u16)> {
         let live = self.live.as_ref()?;
         if live.body.is_some() {
             return None;
         }
-        Some((live.sources.first()?.number, live.head.as_ref()?.status()?))
+        Some((*live.sources.first()?, live.head.as_ref()?.status()?))
     }
 
     fn buffered(&self) -> usize {
@@ -452,6 +457,7 @@ impl Collector {
                     body: None,
                     framing: None,
                     request: None,
+                    response_order_uncertain: false,
                     sources: Accumulator::new(&chunk.sources)?,
                 });
             }
@@ -506,20 +512,21 @@ impl Collector {
             };
             let mut wake_peer = false;
             if let Some(method) = head.method() {
-                let first_frame = live.sources.first().expect("message has sources").number;
+                let first_source = *live.sources.first().expect("message has sources");
                 self.requests
                     .entry((connection, flow.clone()))
                     .or_default()
                     .push_back(Pending {
                         index: live.index,
                         method: method.to_owned(),
-                        first_frame,
+                        first_source,
                     });
                 wake_peer = !ending
                     && self.directions.get(&flow.reverse()).is_some_and(|peer| {
                         (peer.stream, peer.generation) == connection
-                            && peer.waiting_response().is_some_and(|(frame, status)| {
-                                first_frame < frame || can_frame_unpaired(status)
+                            && peer.waiting_response().is_some_and(|(source, status)| {
+                                request_order(first_source, source) != RequestOrder::After
+                                    || can_frame_unpaired(status)
                             })
                     });
             }
@@ -546,13 +553,15 @@ impl Collector {
         let method = match head.status() {
             Some(status) => {
                 let key = (connection, flow.reverse());
-                let first_frame = live.sources.first().expect("message has sources").number;
-                match self.requests.get_mut(&key) {
-                    Some(queue)
-                        if queue
-                            .front()
-                            .is_some_and(|request| request.first_frame < first_frame) =>
-                    {
+                let source = *live.sources.first().expect("message has sources");
+                let queue = self.requests.get_mut(&key);
+                let order = queue
+                    .as_deref()
+                    .and_then(VecDeque::front)
+                    .map(|request| request_order(request.first_source, source));
+                match order {
+                    Some(RequestOrder::Before) => {
+                        let queue = queue.expect("ordering a pending request requires a queue");
                         let request = queue.front().expect("front request exists");
                         live.request = Some(request.index);
                         if status >= 200 || status == 101 {
@@ -564,6 +573,10 @@ impl Collector {
                         } else {
                             Some(request.method.clone())
                         }
+                    }
+                    Some(RequestOrder::Ambiguous) => {
+                        live.response_order_uncertain = true;
+                        return Ok(());
                     }
                     None if !ending && status != 101 => return Ok(()),
                     _ if !can_frame_unpaired(status) => return Ok(()),
@@ -770,6 +783,7 @@ impl Collector {
             body_bytes,
             trailers,
             error,
+            response_order_uncertain: live.response_order_uncertain,
             sources: live.sources.freeze()?,
         })));
         Ok(())
@@ -777,6 +791,22 @@ impl Collector {
 }
 
 session::application_collector!();
+
+#[derive(PartialEq, Eq)]
+enum RequestOrder {
+    Before,
+    After,
+    Ambiguous,
+}
+
+fn request_order(request: SourceFrame, response: SourceFrame) -> RequestOrder {
+    match request.timestamp.cmp(&response.timestamp) {
+        Ordering::Less => RequestOrder::Before,
+        Ordering::Equal if request.number < response.number => RequestOrder::Before,
+        Ordering::Greater if request.number > response.number => RequestOrder::After,
+        Ordering::Equal | Ordering::Greater => RequestOrder::Ambiguous,
+    }
+}
 
 fn can_frame_unpaired(status: u16) -> bool {
     matches!(status, 100..=199 | 204 | 304)

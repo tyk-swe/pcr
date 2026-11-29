@@ -8,6 +8,12 @@ use packetcraftr_core::error::Kind;
 use super::{effective_method, validate_list_options, validate_stdin_consumers};
 use crate::commands::network::scan::arguments::Discovery;
 
+#[derive(clap::Parser)]
+struct Scan {
+    #[command(flatten)]
+    options: super::Args,
+}
+
 fn assert_usage_error(error: crate::errors::CliError) {
     assert_eq!(error.exit_code(), 2);
     assert_eq!(error.classification.kind, Kind::Usage);
@@ -99,11 +105,6 @@ fn list_rejects_live_discovery_options() {
 #[test]
 fn approval_depends_on_selected_curated_document_bytes() {
     use clap::Parser as _;
-    #[derive(clap::Parser)]
-    struct Scan {
-        #[command(flatten)]
-        options: super::Args,
-    }
     let invocation = invocation();
     let plan = |document: &[u8], curated: bool| {
         let mut args = vec![
@@ -120,7 +121,6 @@ fn approval_depends_on_selected_curated_document_bytes() {
         }
         let options = Scan::try_parse_from(args).unwrap().options;
         match super::prepare(&invocation, options, document).unwrap() {
-            super::Planned::List(request) => request.plan.unwrap().digest,
             super::Planned::PlanOnly(summary) => summary.digest,
             _ => panic!("expected an offline plan"),
         }
@@ -129,6 +129,75 @@ fn approval_depends_on_selected_curated_document_bytes() {
     let changed = [original, b" "].concat();
     assert_ne!(plan(original, true), plan(&changed, true));
     assert_eq!(plan(original, false), plan(&changed, false));
+}
+
+#[test]
+fn plan_only_applies_scan_request_validation() {
+    use clap::Parser as _;
+
+    let profiles = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(profiles.path(), b"invalid profile document").unwrap();
+    for (flags, expected) in [
+        (vec![], "require at least one destination port"),
+        (vec!["--ports", "443", "--attempts", "0"], "attempts"),
+        (
+            vec!["--connect", "--ports", "80,443", "--max-probes", "1"],
+            "exceeds max_probes=1",
+        ),
+        (
+            vec![
+                "--transport",
+                "udp",
+                "--ports",
+                "53",
+                "--udp-profiles",
+                profiles.path().to_str().unwrap(),
+            ],
+            "profile",
+        ),
+    ] {
+        let args = ["scan", "192.0.2.1", "--plan-only"]
+            .into_iter()
+            .chain(flags);
+        let options = Scan::try_parse_from(args).unwrap().options;
+        let Err(error) = super::prepare(
+            &invocation(),
+            options,
+            packetcraftr::scan::profile::curated::DOCUMENT,
+        ) else {
+            panic!("expected a rejected scan plan");
+        };
+        assert!(error.message.contains(expected), "{error:?}");
+    }
+}
+
+#[test]
+fn plan_only_counts_neighbor_attempts() {
+    use clap::Parser as _;
+
+    let options = Scan::try_parse_from([
+        "scan",
+        "192.0.2.1",
+        "192.0.2.2",
+        "--plan-only",
+        "--discovery",
+        "only",
+        "--discovery-probes",
+        "neighbor",
+        "--attempts",
+        "2",
+    ])
+    .unwrap()
+    .options;
+    let super::Planned::PlanOnly(summary) = super::prepare(
+        &invocation(),
+        options,
+        packetcraftr::scan::profile::curated::DOCUMENT,
+    )
+    .unwrap() else {
+        panic!("expected an offline plan");
+    };
+    assert_eq!(summary.packets, 4);
 }
 
 fn invocation() -> crate::invocation::Invocation {

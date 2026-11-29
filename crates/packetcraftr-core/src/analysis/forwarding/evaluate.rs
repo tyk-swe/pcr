@@ -263,7 +263,11 @@ pub fn verify_with_limits(
         summary,
         matches,
         violations: sink.items,
-        violated_checks: sink.counts.into_values().collect(),
+        violated_checks: sink
+            .counts
+            .into_iter()
+            .map(|(check, count)| super::ViolatedCheck { check, count })
+            .collect(),
         unmatched,
         unkeyed,
         ambiguous,
@@ -394,7 +398,7 @@ impl From<Evaluation<'_>> for CheckEvaluation {
 }
 
 struct ViolationSink {
-    counts: BTreeMap<(CheckKind, String), super::ViolatedCheck>,
+    counts: BTreeMap<Check, usize>,
     items: Vec<Violation>,
     omitted: u64,
     budget: DetailBudget,
@@ -413,13 +417,7 @@ impl ViolationSink {
             Outcome::Violated => {
                 summary.checks_evaluated += 1;
                 summary.checks_violated += 1;
-                self.counts
-                    .entry((evaluation.check.kind, evaluation.check.field.to_owned()))
-                    .or_insert_with(|| super::ViolatedCheck {
-                        check: evaluation.check.into(),
-                        count: 0,
-                    })
-                    .count += 1;
+                *self.counts.entry(evaluation.check.into()).or_default() += 1;
                 push_bounded(
                     &mut self.items,
                     &mut self.omitted,
@@ -651,5 +649,53 @@ fn verdict(sides: &Sided<SideSummary>, summary: &Summary) -> Verdict {
         Verdict::Inconclusive
     } else {
         Verdict::Pass
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Options, run};
+    use crate::capture_file::Reader;
+
+    #[test]
+    fn distinct_expected_values_have_separate_violation_counts() {
+        let registry = crate::protocol::builtin::registry();
+        let rules = Rules::compile(
+            &["udp.destination_port".into()],
+            &[],
+            &[
+                "udp.destination_port=1".into(),
+                "udp.destination_port=2".into(),
+            ],
+            &registry,
+            1024,
+        )
+        .unwrap();
+        let bytes = include_bytes!("../../../../../examples/captures/dns-response.pcap");
+        let mut reader = Reader::with_limits(bytes.as_slice(), Default::default()).unwrap();
+        let mut collector = super::super::Collector::new(&rules, Side::Egress, 4096);
+        let summary = run(&mut reader, registry, &Options::default(), |record| {
+            collector.observe(&record).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let report = verify(
+            &rules,
+            SideInput::default(),
+            SideInput {
+                frames_read: summary.frames_read,
+                observations: collector.into_observations(),
+            },
+            0,
+            None,
+        )
+        .unwrap();
+        let counts: Vec<_> = report
+            .violated_checks
+            .iter()
+            .map(|violation| (violation.check.value.as_deref(), violation.count))
+            .collect();
+        assert_eq!(counts, [(Some("1"), 1), (Some("2"), 1)]);
     }
 }

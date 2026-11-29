@@ -10,6 +10,7 @@ use clap::ArgMatches;
 use packetcraftr_core::error::Kind;
 
 use super::{CommandExit, Generate, Spec};
+use crate::command_options::Bounded;
 use crate::errors::{CANCELLED_EXIT_CODE, CliError};
 use crate::invocation::{Invocation, StreamEncoder};
 use crate::output;
@@ -39,7 +40,7 @@ impl Launch<'_> {
         let invocation = crate::invocation::Invocation::new(
             self.format,
             StreamEncoder::unattributed(std::io::stdout()),
-            None,
+            arguments.run_time().map(Bounded::max_duration),
             crate::cancellation::signal().clone(),
             None,
         );

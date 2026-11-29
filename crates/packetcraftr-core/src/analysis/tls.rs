@@ -17,9 +17,9 @@
 //!   │                             in flight                               │
 //!   └──┬────────────┬─────────────┬────────────┬────────────┬─────────────┘
 //!      │            │             │            │            │
-//!      │ ServerHello│ HelloRetry  │ fatal      │ unparsable │ Gap/Evicted,
+//!      │ both hellos│ HelloRetry  │ fatal      │ unparsable │ Gap/Evicted,
 //!      │ (not HRR)  │ then FIN/RST│ alert      │ or buffer  │ ceiling, or
-//!      │            │             │            │ ceiling    │ SH with no CH
+//!      │            │             │            │ ceiling    │ terminal SH only
 //!      ▼            ▼             ▼            ▼            ▼
 //!   complete      retry         alert      malformed       gap
 //!
@@ -63,6 +63,7 @@ const REASON_FLOW_EVICTED: &str = "the TCP flow was evicted before the handshake
 const REASON_SESSION_LIMIT: &str = "the session table reached its ceiling";
 const REASON_AGGREGATE_LIMIT: &str = "the aggregate handshake buffer reached its ceiling";
 const REASON_TRUNCATED: &str = "the capture ended while the handshake was in flight";
+const REASON_NO_CLIENT_HELLO: &str = "no ClientHello observed";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SessionEvent {
@@ -249,13 +250,15 @@ impl Collector {
             check()?;
             let mut events = Vec::new();
             let number = self.last_frame(&key);
-            self.retire(
-                &key,
-                Status::Truncated,
-                Some(REASON_TRUNCATED.to_owned()),
-                number,
-                &mut events,
-            );
+            let (status, reason) = if self
+                .live_mut(&key)
+                .is_some_and(|live| live.awaiting_client_hello())
+            {
+                (Status::Gap, REASON_NO_CLIENT_HELLO)
+            } else {
+                (Status::Truncated, REASON_TRUNCATED)
+            };
+            self.retire(&key, status, Some(reason.to_owned()), number, &mut events);
             emit(events)?;
         }
         debug_assert_eq!(
@@ -302,7 +305,8 @@ impl Collector {
                     self.discard(&key);
                     continue;
                 };
-                self.retire(&key, status, None, number, events);
+                let reason = (status == Status::Gap).then(|| REASON_NO_CLIENT_HELLO.to_owned());
+                self.retire(&key, status, reason, number, events);
             }
         }
         for record in tcp_events {
@@ -684,6 +688,45 @@ mod tests {
             )
             .unwrap();
         (events, outcome.summary)
+    }
+
+    #[test]
+    fn server_hello_before_client_hello_still_completes() {
+        let capture = include_bytes!("../../../../examples/captures/tls-handshake.pcapng");
+        let (original, _) = analyze(capture, Limits::default());
+        let mut reader = Reader::with_limits(Cursor::new(capture), Default::default()).unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next_frame().unwrap() {
+            frames.push(frame);
+        }
+        frames.swap(3, 4);
+        let link_type = frames[0].link_type;
+        let mut writer = Writer::new(Vec::new(), Format::PcapNg, link_type).unwrap();
+        for frame in &frames {
+            writer.write_frame(frame).unwrap();
+        }
+        let (events, summary) = analyze(&writer.into_inner(), Limits::default());
+        let [event] = events.as_slice() else {
+            panic!("expected one TLS session, found {events:?}");
+        };
+        assert_eq!(event.session.status, Status::Complete);
+        assert_eq!(summary.by_status.get(&Status::Complete), Some(&1));
+        assert_eq!(event.session.client, original[0].session.client);
+        assert_eq!(event.session.server, original[0].session.server);
+        assert_eq!(
+            event.session.handshake_rtt_ms,
+            original[0].session.handshake_rtt_ms
+        );
+
+        let mut writer = Writer::new(Vec::new(), Format::PcapNg, link_type).unwrap();
+        for frame in &frames[..4] {
+            writer.write_frame(frame).unwrap();
+        }
+        let (events, _) = analyze(&writer.into_inner(), Limits::default());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session.status, Status::Gap);
+        assert!(events[0].session.server.is_some());
+        assert!(events[0].session.client.is_none());
     }
 
     #[test]

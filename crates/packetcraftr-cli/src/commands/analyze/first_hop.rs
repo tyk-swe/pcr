@@ -48,6 +48,19 @@ fn broadcast_domain_text(domain: &[EncapsulationIdentifier]) -> String {
 }
 
 impl Generate for FirstHop {
+    const OFFLINE: bool = true;
+
+    fn run_time(&self) -> Option<&dyn crate::command_options::Bounded> {
+        Some(&self.limits)
+    }
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.limits.resources(
+            settings,
+            crate::command_options::AnalysisStages::with_tcp(false),
+        );
+    }
+
     fn generate(
         self,
         invocation: &crate::invocation::Invocation,
@@ -78,9 +91,13 @@ impl Generate for FirstHop {
             report.has_multiple_router_advertisers(),
         );
         for conflict in &report.arp_conflicts {
+            let interface = conflict
+                .interface
+                .map_or_else(|| "-".to_owned(), |interface| interface.to_string());
             text.push_str(&format!(
-                "arp_conflict address={} broadcast_domain={} mac={}\n",
+                "arp_conflict address={} interface={} broadcast_domain={} mac={}\n",
                 conflict.address,
+                interface,
                 broadcast_domain_text(&conflict.broadcast_domain),
                 conflict
                     .mac_addresses

@@ -22,6 +22,7 @@ pub struct Bundle {
     pub schema: String,
     pub tool_version: String,
     pub kind: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub scope: Option<ScopeRef>,
     pub inputs_digest: String,
     pub sources: Vec<Source>,
@@ -143,6 +144,14 @@ mod tests {
         assert_eq!(parsed.kind, "report");
         assert_eq!(parsed.report.findings.len(), 1);
         assert_eq!(parsed.scope.unwrap().label, "lab");
+    }
+
+    #[test]
+    fn unscoped_bundle_requires_an_explicit_null_scope() {
+        let mut value = serde_json::to_value(Bundle::new(bundle().report, None)).unwrap();
+        assert!(Bundle::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
+        value.as_object_mut().unwrap().remove("scope").unwrap();
+        assert!(Bundle::parse(&serde_json::to_vec(&value).unwrap()).is_err());
     }
 
     #[test]

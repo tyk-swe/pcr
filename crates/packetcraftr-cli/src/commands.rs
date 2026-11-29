@@ -57,6 +57,14 @@ pub(crate) trait Spec: Sized {
 /// An unpublished command that writes files or static text itself, so it has
 /// no entry in the output schema or `Command::ALL`.
 pub(crate) trait Generate: Sized {
+    const OFFLINE: bool = false;
+
+    fn run_time(&self) -> Option<&dyn Bounded> {
+        None
+    }
+
+    fn resources(&self, _settings: &mut Settings<'_>) {}
+
     fn generate(
         self,
         invocation: &crate::invocation::Invocation,

@@ -6,7 +6,7 @@ mod help;
 use clap::Subcommand;
 
 use super::dispatch::Launch;
-use super::{Spec, analyze, files, network, packet, reference};
+use super::{Generate, Spec, analyze, files, network, packet, reference};
 use crate::command_catalog::command_catalog;
 use crate::output::contract::Command;
 use crate::resources::Settings;
@@ -14,7 +14,7 @@ use crate::resources::Settings;
 macro_rules! commands {
     (@identifier $canonical:literal) => { $canonical };
     (@identifier $canonical:literal, $name:literal) => { $name };
-    (@offline $arguments:ty) => { false };
+    (@offline $arguments:ty) => { <$arguments as Generate>::OFFLINE };
     (@offline $arguments:ty, $name:literal) => { <$arguments as Spec>::OFFLINE };
     (@start $launch:ident, $arguments:ident, $variant:ident) => {
         $launch.generate($arguments)
@@ -23,8 +23,7 @@ macro_rules! commands {
         $launch.publish(Command::$variant, $arguments)
     };
     (@presets $arguments:ident, $preset:ident) => {{
-        let _ = ($arguments, $preset);
-        std::collections::BTreeMap::new()
+        Settings::preset_defaults($preset, |settings| $arguments.resources(settings))
     }};
     (@presets $arguments:ident, $preset:ident, $name:literal) => {
         Settings::preset_defaults($preset, |settings| $arguments.resources(settings))

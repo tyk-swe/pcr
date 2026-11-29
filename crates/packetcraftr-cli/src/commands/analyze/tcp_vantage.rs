@@ -34,7 +34,7 @@ pub(crate) struct TcpVantage {
     /// Planned destination IP:PORT for every counted SYN.
     #[arg(long)]
     endpoint: std::net::SocketAddr,
-    /// Number of variants in the plan.
+    /// Number of variants in the plan (1..=1048576).
     #[arg(long)]
     variants: usize,
     /// Attempts per variant in the plan (1..=4096).
@@ -57,10 +57,16 @@ impl Generate for TcpVantage {
                 format!("tcp-vantage prints text only, not --output {format}"),
             ));
         }
-        if self.variants == 0 || !(1..=tcp_vantage::ATTEMPTS_PER_VARIANT).contains(&self.repeats) {
+        if !(1..=tcp_vantage::MAX_VARIANTS).contains(&self.variants)
+            || !(1..=tcp_vantage::ATTEMPTS_PER_VARIANT).contains(&self.repeats)
+        {
             return Err(CliError::new(
                 Kind::Usage,
-                "--variants must be non-zero and --repeats must be within 1..=4096",
+                format!(
+                    "--variants must be within 1..={} and --repeats must be within 1..={}",
+                    tcp_vantage::MAX_VARIANTS,
+                    tcp_vantage::ATTEMPTS_PER_VARIANT,
+                ),
             ));
         }
         let frames = super::frames::read_frames(invocation, &self.path, self.limits)?;

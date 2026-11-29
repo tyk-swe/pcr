@@ -45,32 +45,38 @@ pub(in crate::commands) fn source(path: &Path, bytes: &[u8]) -> Source {
     }
 }
 
+const SECURITY_COMMANDS: &[&str] = &[
+    Command::Hunt.as_str(),
+    Command::DnsAnomalies.as_str(),
+    Command::Beacons.as_str(),
+    Command::AuditTls.as_str(),
+    Command::AuditHttp.as_str(),
+    Command::ScanDiff.as_str(),
+    Command::Assessment.as_str(),
+];
+const ENGAGEMENT_COMMANDS: &[&str] = &[
+    Command::Scan.as_str(),
+    Command::Differential.as_str(),
+    Command::Fuzz.as_str(),
+    Command::Exchange.as_str(),
+    Command::Traceroute.as_str(),
+];
+
+pub(in crate::commands) fn supports_report(command: &str) -> bool {
+    SECURITY_COMMANDS.contains(&command) || ENGAGEMENT_COMMANDS.contains(&command)
+}
+
 /// Validate the published envelope before admitting an assessment's input report.
 pub(in crate::commands) fn report(bytes: &[u8]) -> Result<Report, CliError> {
-    let security_commands = [
-        Command::Hunt.as_str(),
-        Command::DnsAnomalies.as_str(),
-        Command::Beacons.as_str(),
-        Command::AuditTls.as_str(),
-        Command::AuditHttp.as_str(),
-        Command::ScanDiff.as_str(),
-        Command::Assessment.as_str(),
-    ];
-    let engagement_commands = [
-        Command::Scan.as_str(),
-        Command::Differential.as_str(),
-        Command::Fuzz.as_str(),
-        Command::Exchange.as_str(),
-        Command::Traceroute.as_str(),
-    ];
-    let allowed: Vec<&str> = security_commands
+    let allowed: Vec<&str> = SECURITY_COMMANDS
         .iter()
-        .chain(&engagement_commands)
+        .chain(ENGAGEMENT_COMMANDS)
         .copied()
         .collect();
     let envelope = crate::output::contract::aggregate_input::<serde_json::Value>(bytes, &allowed)
         .map_err(|error| invalid(error.to_string()))?;
-    if security_commands.contains(&envelope.command.as_str()) {
+    require_finished(&envelope.command, &envelope.result)?;
+    if SECURITY_COMMANDS.contains(&envelope.command.as_str()) {
         let result: Report =
             serde_json::from_value(envelope.result).map_err(|error| invalid(error.to_string()))?;
         if result.kind != envelope.command {
@@ -82,12 +88,18 @@ pub(in crate::commands) fn report(bytes: &[u8]) -> Result<Report, CliError> {
     engagement(&envelope.command, envelope.result, diagnostics)
 }
 
-fn is_plan(command: &str, result: &serde_json::Value) -> bool {
-    let Some(fields) = result.as_object() else {
-        return false;
-    };
-    (command == Command::Scan.as_str() && fields.contains_key("targets"))
-        || (command == Command::Differential.as_str() && fields.contains_key("token"))
+pub(in crate::commands) fn require_finished(
+    command: &str,
+    result: &serde_json::Value,
+) -> Result<(), CliError> {
+    if (command == Command::Scan.as_str() && result.get("targets").is_some())
+        || (command == Command::Differential.as_str() && result.get("token").is_some())
+    {
+        return Err(invalid(
+            "engagement plans are not executed results, run the command without --list or --plan-only first",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -209,11 +221,6 @@ fn engagement(
     result: serde_json::Value,
     diagnostics: Vec<String>,
 ) -> Result<Report, CliError> {
-    if is_plan(command, &result) {
-        return Err(invalid(
-            "engagement plans are not executed results, run the command without --list or --plan-only first",
-        ));
-    }
     let typed = match command {
         command if command == Command::Scan.as_str() => serde_json::from_value(result)
             .map(Engagement::Scan)

@@ -56,7 +56,9 @@ pub struct Record {
     pub sequence: u64,
     pub command: String,
     pub result_sha256: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub scope_digest: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub plan_digest: Option<String>,
     pub previous: String,
     pub digest: String,
@@ -250,6 +252,28 @@ mod tests {
 
         let bytes = serde_json::to_vec(&journal).unwrap();
         assert_eq!(Journal::parse(&bytes).unwrap(), journal);
+    }
+
+    #[test]
+    fn records_require_explicit_null_digests_when_unset() {
+        let mut journal = Journal::new("lab").unwrap();
+        journal
+            .append(RecordInput {
+                scope_digest: None,
+                ..input("hunt", &"c".repeat(64))
+            })
+            .unwrap();
+        let value = serde_json::to_value(&journal).unwrap();
+        assert!(Journal::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
+        for field in ["scope_digest", "plan_digest"] {
+            let mut absent = value.clone();
+            absent["records"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            assert!(Journal::parse(&serde_json::to_vec(&absent).unwrap()).is_err());
+        }
     }
 
     #[test]

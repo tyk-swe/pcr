@@ -26,6 +26,7 @@ type ArpScope = Vec<(u16, u16)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArpConflict {
     pub address: Ipv4Addr,
+    pub interface: Option<u32>,
     pub broadcast_domain: Vec<EncapsulationIdentifier>,
     pub mac_addresses: Vec<MacAddress>,
 }
@@ -72,7 +73,7 @@ pub fn run<R: Read>(
 
 #[derive(Default)]
 pub struct Collector {
-    arp: BTreeMap<(Ipv4Addr, ArpScope), BTreeSet<[u8; 6]>>,
+    arp: BTreeMap<(Ipv4Addr, Option<u32>, ArpScope), BTreeSet<[u8; 6]>>,
     dhcp_servers: BTreeSet<String>,
     dhcpv6_servers: BTreeSet<String>,
     router_advertisers: BTreeSet<String>,
@@ -87,7 +88,7 @@ impl Collector {
     }
 
     pub fn observe<T>(&mut self, record: &FrameRecord<'_, T>) {
-        self.observe_packet(&record.decoded.packet);
+        self.observe_packet(&record.decoded.packet, record.decoded.frame.interface);
     }
 
     fn retain_identity(&mut self) -> bool {
@@ -99,8 +100,8 @@ impl Collector {
         true
     }
 
-    fn observe_packet(&mut self, packet: &Packet) {
-        self.observe_frame(packet);
+    fn observe_packet(&mut self, packet: &Packet, interface: Option<u32>) {
+        self.observe_frame(packet, interface);
         if let Some(dhcp) = packet.get::<Dhcpv4>()
             && dhcp.operation == 2
             && matches!(dhcp.message_type(), Some(2 | 5))
@@ -129,7 +130,7 @@ impl Collector {
         }
     }
 
-    fn observe_frame(&mut self, packet: &Packet) {
+    fn observe_frame(&mut self, packet: &Packet, interface: Option<u32>) {
         let mut link_source: Option<[u8; 6]> = None;
         let mut network_source: Option<IpAddr> = None;
         let mut broadcast_domain: ArpScope = Vec::new();
@@ -146,7 +147,7 @@ impl Collector {
             if let Some(arp) = identity::arp_message(layer)
                 && !arp.sender_protocol.is_unspecified()
             {
-                let key = (arp.sender_protocol, broadcast_domain.clone());
+                let key = (arp.sender_protocol, interface, broadcast_domain.clone());
                 let is_new = !self
                     .arp
                     .get(&key)
@@ -179,20 +180,23 @@ impl Collector {
                 .arp
                 .into_iter()
                 .filter(|(_, macs)| macs.len() > 1)
-                .map(|((address, broadcast_domain), macs)| ArpConflict {
-                    address,
-                    broadcast_domain: broadcast_domain
-                        .into_iter()
-                        .map(|(ether_type, vlan_id)| {
-                            if ether_type == crate::packet::VlanKind::Ieee8021Ad.ether_type() {
-                                EncapsulationIdentifier::Vlan8021ad { vlan_id }
-                            } else {
-                                EncapsulationIdentifier::Vlan { vlan_id }
-                            }
-                        })
-                        .collect(),
-                    mac_addresses: macs.into_iter().map(MacAddress).collect(),
-                })
+                .map(
+                    |((address, interface, broadcast_domain), macs)| ArpConflict {
+                        address,
+                        interface,
+                        broadcast_domain: broadcast_domain
+                            .into_iter()
+                            .map(|(ether_type, vlan_id)| {
+                                if ether_type == crate::packet::VlanKind::Ieee8021Ad.ether_type() {
+                                    EncapsulationIdentifier::Vlan8021ad { vlan_id }
+                                } else {
+                                    EncapsulationIdentifier::Vlan { vlan_id }
+                                }
+                            })
+                            .collect(),
+                        mac_addresses: macs.into_iter().map(MacAddress).collect(),
+                    },
+                )
                 .collect(),
             dhcp_servers: self.dhcp_servers.into_iter().collect(),
             dhcpv6_servers: self.dhcpv6_servers.into_iter().collect(),
@@ -274,7 +278,7 @@ mod tests {
     use crate::protocol::network::{Icmpv6, Ipv6};
 
     fn collect(packet: Packet, collector: &mut Collector) {
-        collector.observe_packet(&packet);
+        collector.observe_packet(&packet, None);
     }
 
     #[test]
@@ -374,6 +378,52 @@ mod tests {
                 EncapsulationIdentifier::Vlan8021ad { vlan_id: 100 },
                 EncapsulationIdentifier::Vlan { vlan_id: 10 },
             ]
+        );
+    }
+
+    #[test]
+    fn arp_conflicts_are_scoped_by_capture_interface() {
+        use crate::capture_file::Writer;
+        use crate::frame::{Frame, LinkType};
+
+        let registry = crate::protocol::builtin::registry();
+        let builder = crate::build::Builder::new(registry.clone());
+        let mut writer = Writer::pcapng_with_options(Vec::new(), Default::default()).unwrap();
+        let left = writer.add_interface(LinkType::ETHERNET).unwrap();
+        let right = writer.add_interface(LinkType::ETHERNET).unwrap();
+        let claims = [
+            (left, [2, 0, 0, 0, 0, 1]),
+            (right, [2, 0, 0, 0, 0, 2]),
+            (left, [2, 0, 0, 0, 0, 3]),
+        ];
+        for (interface, sender_hardware) in claims {
+            let mut packet = Packet::default();
+            packet.push(crate::protocol::link::Ethernet {
+                source: sender_hardware,
+                destination: [255; 6],
+                ..Default::default()
+            });
+            packet.push(Arp {
+                sender_hardware,
+                sender_protocol: "10.0.0.1".parse().unwrap(),
+                ..Arp::default()
+            });
+            let built = builder
+                .build(packet, Default::default(), Default::default())
+                .unwrap();
+            let mut frame =
+                Frame::new(Some(std::time::UNIX_EPOCH), LinkType::ETHERNET, built.bytes).unwrap();
+            frame.interface = Some(interface);
+            writer.write_frame(&frame).unwrap();
+        }
+        let bytes = writer.into_inner();
+        let mut reader = Reader::with_limits(bytes.as_slice(), Default::default()).unwrap();
+        let report = run(&mut reader, registry, &Options::default()).unwrap();
+        assert_eq!(report.arp_conflicts.len(), 1);
+        assert_eq!(report.arp_conflicts[0].interface, Some(left));
+        assert_eq!(
+            report.arp_conflicts[0].mac_addresses,
+            [MacAddress(claims[0].1), MacAddress(claims[2].1)]
         );
     }
 

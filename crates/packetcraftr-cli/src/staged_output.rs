@@ -323,6 +323,51 @@ impl OutputDirectory {
     }
 }
 
+pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        let mut out = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if let Ok(resolved) = out.canonicalize() {
+                        out = resolved;
+                    }
+                    out.pop();
+                }
+                other => {
+                    out.push(other.as_os_str());
+                    if let Ok(resolved) = out.canonicalize() {
+                        out = resolved;
+                    }
+                }
+            }
+        }
+        out
+    }
+    let left = normalized(left);
+    let right = normalized(right);
+    if left == right {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase() {
+        #[cfg(windows)]
+        return true;
+        #[cfg(target_os = "macos")]
+        return left.parent().is_some_and(platform::case_insensitive);
+    }
+    false
+}
+
 /// Syncs every staged file before persisting any, reporting already-published
 /// paths if a later persist fails.
 pub(crate) fn publish_staged<T, R>(

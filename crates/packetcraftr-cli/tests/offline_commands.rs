@@ -774,6 +774,79 @@ fn capture_field_projection_preserves_rows_across_output_formats() {
 }
 
 #[test]
+fn stream_projection_indexes_untimed_frames_before_selection() {
+    let untimed = first_frame("protocol-coap.pcap");
+    let timed = first_frame("protocol-snmp.pcap");
+    assert_eq!(untimed.link_type, timed.link_type);
+    let mut writer = little_endian_pcapng(&timed);
+    writer.get_mut().extend(untimed_pcapng_block(&untimed));
+    writer.write_frame(&timed).unwrap();
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(capture.path(), writer.into_inner()).unwrap();
+    let base = ["files", "read", capture.path().to_str().unwrap()];
+    let args = [
+        base.as_slice(),
+        &[
+            "--field",
+            "frame.number",
+            "--field",
+            "udp.stream",
+            "--field",
+            "frame.time_epoch",
+        ],
+    ]
+    .concat();
+    let seconds = timed
+        .timestamp
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        assert_success(&run(&args), &args),
+        format!("frame.number\tudp.stream\tframe.time_epoch\n1\t0\tnull\n2\t1\t{seconds}\n")
+    );
+
+    for bounds in [&[][..], &["--start-epoch", "0"][..]] {
+        let args = [
+            base.as_slice(),
+            &[
+                "--field",
+                "frame.number",
+                "--filter",
+                "udp.stream == 1",
+                "--frames",
+                "2",
+            ],
+            bounds,
+        ]
+        .concat();
+        assert_eq!(assert_success(&run(&args), &args), "frame.number\n2\n");
+    }
+}
+
+#[test]
+fn text_projection_charges_data_rows_without_the_header() {
+    let capture = capture_path("dns-response.pcap");
+    let base = [
+        "files",
+        "read",
+        capture.to_str().unwrap(),
+        "--frames",
+        "1",
+        "--field",
+        "frame.number",
+        "--max-projection-bytes",
+    ];
+    let empty = [base.as_slice(), &["1", "--filter", "frame.number == 0"]].concat();
+    assert_eq!(assert_success(&run(&empty), &empty), "frame.number\n");
+    let exact = [base.as_slice(), &["2"]].concat();
+    assert_eq!(assert_success(&run(&exact), &exact), "frame.number\n1\n");
+    let too_small = [base.as_slice(), &["1"]].concat();
+    assert_eq!(run(&too_small).status.code(), Some(6));
+}
+
+#[test]
 fn read_and_dissect_resource_diagnostics_report_active_rendering_limits() {
     let path = capture_path("dns-response.pcap");
     let capture = path.to_string_lossy();
@@ -1508,6 +1581,219 @@ fn capture_rewrite_preserves_metadata_or_leaves_the_destination_unpublished() {
     assert_error(&output, "packet.capture_transform_metadata");
     assert!(String::from_utf8_lossy(&output.stdout).contains("non-copyable PCAPNG option"));
     assert!(!rejected.exists());
+}
+
+#[test]
+fn capture_rewrite_keeps_timed_packets_on_their_source_interface_after_growth() {
+    use packetcraftr_core::capture_file::{
+        Interface, PcapNgOptions, Reader, TimestampResolution, Writer,
+    };
+
+    let mut frame = first_frame("protocol-mqtt.pcap");
+    let mut writer = Writer::pcapng_with_options(Vec::new(), PcapNgOptions::default()).unwrap();
+    frame.interface = Some(
+        writer
+            .add_interface_description_with_options(
+                Interface {
+                    link_type: frame.link_type,
+                    snap_len: frame.captured_length(),
+                    timestamp_resolution: TimestampResolution::Decimal(9),
+                    timestamp_offset: 0,
+                },
+                &[],
+            )
+            .unwrap(),
+    );
+    writer.write_frame(&frame).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("timed.pcapng");
+    let destination = dir.path().join("rewritten.pcapng");
+    std::fs::write(&source, writer.into_inner()).unwrap();
+    let args = [
+        "files",
+        "rewrite",
+        source.to_str().unwrap(),
+        "--write",
+        destination.to_str().unwrap(),
+        "--vlan",
+        "7",
+    ];
+    assert_success(&run(&args), &args);
+
+    let mut reader = Reader::with_limits(
+        std::fs::File::open(destination).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let rewritten = reader.next_frame().unwrap().unwrap();
+    assert_eq!(rewritten.timestamp, frame.timestamp);
+    assert_eq!(rewritten.interface, frame.interface);
+    assert_eq!(rewritten.captured_length(), frame.captured_length() + 4);
+    assert!(reader.next_frame().unwrap().is_none());
+    assert_eq!(reader.interfaces().len(), 1);
+}
+
+#[test]
+fn capture_rewrite_preserves_truncated_simple_packets_when_vlan_edits_expand_other_frames() {
+    use packetcraftr_core::capture_file::{
+        Endianness, Interface, MetadataBlockKind, PcapNgOption, PcapNgOptions, Reader, RecordKind,
+        TimestampResolution, Writer,
+    };
+    use packetcraftr_core::frame::Frame;
+
+    let full = first_frame("protocol-mqtt.pcap");
+    let mut timed = first_frame("protocol-snmp.pcap");
+    assert!(timed.captured_length() > full.captured_length());
+    assert_eq!(full.link_type, timed.link_type);
+    let snap_len = full.captured_length();
+    let truncated = timed.truncated(snap_len as usize);
+    let first = Interface {
+        link_type: full.link_type,
+        snap_len,
+        timestamp_resolution: TimestampResolution::Decimal(9),
+        timestamp_offset: 0,
+    };
+    let second = Interface {
+        snap_len: 0,
+        ..first.clone()
+    };
+    let option = |name: &'static [u8]| PcapNgOption {
+        code: 1,
+        value: name.into(),
+    };
+    let comments = [option(b"first interface"), option(b"timed interface")];
+    let mut writer = Writer::pcapng_with_options(
+        Vec::new(),
+        PcapNgOptions {
+            endianness: Endianness::Little,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    writer
+        .add_interface_description_with_options(first, &comments[0..1])
+        .unwrap();
+    timed.interface = Some(
+        writer
+            .add_interface_description_with_options(second.clone(), &comments[1..2])
+            .unwrap(),
+    );
+    writer.get_mut().extend(untimed_pcapng_block(&truncated));
+    writer.get_mut().extend(untimed_pcapng_block(&full));
+    writer.write_frame(&timed).unwrap();
+    writer.get_mut().extend(untimed_pcapng_block(&truncated));
+    writer.get_mut().extend(untimed_pcapng_block(&truncated));
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("simple.pcapng");
+    std::fs::write(&source, writer.into_inner()).unwrap();
+
+    for changed in [false, true] {
+        let destination = temp.path().join(format!("rewritten-{changed}.pcapng"));
+        let args = [
+            "--output",
+            "json",
+            "files",
+            "rewrite",
+            source.to_str().unwrap(),
+            "--write",
+            destination.to_str().unwrap(),
+            "--vlan",
+            "7",
+            "--filter",
+            if changed {
+                "frame.number == 2"
+            } else {
+                "frame.number == 0"
+            },
+        ];
+        let report: serde_json::Value =
+            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        assert_eq!(report["result"]["frames_changed"], u64::from(changed));
+        let mut output = Reader::with_limits(
+            std::fs::File::open(destination).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let records: Vec<_> = std::iter::from_fn(|| output.next_record().unwrap()).collect();
+        let actual: Vec<_> = records
+            .iter()
+            .filter_map(|record| record.frame.as_ref())
+            .collect();
+        assert_eq!(actual.len(), 5);
+        assert_eq!(actual[3].interface, actual[4].interface);
+        for (index, (actual, expected)) in actual
+            .into_iter()
+            .zip([&truncated, &full, &timed, &truncated, &truncated])
+            .enumerate()
+        {
+            let mut expected = expected.clone();
+            if index != 2 {
+                expected.timestamp = None;
+            }
+            expected.interface = actual.interface;
+            if index == 1 && changed {
+                let bytes = [
+                    &expected.bytes()[..12],
+                    &[0x81, 0, 0, 7],
+                    &expected.bytes()[12..],
+                ]
+                .concat();
+                expected = Frame::new(None, expected.link_type, bytes).unwrap();
+                expected.interface = actual.interface;
+            }
+            assert_eq!(*actual, expected);
+            let id = actual.interface.unwrap();
+            assert!(records.iter().any(|record| matches!(&record.kind,
+                RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { global_id, options, .. })
+                if *global_id == id && options.contains(&comments[usize::from(index == 2)])
+            )));
+        }
+    }
+}
+
+#[test]
+fn capture_scrub_keeps_simple_packets_and_their_original_lengths() {
+    use packetcraftr_core::capture_file::Reader;
+
+    let mut source_frame = first_frame("dns-response.pcap");
+    let mut capture = little_endian_pcapng(&source_frame).into_inner();
+    source_frame.timestamp = None;
+    capture.extend(untimed_pcapng_block(&source_frame));
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("simple.pcapng");
+    std::fs::write(&source, capture).unwrap();
+    let scrub = |name: &str, options: &[&str]| {
+        let destination = temp.path().join(name);
+        let args = [
+            &[
+                "analyze",
+                "scrub",
+                source.to_str().unwrap(),
+                "--write",
+                destination.to_str().unwrap(),
+            ][..],
+            options,
+        ]
+        .concat();
+        assert_success(&run(&args), &args);
+        let mut output = Reader::with_limits(
+            std::fs::File::open(destination).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let frame = output.next_frame().unwrap().unwrap();
+        assert!(output.next_frame().unwrap().is_none());
+        frame
+    };
+    let full = scrub("full.pcapng", &[]);
+    assert_eq!(full.timestamp, None);
+    assert_eq!(full.original_length(), source_frame.original_length());
+    assert_eq!(full.captured_length(), source_frame.captured_length());
+    assert_ne!(full.bytes(), source_frame.bytes());
+    let truncated = scrub("truncated.pcapng", &["--truncate", "32"]);
+    let mut expected = full.truncated(32);
+    expected.interface = truncated.interface;
+    assert_eq!(truncated, expected);
 }
 
 #[test]
@@ -2615,6 +2901,34 @@ mod stalled_inputs {
         let output = wait_bounded(child, &args);
         drop(stdin);
         assert_deadline(&output);
+    }
+
+    #[test]
+    fn text_analysis_preset_and_deadline_apply_before_capture_open() {
+        let capture = super::capture_path("dns-response.pcap");
+        for command in ["first-hop", "defender-view", "capture-diff"] {
+            let args = [
+                "--resource-preset",
+                "ci-v1",
+                "analyze",
+                command,
+                "--max-duration-ms",
+                "150",
+                "-",
+            ];
+            let args: Vec<&str> = args
+                .into_iter()
+                .chain((command == "capture-diff").then(|| capture.to_str().unwrap()))
+                .collect();
+            let (child, stdin) = spawn_with_open_stdin(&args);
+            let output = wait_bounded(child, &args);
+            drop(stdin);
+            assert_eq!(output.status.code(), Some(6), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("policy.duration_limit"),
+                "{output:?}"
+            );
+        }
     }
 
     #[test]
@@ -4506,15 +4820,26 @@ fn sourced_tcp_packet(
 }
 
 fn sourced_ipv4_capture(frames: Vec<Vec<u8>>) -> tempfile::NamedTempFile {
+    sourced_ipv4_capture_at(
+        frames
+            .into_iter()
+            .enumerate()
+            .map(|(index, bytes)| (index as u64, bytes)),
+    )
+}
+
+fn sourced_ipv4_capture_at(
+    frames: impl IntoIterator<Item = (u64, Vec<u8>)>,
+) -> tempfile::NamedTempFile {
     use packetcraftr_core::capture_file::{Format, Writer};
     use packetcraftr_core::frame::{Frame, LinkType};
     use std::time::{Duration, UNIX_EPOCH};
 
     let capture = tempfile::NamedTempFile::new().unwrap();
     let mut writer = Writer::new(capture.reopen().unwrap(), Format::Pcap, LinkType::IPV4).unwrap();
-    for (index, bytes) in frames.into_iter().enumerate() {
+    for (timestamp, bytes) in frames {
         let frame = Frame::new(
-            Some(UNIX_EPOCH + Duration::from_secs(index as u64)),
+            Some(UNIX_EPOCH + Duration::from_secs(timestamp)),
             LinkType::IPV4,
             bytes,
         )
@@ -4625,6 +4950,69 @@ fn http_waits_for_a_reordered_head_request_before_framing_responses() {
         result["result"]["summary"]["responses_without_request"], 0,
         "{result}"
     );
+}
+
+#[test]
+fn http_uses_capture_timestamps_for_responses_seen_before_requests() {
+    let packet = |reverse, sequence, flags, payload: &[u8]| {
+        sourced_tcp_packet(80, reverse, sequence, flags, payload)
+    };
+    let head = b"HEAD /metadata HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    let get = b"GET /data HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    let metadata = b"HTTP/1.1 200 OK\r\nContent-Length: 777\r\n\r\n";
+    let data = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    for request_time in [3, 5] {
+        let capture = sourced_ipv4_capture_at([
+            (0, packet(false, 100, 2, &[])),
+            (1, packet(true, 500, 18, &[])),
+            (2, packet(false, 101, 16, &[])),
+            (5, packet(true, 501, 24, metadata)),
+            (6, packet(true, 501 + metadata.len() as u32, 24, data)),
+            (request_time, packet(false, 101, 24, head)),
+            (
+                request_time + 1,
+                packet(false, 101 + head.len() as u32, 24, get),
+            ),
+        ]);
+        let args = [
+            "--output",
+            "json",
+            "analyze",
+            "http",
+            capture.path().to_str().unwrap(),
+        ];
+        let report: serde_json::Value =
+            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let result = &report["result"];
+        let messages = result["messages"].as_array().unwrap();
+        if request_time == 3 {
+            assert_eq!(result["summary"]["requests_without_final_response"], 0);
+            assert_eq!(result["summary"]["responses_without_request"], 0);
+            for (method, length) in [("HEAD", 0), ("GET", 2)] {
+                let request = messages
+                    .iter()
+                    .find(|m| m["start"]["method"] == method)
+                    .unwrap();
+                let response = messages
+                    .iter()
+                    .find(|m| m["request"] == request["index"])
+                    .unwrap();
+                assert_eq!(response["status"], "complete", "{response}");
+                assert_eq!(response["body_bytes"], length, "{response}");
+            }
+        } else {
+            let response = messages
+                .iter()
+                .find(|m| m["start"]["type"] == "response")
+                .unwrap();
+            assert!(response["request"].is_null(), "{response}");
+            assert_eq!(response["status"], "incomplete", "{response}");
+            assert_eq!(
+                response["error"],
+                "request and response capture order is ambiguous"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5022,6 +5410,48 @@ fn scenario_labels_match_generated_frames_and_timestamps() {
 }
 
 #[test]
+fn scenario_build_rejects_aliased_outputs_before_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let scenario =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents/scenario.json");
+    let capture = dir.path().join("scenario.pcapng");
+    let labels = dir.path().join("sub/../scenario.pcapng");
+    let build = |capture: &Path, labels: &Path| {
+        run(&[
+            OsStr::new("packet"),
+            OsStr::new("scenario-build"),
+            scenario.as_os_str(),
+            OsStr::new("--write"),
+            capture.as_os_str(),
+            OsStr::new("--labels"),
+            labels.as_os_str(),
+            OsStr::new("--link-type"),
+            OsStr::new("ethernet"),
+        ])
+    };
+    let output = build(&capture, &labels);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!capture.exists());
+
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let case_variant = dir.path().join("Scenario.pcapng");
+        std::fs::write(&capture, b"").unwrap();
+        let aliases = case_variant.exists();
+        std::fs::remove_file(&capture).unwrap();
+        let output = build(&capture, &case_variant);
+        if aliases || cfg!(windows) {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(!capture.exists());
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            assert!(capture.exists() && case_variant.exists());
+        }
+    }
+}
+
+#[test]
 fn defender_view_rejects_metadata_over_the_retention_budget() {
     let capture = capture_path("tls-handshake.pcapng");
     let path = capture.to_str().unwrap();
@@ -5087,6 +5517,20 @@ fn tcp_vantage_counts_only_planned_tuples_and_attempts() {
     assert!(text.contains("syn_observations=3"), "{text}");
     assert!(text.contains("distinct_attempts=1"), "{text}");
 
+    let mut max_variants = planned.clone();
+    let count = max_variants
+        .iter()
+        .position(|arg| arg == "--variants")
+        .unwrap()
+        + 1;
+    max_variants[count] = "1048576".into();
+    let text = assert_success(&run(&max_variants), &max_variants);
+    assert!(text.contains("syn_observations=3"), "{text}");
+    max_variants[count] = "1048577".into();
+    let over_limit = run(&max_variants);
+    assert_eq!(over_limit.status.code(), Some(2), "{over_limit:?}");
+    assert!(String::from_utf8_lossy(&over_limit.stderr).contains("--variants"));
+
     let unplanned: Vec<std::ffi::OsString> = planned
         .iter()
         .map(|arg| {
@@ -5112,6 +5556,85 @@ fn tcp_vantage_counts_only_planned_tuples_and_attempts() {
         .collect();
     let text = assert_success(&run(&wrong_source_port), &wrong_source_port);
     assert!(text.contains("syn_observations=0"), "{text}");
+}
+
+#[test]
+fn bundled_example_verifies_its_published_sources() {
+    let documents = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let bundle = documents.join("bundle.json");
+    let scan = documents.join("output-scan-success.json");
+    let differential = documents.join("output-differential-success.json");
+    let args = [
+        OsStr::new("analyze"),
+        OsStr::new("bundle-verify"),
+        bundle.as_os_str(),
+        scan.as_os_str(),
+        differential.as_os_str(),
+    ];
+    let text = assert_success(&run(&args), &args);
+    assert!(text.contains("matched=2 unverified_sources=0"), "{text}");
+}
+
+#[test]
+fn gated_retest_uses_report_evidence_and_lists_other_finished_results() {
+    let documents = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let hunt = documents.join("output-hunt-success.json");
+    let stats = documents.join("output-stats-success.json");
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.json");
+    let html = dir.path().join("report.html");
+    let bundle = dir.path().join("bundle.json");
+    let run_text = |command: &str, arguments: &[&OsStr]| {
+        let args = [&[OsStr::new("analyze"), OsStr::new(command)][..], arguments].concat();
+        assert_success(&run(&args), &args)
+    };
+    let text = run_text(
+        "journal-build",
+        &[
+            OsStr::new("--journal"),
+            journal.as_os_str(),
+            OsStr::new("--label"),
+            OsStr::new("mixed-evidence"),
+            hunt.as_os_str(),
+            stats.as_os_str(),
+        ],
+    );
+    assert!(text.contains("records=2"), "{text}");
+    run_text(
+        "report",
+        &[
+            hunt.as_os_str(),
+            OsStr::new("--journal"),
+            journal.as_os_str(),
+            OsStr::new("--html"),
+            html.as_os_str(),
+            OsStr::new("--bundle"),
+            bundle.as_os_str(),
+        ],
+    );
+    let text = run_text(
+        "retest-plan",
+        &[
+            OsStr::new("--journal"),
+            journal.as_os_str(),
+            OsStr::new("--bundle"),
+            bundle.as_os_str(),
+            OsStr::new("--fail-on"),
+            OsStr::new("critical"),
+        ],
+    );
+    assert!(text.contains("step=1 rerun_command=hunt"), "{text}");
+    assert!(text.contains("step=2 rerun_command=stats"), "{text}");
+    let unsupported = run(&[
+        OsStr::new("analyze"),
+        OsStr::new("journal-verify"),
+        journal.as_os_str(),
+        hunt.as_os_str(),
+        OsStr::new("--fail-on"),
+        OsStr::new("info"),
+    ]);
+    assert_eq!(unsupported.status.code(), Some(2), "{unsupported:?}");
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--fail-on"));
 }
 
 #[test]
@@ -5222,12 +5745,36 @@ fn retest_plan_verifies_an_anchored_bundle_and_orders_steps() {
     std::fs::write(&changed, contents).unwrap();
     let mut changed_source = hunt_source.clone();
     changed_source.path = changed.to_string_lossy().into_owned();
-    write_sources(vec![scan_source.clone(), changed_source]);
+    write_sources(vec![scan_source.clone(), changed_source.clone()]);
     let output = run(&gated);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("does not match its journaled sha256")
     );
     assert!(output.stdout.is_empty());
+
+    let mut missing_source = hunt_source.clone();
+    missing_source.path = dir
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let empty = dir.path().join("empty.json");
+    std::fs::write(&empty, b"").unwrap();
+    let mut empty_source = hunt_source.clone();
+    empty_source.path = empty.to_string_lossy().into_owned();
+    let mut stale_scan_source = scan_source.clone();
+    stale_scan_source.path = changed_source.path.clone();
+    write_sources(vec![
+        scan_source.clone(),
+        stale_scan_source,
+        missing_source,
+        empty_source,
+        changed_source,
+        hunt_source.clone(),
+    ]);
+    let output = run(&gated);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stdout(&output).contains("bundle_anchored=true"));
 
     write_sources(vec![
         scan_source.clone(),

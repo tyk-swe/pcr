@@ -32,6 +32,19 @@ pub(crate) struct CaptureDiff {
 }
 
 impl Generate for CaptureDiff {
+    const OFFLINE: bool = true;
+
+    fn run_time(&self) -> Option<&dyn crate::command_options::Bounded> {
+        Some(&self.limits)
+    }
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.limits.resources(
+            settings,
+            crate::command_options::AnalysisStages::with_tcp(false),
+        );
+    }
+
     fn generate(
         self,
         invocation: &crate::invocation::Invocation,

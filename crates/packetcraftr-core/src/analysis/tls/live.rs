@@ -504,7 +504,7 @@ impl Live {
         }
         self.client = Some(ClientSummary::new(hello));
         self.client_time = self.frame_time;
-        Verdict::Open
+        self.hello_verdict()
     }
 
     fn apply_server_hello(&mut self, direction: Side, hello: &ServerHello) -> Verdict {
@@ -529,18 +529,30 @@ impl Live {
         // with a certificate chain this record does not carry; either way the
         // server has nothing more to say in the clear.
         self.side_mut(direction).finish();
-        if self.client.is_none() {
-            return finished(Status::Gap, "no ClientHello observed");
+        self.hello_verdict()
+    }
+
+    fn hello_verdict(&self) -> Verdict {
+        if self.client.is_some() && self.server.is_some() {
+            Verdict::Finished {
+                status: Status::Complete,
+                reason: None,
+            }
+        } else {
+            Verdict::Open
         }
-        Verdict::Finished {
-            status: Status::Complete,
-            reason: None,
-        }
+    }
+
+    pub(super) fn awaiting_client_hello(&self) -> bool {
+        self.server.is_some() && self.client.is_none()
     }
 
     /// The status a connection close implies, or `None` when the close says
     /// nothing this collector should report.
     pub(super) fn close_status(&self) -> Option<Status> {
+        if self.awaiting_client_hello() {
+            return Some(Status::Gap);
+        }
         self.client.as_ref()?;
         if self.hello_retry {
             Some(Status::Retry)

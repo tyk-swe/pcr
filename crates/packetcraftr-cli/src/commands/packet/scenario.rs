@@ -109,7 +109,11 @@ impl Generate for ScenarioBuild {
                 format!("scenario-build prints text only, not --output {format}"),
             ));
         }
-        if self.write == self.labels || self.path == self.write || self.path == self.labels {
+        let same_destination = crate::staged_output::same_destination;
+        if same_destination(&self.write, &self.labels)
+            || same_destination(&self.path, &self.write)
+            || same_destination(&self.path, &self.labels)
+        {
             return Err(CliError::new(
                 Kind::Usage,
                 "scenario input, capture output, and labels output must be different files",

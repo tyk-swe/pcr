@@ -93,7 +93,7 @@ pub struct Options<'a> {
     /// after IP reconstruction and stream indexing for timestamped frames,
     /// even when they are excluded. All physical frames consume read budgets.
     /// Records without timestamps are skipped when bounds are set. Without
-    /// bounds they are accepted by passive inventory, but regular pipeline
+    /// bounds they are accepted by observation runs, but regular pipeline
     /// runs still reject them.
     pub time_bounds: Option<crate::frame::TimeBounds>,
     /// Drives bounded TCP reassembly over the matched frames and delivers

@@ -555,9 +555,12 @@ fn pseudonyms_are_stable_sequential_and_preserve_special_addresses() {
     let mut names = Pseudonyms::default();
     let one: IpAddr = "198.51.100.9".parse().unwrap();
     let two: IpAddr = "198.51.100.10".parse().unwrap();
+    let six: IpAddr = "2001:db8:10::1".parse().unwrap();
+    assert_eq!(names.ip(six).to_string(), "2001:db8::1");
     assert_eq!(names.ip(one).to_string(), "10.0.0.1");
     assert_eq!(names.ip(one).to_string(), "10.0.0.1");
     assert_eq!(names.ip(two).to_string(), "10.0.0.2");
+    assert_eq!(names.ip(six).to_string(), "2001:db8::1");
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     assert_eq!(names.ip(loopback), loopback);
     assert_eq!(names.mac([1, 2, 3, 4, 5, 6]), [1, 2, 3, 4, 5, 6]);

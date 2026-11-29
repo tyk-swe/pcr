@@ -264,6 +264,14 @@ impl Request {
         self.discovery
             .validate(&self.route, &self.limits, self.address_family)?;
         self.validate_endpoints()?;
+        let endpoints = self.endpoints.len()
+            + if self.discovery.runs() {
+                self.discovery.probes.len()
+            } else {
+                0
+            };
+        let minimum = super::plan::probe_count(1, endpoints, self.attempts)?;
+        crate::probe::check_probe_count::<Error>(minimum, self.limits.max_probes)?;
         self.validate_tcp_scan()?;
         self.validate_sctp_scan()
     }

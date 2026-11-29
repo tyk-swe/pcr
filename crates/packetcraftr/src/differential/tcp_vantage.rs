@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 pub const ATTEMPTS_PER_VARIANT: u32 = 4096;
+pub const MAX_VARIANTS: usize = (u32::MAX / ATTEMPTS_PER_VARIANT) as usize + 1;
 
 #[must_use]
 pub fn decode_sequence(base: u32, sequence: u32) -> (usize, u32) {

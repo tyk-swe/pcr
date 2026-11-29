@@ -44,7 +44,7 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
                 .as_ref()
                 .is_some_and(|filter| filter.requirements().stream_index)
         {
-            let summary = core::analysis::run(
+            let summary = core::analysis::run_observations(
                 &mut reader,
                 registry,
                 &core::analysis::Options {

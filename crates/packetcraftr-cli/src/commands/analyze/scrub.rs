@@ -47,7 +47,8 @@ pub(crate) struct Scrub {
 
 #[derive(Default)]
 struct Pseudonyms {
-    ips: BTreeMap<IpAddr, IpAddr>,
+    ipv4: BTreeMap<Ipv4Addr, Ipv4Addr>,
+    ipv6: BTreeMap<Ipv6Addr, Ipv6Addr>,
     macs: BTreeMap<[u8; 6], [u8; 6]>,
 }
 
@@ -63,25 +64,23 @@ impl Pseudonyms {
         if preserved_ip(address) {
             return address;
         }
-        if let Some(mapped) = self.ips.get(&address) {
-            return *mapped;
+        match address {
+            IpAddr::V4(address) => {
+                let sequence = self.ipv4.len() as u32 + 1;
+                (*self
+                    .ipv4
+                    .entry(address)
+                    .or_insert_with(|| Ipv4Addr::from(0x0A00_0000_u32 + sequence)))
+                .into()
+            }
+            IpAddr::V6(address) => {
+                let sequence = self.ipv6.len() as u128 + 1;
+                (*self.ipv6.entry(address).or_insert_with(|| {
+                    Ipv6Addr::from(u128::from(0x2001_0db8_u32) << 96 | sequence)
+                }))
+                .into()
+            }
         }
-        let sequence = self.ips.len() as u32 + 1;
-        let mapped = match address {
-            IpAddr::V4(_) => {
-                let octets = (0x0A00_0000_u32 + sequence).to_be_bytes();
-                IpAddr::V4(Ipv4Addr::from(octets))
-            }
-            IpAddr::V6(_) => {
-                let mut octets =
-                    Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-                        .octets();
-                octets[12..].copy_from_slice(&sequence.to_be_bytes());
-                IpAddr::V6(Ipv6Addr::from(octets))
-            }
-        };
-        self.ips.insert(address, mapped);
-        mapped
     }
 
     fn mac(&mut self, address: [u8; 6]) -> [u8; 6] {
@@ -180,7 +179,7 @@ impl Generate for Scrub {
             &format!(
                 "frames={} mapped_ips={} mapped_macs={} payloads={} output={}\n",
                 report.frames_read,
-                pseudonyms.ips.len(),
+                pseudonyms.ipv4.len() + pseudonyms.ipv6.len(),
                 pseudonyms.macs.len(),
                 match self.truncate {
                     Some(limit) => format!("truncated_to={limit}"),

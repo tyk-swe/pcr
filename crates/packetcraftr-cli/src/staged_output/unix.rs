@@ -19,13 +19,38 @@ use crate::cancellation::{StagedEntry, StagedRegistration};
 
 pub(super) type Permissions = Mode;
 
+#[cfg(target_os = "macos")]
+pub(super) fn case_insensitive(path: &Path) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let Ok(directory) = Directory::open(path) else {
+        return false;
+    };
+    #[allow(unsafe_code, reason = "Rustix does not expose Darwin pathconf")]
+    // SAFETY: the directory owns a valid descriptor throughout the call.
+    let case_sensitive =
+        unsafe { libc::fpathconf(directory.0.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+    case_sensitive == 0
+}
+
 /// The parent directory, opened once when staging starts.
 #[derive(Debug)]
 pub(super) struct Directory(Arc<OwnedFd>);
 
 impl Directory {
     pub(super) fn open(requested: &Path) -> io::Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        let access = OFlags::PATH;
+        #[cfg(target_os = "macos")]
+        let access = OFlags::from_bits_retain(libc::O_SEARCH as u32);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "macos"
+        )))]
+        let access = OFlags::RDONLY;
+        let flags = access | OFlags::DIRECTORY | OFlags::CLOEXEC;
         Ok(Self(Arc::new(rustix::fs::open(
             requested,
             flags,

@@ -244,9 +244,7 @@ pub(super) fn build_request(
         route: route_options,
         collection: collection(schedule.timeout.timeout(), queue_limits)?,
     };
-    if !tcp_scan.is_syn() || !sctp_scan.is_init() {
-        request.validate().map_err(CliError::classified)?;
-    }
+    request.validate().map_err(CliError::classified)?;
     Ok(Built {
         request,
         excluded_endpoints: selected.excluded,

@@ -14,7 +14,7 @@ use packetcraftr_core::error::Kind;
 use packetcraftr_core::frame::{Frame, LinkType};
 use packetcraftr_core::protocol::headers::{Ipv4Header, Ipv6Header, LinkHeader};
 use packetcraftr_core::protocol::identity;
-use packetcraftr_core::protocol::link::Arp;
+use packetcraftr_core::protocol::link::{Arp, ether_type};
 use packetcraftr_core::protocol::network::ip_protocol;
 use packetcraftr_core::transform::{self, HeaderRewrite, RewriteLimits};
 
@@ -263,10 +263,8 @@ fn scrub_frame(
             )
         });
     }
-    if frame.link_type == LinkType::ETHERNET
-        && !frame.bytes().is_empty()
-        && LinkHeader::walk(frame.link_type, frame.bytes()).is_err()
-    {
+    let outer_link = LinkHeader::walk(frame.link_type, frame.bytes());
+    if frame.link_type == LinkType::ETHERNET && !frame.bytes().is_empty() && outer_link.is_err() {
         return Err(CliError::new(
             Kind::Policy,
             "scrub refuses an incomplete Ethernet header it cannot pseudonymize",
@@ -286,7 +284,9 @@ fn scrub_frame(
             return fallback_patch(frame, pseudonyms).ok_or_else(|| CliError::classified(error));
         }
     };
-    if decoded.packet.get::<Arp>().is_some() {
+    if matches!(outer_link, Ok(Some(LinkHeader::Ethernet(header))) if header.ether_type() == ether_type::ARP)
+        || decoded.packet.get::<Arp>().is_some()
+    {
         return fallback_patch(frame, pseudonyms).ok_or_else(|| {
             CliError::new(
                 Kind::Policy,

@@ -418,6 +418,18 @@ fn scrub_pseudonymizes_arp_sender_and_target_addresses() {
     assert_eq!(&scrubbed.bytes()[32..38], &[0; 6]);
     assert_eq!(&scrubbed.bytes()[38..42], &[10, 0, 0, 2]);
 
+    let incomplete =
+        Frame::new(None, LinkType::ETHERNET, frame.bytes()[..14 + 18].to_vec()).unwrap();
+    assert!(
+        scrub_frame(
+            &incomplete,
+            &dissector,
+            &mut Pseudonyms::default(),
+            1_000_000
+        )
+        .is_err()
+    );
+
     let mut sll = vec![0_u8; 16];
     sll[4..6].copy_from_slice(&6_u16.to_be_bytes());
     sll[6..12].copy_from_slice(&sender_mac);

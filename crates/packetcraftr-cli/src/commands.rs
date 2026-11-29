@@ -61,7 +61,7 @@ pub(crate) trait Generate: Sized {
         self,
         invocation: &crate::invocation::Invocation,
         command_factory: fn() -> clap::Command,
-    ) -> Result<(), CliError>;
+    ) -> Result<CommandExit, CliError>;
 }
 
 pub(crate) struct CommandExit(u8);

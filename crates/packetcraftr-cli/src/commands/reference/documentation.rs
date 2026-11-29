@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::commands::CommandExit;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,7 +27,7 @@ impl crate::commands::Generate for Args {
         self,
         invocation: &Invocation,
         command_factory: fn() -> clap::Command,
-    ) -> Result<(), CliError> {
+    ) -> Result<CommandExit, CliError> {
         let format = invocation.format;
         if format != Format::Text {
             return Err(CliError::from_classification(
@@ -44,7 +45,8 @@ impl crate::commands::Generate for Args {
             invocation,
             |directory| render(command_factory(), directory),
             |_, _| Ok(()),
-        )
+        )?;
+        Ok(CommandExit::SUCCESS)
     }
 }
 

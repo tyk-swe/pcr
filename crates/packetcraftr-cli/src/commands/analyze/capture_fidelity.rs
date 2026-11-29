@@ -8,7 +8,7 @@ use packetcraftr_core::analysis::fidelity;
 use packetcraftr_core::error::Kind;
 
 use crate::command_options::OfflineCaptureLimitsArgs;
-use crate::commands::Generate;
+use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
@@ -33,7 +33,7 @@ impl Generate for CaptureFidelity {
         self,
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
-    ) -> Result<(), CliError> {
+    ) -> Result<CommandExit, CliError> {
         let format = invocation.format;
         if format != Format::Text {
             return Err(CliError::new(
@@ -69,6 +69,7 @@ impl Generate for CaptureFidelity {
                 optional(report.max_abs_skew_ms),
                 optional(report.median_abs_skew_ms),
             ),
-        )
+        )?;
+        Ok(CommandExit::SUCCESS)
     }
 }

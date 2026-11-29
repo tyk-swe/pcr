@@ -3482,6 +3482,43 @@ fn findings_diff_accepts_assessment_reports() {
 }
 
 #[test]
+fn findings_and_bundle_gates_publish_the_report_and_exit_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let hunt = root.join("output-hunt-success.json");
+    let source = hunt.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("bundle.json");
+    let html = dir.path().join("report.html");
+    let report = [
+        "analyze",
+        "report",
+        source,
+        "--html",
+        html.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ];
+    assert_success(&run(&report), &report);
+    for command in [
+        vec!["analyze", "findings-diff", source, source],
+        vec!["analyze", "bundle-verify", bundle.to_str().unwrap(), source],
+    ] {
+        let baseline = run(&command);
+        let summary = assert_success(&baseline, &command);
+        assert!(!summary.trim().is_empty());
+        let gated = [command.as_slice(), &["--fail-on", "high"]].concat();
+        let output = run(&gated);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{gated:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout(&output), summary);
+    }
+}
+
+#[test]
 fn report_caps_the_emitted_json_result_before_writing_html() {
     let directory = tempfile::tempdir().expect("tempdir");
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

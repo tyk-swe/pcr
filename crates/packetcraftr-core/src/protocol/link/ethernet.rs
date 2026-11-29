@@ -77,7 +77,16 @@ impl Codec for EthernetCodec {
     fn decode(
         &self,
         input: Bytes,
+        context: &DecodeContext<'_>,
+    ) -> Result<Decoded, crate::codec::Error> {
+        self.decode_capture_prefix(input, context, 0)
+    }
+
+    fn decode_capture_prefix(
+        &self,
+        input: Bytes,
         _context: &DecodeContext<'_>,
+        missing_tail: usize,
     ) -> Result<Decoded, crate::codec::Error> {
         let Ok((destination, source, ether_type)) = EthernetHeader::base(&input) else {
             return Err(truncated(NAME, ETHERNET_LEN, input.len()));
@@ -88,6 +97,7 @@ impl Codec for EthernetCodec {
             ether_type,
             input.len().saturating_sub(ETHERNET_LEN),
             ETHERNET_LEN,
+            missing_tail,
         )?;
         Ok(Decoded {
             layer: Box::new(Ethernet {

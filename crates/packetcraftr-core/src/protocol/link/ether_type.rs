@@ -39,25 +39,27 @@ pub(super) fn link_payload_selection(
     ether_type: u16,
     available: usize,
     header_len: usize,
+    missing_tail: usize,
 ) -> Result<(usize, Vec<Discriminator>), crate::codec::Error> {
     if ether_type >= 0x0600 {
         return Ok((available, vec![Discriminator(u64::from(ether_type))]));
     }
     if ether_type <= MAX_FRAME_LENGTH {
         let length = usize::from(ether_type);
-        if length > available {
+        let payload_len = length.min(available);
+        if length - payload_len > missing_tail {
             return Err(truncated(
                 name,
                 header_len.saturating_add(length),
                 header_len.saturating_add(available),
             ));
         }
-        let next = if length == 0 {
+        let next = if payload_len == 0 {
             Vec::new()
         } else {
             vec![Discriminator(LLC_FRAME_DISCRIMINATOR)]
         };
-        return Ok((length, next));
+        return Ok((payload_len, next));
     }
     Ok((available, vec![Discriminator(u64::from(ether_type))]))
 }

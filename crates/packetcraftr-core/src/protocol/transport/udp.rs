@@ -16,7 +16,7 @@ use crate::{
     registry::Discriminator,
 };
 
-use super::ports::child_discriminators;
+use super::ports::{child_discriminators, selected_child};
 use crate::protocol::common::{
     ValueExpectation, invalid, payload_without_padding, resolve_u16, strict_or_diagnostic,
     transport_checksum_parts, truncated, typed_layer,
@@ -84,6 +84,7 @@ impl Udp {
             self.destination_port,
             payload,
         ))
+        .collect()
     }
 }
 
@@ -264,17 +265,10 @@ fn validate_child_selection(
     {
         return Ok(diagnostics);
     }
-    let Some((selecting_port, selected)) = child_discriminators(preferred_ports(
-        layer.source_port,
-        layer.destination_port,
-        payload,
-    ))
-    .into_iter()
-    .find_map(|discriminator| {
-        context
-            .child_for(discriminator)
-            .map(|selected| (discriminator.0, selected))
-    }) else {
+    let Some((selecting_port, selected)) = selected_child(
+        preferred_ports(layer.source_port, layer.destination_port, payload),
+        context,
+    ) else {
         return Ok(diagnostics);
     };
     if selected == *child.protocol_id() {

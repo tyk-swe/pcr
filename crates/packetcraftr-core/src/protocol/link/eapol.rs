@@ -12,7 +12,7 @@ use crate::{
 
 use crate::protocol::common::{
     ValueExpectation, ensure_encode_budget, invalid, payload_without_padding, resolve_u16,
-    truncated, typed_layer,
+    strict_or_diagnostic, truncated, typed_layer,
 };
 
 use crate::protocol::BuiltinProtocol;
@@ -24,6 +24,14 @@ const EAPOL_LEN: usize = 4;
 /// Discriminator of the body that follows the header.
 const EAPOL_BODY: u64 = 0;
 pub(crate) const EAP_PACKET_SELECTOR: u64 = 256;
+
+fn body_length_error(packet_type: u8, length: usize) -> Option<&'static str> {
+    match packet_type {
+        0 if length < super::eap::EAP_HEADER_LEN => Some("EAP-Packet requires an EAP header"),
+        1 | 2 if length != 0 => Some("EAPOL-Start and EAPOL-Logoff require an empty body"),
+        _ => None,
+    }
+}
 
 /// EAP over LAN header (IEEE 802.1X).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +90,7 @@ impl Codec for EapolCodec {
             .is_some_and(|child| child.is_builtin(crate::protocol::BuiltinProtocol::Eap.id()))
             && layer.packet_type != 0
         {
-            crate::protocol::common::strict_or_diagnostic(
+            strict_or_diagnostic(
                 NAME,
                 "build.eapol_type",
                 "packet_type",
@@ -99,6 +107,16 @@ impl Codec for EapolCodec {
             context.mode,
             &mut diagnostics,
         )?;
+        if let Some(message) = body_length_error(layer.packet_type, usize::from(length)) {
+            strict_or_diagnostic(
+                NAME,
+                "build.eapol_body_length",
+                "length",
+                message,
+                context,
+                &mut diagnostics,
+            )?;
+        }
 
         let mut prefix = Vec::with_capacity(EAPOL_LEN);
         prefix.push(layer.version);
@@ -121,6 +139,9 @@ impl Codec for EapolCodec {
         };
         let length_field = u16::from_be_bytes([header[2], header[3]]);
         let length = usize::from(length_field);
+        if let Some(message) = body_length_error(header[1], length) {
+            return Err(invalid(NAME, message));
+        }
         if input.len().saturating_sub(EAPOL_LEN) < length {
             return Err(truncated(
                 NAME,

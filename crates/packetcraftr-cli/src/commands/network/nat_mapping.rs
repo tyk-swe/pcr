@@ -14,7 +14,7 @@ use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
-pub(crate) const AFTER_LONG_HELP: &str = r"Classify NAT source-tuple stability from a differential Responder reception log. Only records matching a planned campaign attempt Variant, sequence, and payload digest are classified. With --expected-source, a single matching tuple is reported as preserved; otherwise stable, port-varying, and address-varying mappings are distinguished. This observes one responder destination only, so stability here does not prove endpoint-independent mapping to other destinations.
+pub(crate) const AFTER_LONG_HELP: &str = r"Classify NAT source-tuple stability from a differential Responder reception log. Only records matching a planned campaign attempt Variant, sequence, and payload digest are classified. Repeated records for one attempt count once. Conflicting sources for the same attempt make the log invalid. With --expected-source, a single matching tuple is reported as preserved; otherwise stable, port-varying, and address-varying mappings are distinguished. This observes one responder destination only, so stability here does not prove endpoint-independent mapping to other destinations.
 
 Example:
   packetcraftr network nat-mapping responder-log.jsonl --campaign campaign.json --expected-source 192.0.2.10:53210";
@@ -51,7 +51,8 @@ impl Generate for NatMapping {
             &inputs.receptions,
             &inputs.campaign.attempts,
             self.expected_source,
-        );
+        )
+        .map_err(CliError::classified)?;
         let mut text = format!(
             "records={} sources={} behavior={}\n",
             mapping.records,

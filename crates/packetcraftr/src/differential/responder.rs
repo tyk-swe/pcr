@@ -143,6 +143,9 @@ impl<P: UdpProviders, K: Clock> Client<P, K> {
         S: Sink<ResponderEvent, Ack = ()>,
     {
         request.validate()?;
+        self.policy
+            .authorize_window_at(self.clock.wall_now())
+            .map_err(|source| Error::Authorization(BoundaryError::from_error(source)))?;
         authorize_responder(&self.policy, &request)?;
         let socket =
             UdpSocket::bind(SocketAddr::from((request.bind, request.port))).map_err(io_error)?;
@@ -180,6 +183,33 @@ mod tests {
             Policy::default(),
             crate::ProviderSet::udp(packetcraftr_netio::udp::SystemProvider),
         )
+    }
+
+    #[test]
+    fn responder_rejects_an_expired_window_before_binding() {
+        use packetcraftr_core::error::Classified;
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = Client::new(
+            packetcraftr_core::protocol::builtin::registry(),
+            Policy {
+                window: Some(crate::policy::Window {
+                    not_before_unix_seconds: None,
+                    not_after_unix_seconds: Some(0),
+                }),
+                ..Policy::default()
+            },
+            crate::ProviderSet::udp(packetcraftr_netio::udp::SystemProvider),
+        );
+        let request = ResponderRequest::new(
+            Ipv4Addr::LOCALHOST,
+            socket.local_addr().unwrap().port(),
+            [1; 16],
+        );
+        let error = client
+            .respond_differential(request, ResponderCollector::default())
+            .unwrap_err();
+        assert_eq!(error.classification().code.as_str(), "policy.scope_window");
     }
 
     #[test]

@@ -72,6 +72,30 @@ fn capture_frames(path: &Path) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn replay_plan_replaces_the_legacy_approval_digest() {
+    let capture = capture_path("dns-response.pcap");
+    let args = [
+        "network".as_ref(),
+        "replay".as_ref(),
+        capture.as_os_str(),
+        "--interface".as_ref(),
+        "audit-test".as_ref(),
+        "--plan-only".as_ref(),
+    ];
+    let plan = assert_success(&run(&args), &args);
+    let digest = plan
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("plan_digest="))
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_ne!(
+        digest,
+        "7ede98a1fffb0eb5ac79d2faae20c17bb418ee408f9ef6893e6169e03961e1d8"
+    );
+    assert_eq!(plan, assert_success(&run(&args), &args));
+}
+
+#[test]
 fn help_succeeds_with_tool_name() {
     let args = ["--help"];
     let output = run(&args);

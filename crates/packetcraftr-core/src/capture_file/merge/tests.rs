@@ -285,6 +285,18 @@ fn merge_preserves_frames_and_interface_provenance_across_sections() {
     let bytes = output.into_inner();
     let mut reader = Reader::with_limits(bytes.as_slice(), Default::default()).unwrap();
     let records: Vec<_> = std::iter::from_fn(|| reader.next_record().unwrap()).collect();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.kind,
+                    RecordKind::Metadata(MetadataBlockKind::Section(_))
+                )
+            })
+            .count(),
+        0
+    );
     let interfaces: Vec<_> = records
         .iter()
         .filter_map(|record| match &record.kind {

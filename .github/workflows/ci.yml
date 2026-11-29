@@ -267,6 +267,8 @@ jobs:
             crate_cache: packetcraftr
           - gate: http-policy
             crate_cache: core
+          - gate: capture-merge
+            crate_cache: core
           - gate: mqtt
             crate_cache: core
           - gate: staged-input
@@ -333,6 +335,12 @@ jobs:
             policy)
               score_gate mutants -p packetcraftr -C --lib \
                 -f 'crates/packetcraftr/src/policy/**' ;;
+            # Capture merge behavior: 49 caught, 4 unviable. The three
+            # remaining Windowed::eq mutants are equivalent because heap ordering
+            # uses Ord rather than equality.
+            capture-merge)
+              score_gate mutants -p packetcraftr-core -C --lib \
+                -f crates/packetcraftr-core/src/capture_file/merge.rs ;;
             # audit and policy declarations: 57 caught, 26 unviable.
             audit)
               gate -p packetcraftr -C --lib \

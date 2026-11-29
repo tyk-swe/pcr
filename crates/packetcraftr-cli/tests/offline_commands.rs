@@ -2412,7 +2412,9 @@ mod differential {
         log.push(b'\n');
         log.extend(reception(7));
         log.push(b'\n');
-        std::fs::write(&log_path, log).unwrap();
+        log.extend(reception(7));
+        log.push(b'\n');
+        std::fs::write(&log_path, &log).unwrap();
         let args = [
             "network",
             "nat-mapping",
@@ -2429,6 +2431,16 @@ mod differential {
         );
         assert!(!text.contains("198.51.100.9"), "{text}");
         assert!(!text.contains("203.0.113.9"), "{text}");
+
+        log.extend(poison(7, "198.51.100.9:40000", 0x11));
+        std::fs::write(&log_path, log).unwrap();
+        let output = super::run(&args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("conflicting sources for variant 0 attempt 7")
+        );
     }
 
     #[test]

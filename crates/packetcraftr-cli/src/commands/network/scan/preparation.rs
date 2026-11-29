@@ -783,6 +783,18 @@ fn scan_plan_summary(
     for endpoint in &endpoints {
         hasher.update(format!("endpoint={endpoint}\n").as_bytes());
     }
+    let discovery = inputs
+        .prepared_discovery
+        .filter(|prepared| prepared.options.runs());
+    if let Some(prepared) = discovery {
+        hasher.update(format!(
+            "discovery_neighbor={}\n",
+            prepared.options.neighbor
+        ));
+        for endpoint in &prepared.options.probes {
+            hasher.update(format!("discovery_endpoint={endpoint}\n"));
+        }
+    }
     if let Some(document) = inputs.curated_document {
         if !udp_required {
             return Err(CliError::new(
@@ -829,10 +841,7 @@ fn scan_plan_summary(
     } else {
         hasher.update(b"absent\n");
     }
-    let discovery_probes = inputs
-        .prepared_discovery
-        .filter(|prepared| prepared.options.runs())
-        .map_or(0, |prepared| prepared.options.probes.len());
+    let discovery_probes = discovery.map_or(0, |prepared| prepared.options.probes.len());
     let packets = candidate_upper_bound(inputs.targets, policy, inputs.max_targets)
         .saturating_mul((endpoints.len() + discovery_probes) as u64)
         .saturating_mul(u64::from(inputs.attempts));

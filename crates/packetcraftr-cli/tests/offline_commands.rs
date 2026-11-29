@@ -3461,6 +3461,64 @@ fn report_counts_repeated_inputs_once_at_the_findings_limit() {
 }
 
 #[test]
+fn findings_diff_accepts_assessment_reports() {
+    let report = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/documents/output-report-success.json");
+    let report_arg = report.to_string_lossy().into_owned();
+    let args = [
+        "analyze",
+        "findings-diff",
+        report_arg.as_str(),
+        report_arg.as_str(),
+    ];
+    let text = assert_success(&run(&args), &args);
+    assert!(
+        text.contains("before_kind=report after_kind=report"),
+        "{text}"
+    );
+    assert!(text.contains("new=0"), "{text}");
+    assert!(text.contains("fixed=0"), "{text}");
+    assert!(text.contains("severity_changed=0"), "{text}");
+}
+
+#[test]
+fn findings_and_bundle_gates_publish_the_report_and_exit_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents");
+    let hunt = root.join("output-hunt-success.json");
+    let source = hunt.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("bundle.json");
+    let html = dir.path().join("report.html");
+    let report = [
+        "analyze",
+        "report",
+        source,
+        "--html",
+        html.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ];
+    assert_success(&run(&report), &report);
+    for command in [
+        vec!["analyze", "findings-diff", source, source],
+        vec!["analyze", "bundle-verify", bundle.to_str().unwrap(), source],
+    ] {
+        let baseline = run(&command);
+        let summary = assert_success(&baseline, &command);
+        assert!(!summary.trim().is_empty());
+        let gated = [command.as_slice(), &["--fail-on", "high"]].concat();
+        let output = run(&gated);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{gated:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout(&output), summary);
+    }
+}
+
+#[test]
 fn report_caps_the_emitted_json_result_before_writing_html() {
     let directory = tempfile::tempdir().expect("tempdir");
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4832,4 +4890,31 @@ fn dns_does_not_classify_an_older_fragmented_response_as_a_duplicate() {
         transactions[2]["original_response"], transactions[1]["response"],
         "{output}"
     );
+}
+
+#[test]
+fn defender_view_rejects_metadata_over_the_retention_budget() {
+    let capture = capture_path("tls-handshake.pcapng");
+    let path = capture.to_str().unwrap();
+    let args = ["analyze", "defender-view", path];
+    let report = assert_success(&run(&args), &args);
+    assert!(report.lines().any(|line| line.starts_with("alpn ")));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("selected_version "))
+    );
+    assert!(report.lines().any(|line| line.starts_with("cipher_suite ")));
+    for budget in ["1", "610"] {
+        let limited = run(&[
+            "analyze",
+            "defender-view",
+            path,
+            "--max-metadata-bytes",
+            budget,
+        ]);
+        assert!(!limited.status.success());
+        assert!(String::from_utf8_lossy(&limited.stderr).contains("--max-metadata-bytes"));
+        assert!(limited.stdout.is_empty());
+    }
 }

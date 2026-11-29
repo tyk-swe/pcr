@@ -63,6 +63,7 @@ pub fn verify_with_limits(
     rules.validate_observations(Side::Ingress, &ingress, check)?;
     rules.validate_observations(Side::Egress, &egress, check)?;
     let mut sink = ViolationSink {
+        counts: BTreeMap::new(),
         items: Vec::new(),
         omitted: 0,
         budget: DetailBudget::new(limits.max_details, limits.max_detail_bytes),
@@ -262,6 +263,7 @@ pub fn verify_with_limits(
         summary,
         matches,
         violations: sink.items,
+        violated_checks: sink.counts.into_values().collect(),
         unmatched,
         unkeyed,
         ambiguous,
@@ -392,6 +394,7 @@ impl From<Evaluation<'_>> for CheckEvaluation {
 }
 
 struct ViolationSink {
+    counts: BTreeMap<(CheckKind, String), super::ViolatedCheck>,
     items: Vec<Violation>,
     omitted: u64,
     budget: DetailBudget,
@@ -410,6 +413,13 @@ impl ViolationSink {
             Outcome::Violated => {
                 summary.checks_evaluated += 1;
                 summary.checks_violated += 1;
+                self.counts
+                    .entry((evaluation.check.kind, evaluation.check.field.to_owned()))
+                    .or_insert_with(|| super::ViolatedCheck {
+                        check: evaluation.check.into(),
+                        count: 0,
+                    })
+                    .count += 1;
                 push_bounded(
                     &mut self.items,
                     &mut self.omitted,

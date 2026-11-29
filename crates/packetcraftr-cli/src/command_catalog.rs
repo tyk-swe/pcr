@@ -159,6 +159,27 @@ macro_rules! command_catalog {
             /// Verify an engagement journal and its supplied result files.
             #[command(after_long_help = analyze::journal::VERIFY_AFTER_LONG_HELP)]
             JournalVerify(analyze::journal::Verify) => ("analyze", "journal-verify"),
+            /// Measure how much of an operator capture a sensor capture can see.
+            #[command(after_long_help = analyze::capture_fidelity::AFTER_LONG_HELP)]
+            CaptureFidelity(analyze::capture_fidelity::CaptureFidelity) => ("analyze", "capture-fidelity"),
+            /// Compare findings between two aggregate JSON results for retest.
+            #[command(after_long_help = analyze::retest::FINDINGS_AFTER_LONG_HELP)]
+            FindingsDiff(analyze::retest::FindingsDiff) => ("analyze", "findings-diff"),
+            /// Validate an Evidence bundle and any supplied source files.
+            #[command(after_long_help = analyze::retest::BUNDLE_AFTER_LONG_HELP)]
+            BundleVerify(analyze::retest::BundleVerify) => ("analyze", "bundle-verify"),
+            /// Compare passive inventories from baseline and later captures.
+            #[command(after_long_help = analyze::capture_diff::AFTER_LONG_HELP)]
+            CaptureDiff(analyze::capture_diff::CaptureDiff) => ("analyze", "capture-diff"),
+            /// Report ARP, DHCP and router-advertisement identity conflicts.
+            #[command(after_long_help = analyze::first_hop::AFTER_LONG_HELP)]
+            FirstHop(analyze::first_hop::FirstHop) => ("analyze", "first-hop"),
+            /// Show TLS metadata available to a defender without key logs.
+            #[command(after_long_help = analyze::defender_view::AFTER_LONG_HELP)]
+            DefenderView(analyze::defender_view::DefenderView) => ("analyze", "defender-view"),
+            /// Write a pseudonymized PCAPNG copy of a capture for sharing.
+            #[command(after_long_help = analyze::scrub::AFTER_LONG_HELP)]
+            Scrub(analyze::scrub::Scrub) => ("analyze", "scrub"),
         }
     };
 }

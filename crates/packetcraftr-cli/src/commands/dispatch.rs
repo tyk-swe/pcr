@@ -50,11 +50,11 @@ impl Launch<'_> {
         }
         .and_then(|()| crate::cancellation::install())
         .and_then(|()| arguments.generate(&invocation, self.command_factory))
-        .and_then(|()| {
+        .and_then(|status| {
             invocation
                 .control
-                .cancellation
-                .check()
+                .check_cancelled()
+                .map(|()| status)
                 .map_err(CliError::classified)
         });
         generation_exit(&invocation, result, emit_stderr_error)
@@ -264,11 +264,11 @@ fn command_failure_with(
 
 fn generation_exit(
     invocation: &Invocation,
-    result: Result<(), CliError>,
+    result: Result<CommandExit, CliError>,
     stderr: impl Fn(&CliError) -> Result<(), CliError>,
 ) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(status.get()),
         Err(error) => {
             let exit_code = failure_exit(invocation, &error);
             match stderr(&error) {

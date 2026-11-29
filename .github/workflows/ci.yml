@@ -236,7 +236,7 @@ jobs:
       - *restore-workspace-cache
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-llvm-cov,cargo-mutants
+          tool: cargo-llvm-cov,cargo-mutants,cargo-nextest
       - name: Enforce packetcraftr line coverage floor (measured 30.08%)
         run: cargo llvm-cov --locked -p packetcraftr --all-features --fail-under-lines 30 --summary-only
       # The excluded decode_response mutant swaps | for ^ on disjoint bit
@@ -247,7 +247,7 @@ jobs:
           CARGO_INCREMENTAL: "1"
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: >-
-          cargo mutants --in-place -p packetcraftr -C --lib
+          cargo mutants --in-place --test-tool=nextest -p packetcraftr -C --lib
           -f 'crates/packetcraftr/src/dns/wire/decode.rs'
           -f 'crates/packetcraftr/src/dns/wire/encode.rs'
           -f 'crates/packetcraftr/src/dns/wire/name.rs'
@@ -293,14 +293,14 @@ jobs:
             ci-v2-mutants-${{ matrix.crate_cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: ${{ matrix.gate == 'staged-input' && 'cargo-mutants,cargo-nextest' || 'cargo-mutants' }}
+          tool: cargo-mutants,cargo-nextest
       - name: Enforce mutation gates
         shell: bash
         run: |
           gate() {
             local status=0
             mkdir -p mutants
-            cargo mutants --in-place -o mutants "$@" || status=$?
+            cargo mutants --in-place --test-tool=nextest -o mutants "$@" || status=$?
             if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
               return "$status"
             fi
@@ -314,7 +314,7 @@ jobs:
             shift
             local status=0
             mkdir -p "$dir"
-            cargo mutants --in-place -o "$dir" "$@" || status=$?
+            cargo mutants --in-place --test-tool=nextest -o "$dir" "$@" || status=$?
             case "$status" in
               0|2|3) ;;
               *) return "$status" ;;
@@ -353,7 +353,7 @@ jobs:
             # fallback errno set, a WouldBlock after a ready poll, and the
             # forced-exit staging removal cannot be reached deterministically.
             staged-input)
-              gate -p packetcraftr-cli --test-tool=nextest \
+              gate -p packetcraftr-cli \
                 -f crates/packetcraftr-cli/src/staged_output.rs \
                 -f crates/packetcraftr-cli/src/staged_output/unix.rs \
                 -f crates/packetcraftr-cli/src/input/source.rs \

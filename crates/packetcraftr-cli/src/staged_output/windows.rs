@@ -16,8 +16,17 @@ use crate::cancellation::{StagedEntry, StagedRegistration};
 
 pub(super) type Permissions = std::fs::Permissions;
 
-pub(super) fn same_destination(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
+pub(super) fn names_alias(parent: &Path, left: &OsStr, right: &OsStr) -> io::Result<bool> {
+    let probe = tempfile::tempdir_in(parent)?.keep();
+    let left = probe.join(left);
+    let result = File::create_new(&left).and_then(|file| {
+        drop(file);
+        let same = probe.join(right).try_exists();
+        let _ = std::fs::remove_file(&left);
+        same
+    });
+    let _ = std::fs::remove_dir(probe);
+    result
 }
 
 // Values from the Win32 `CreateFileW` documentation (winnt.h).

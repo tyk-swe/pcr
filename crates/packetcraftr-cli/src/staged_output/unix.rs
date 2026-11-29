@@ -7,7 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use crate::cancellation::{StagedEntry, StagedRegistration};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(super) use macos::same_destination;
+pub(super) use macos::names_alias;
 
 pub(super) type Permissions = Mode;
 
@@ -330,7 +330,7 @@ impl StagedEntry for StagingName {
 }
 
 /// Whether `name` in `directory` is a link to `file` itself.
-fn names(directory: &OwnedFd, name: &OsStr, file: &File) -> io::Result<bool> {
+fn names(directory: &OwnedFd, name: &OsStr, file: impl AsFd) -> io::Result<bool> {
     let entry = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(same_object(&entry, &rustix::fs::fstat(file)?))
 }

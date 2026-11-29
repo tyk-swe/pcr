@@ -47,6 +47,8 @@ use packetcraftr_core::error::{Classification, Kind};
 use crate::errors::CliError;
 use crate::output::envelope::source_causes;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod native_names;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -356,7 +358,7 @@ pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
     let (left, right) = (normalized(left), normalized(right));
     #[cfg(any(windows, target_os = "macos"))]
     {
-        platform::same_destination(&left, &right)
+        native_names::same_destination(&left, &right)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

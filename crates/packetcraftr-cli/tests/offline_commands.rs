@@ -5435,18 +5435,23 @@ fn scenario_build_rejects_aliased_outputs_before_publishing() {
     assert!(!capture.exists());
 
     #[cfg(any(windows, target_os = "macos"))]
-    {
-        let case_variant = dir.path().join("Scenario.pcapng");
-        std::fs::write(&capture, b"").unwrap();
-        let aliases = case_variant.exists();
-        std::fs::remove_file(&capture).unwrap();
-        let output = build(&capture, &case_variant);
-        if aliases || cfg!(windows) {
+    for (left, right) in [
+        ("Scenario.pcapng", "scenario.pcapng"),
+        ("\u{e9}.pcapng", "e\u{301}.pcapng"),
+        ("\u{df}.pcapng", "ss.pcapng"),
+    ] {
+        let left = dir.path().join(left);
+        let right = dir.path().join(right);
+        std::fs::write(&left, b"").unwrap();
+        let aliases = right.try_exists().unwrap();
+        std::fs::remove_file(&left).unwrap();
+        let output = build(&left, &right);
+        if aliases {
             assert_eq!(output.status.code(), Some(2), "{output:?}");
-            assert!(!capture.exists());
+            assert!(!left.exists() && !right.exists());
         } else {
             assert!(output.status.success(), "{output:?}");
-            assert!(capture.exists() && case_variant.exists());
+            assert!(left.exists() && right.exists());
         }
     }
 }

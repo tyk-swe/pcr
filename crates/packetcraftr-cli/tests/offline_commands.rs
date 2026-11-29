@@ -3461,6 +3461,27 @@ fn report_counts_repeated_inputs_once_at_the_findings_limit() {
 }
 
 #[test]
+fn findings_diff_accepts_assessment_reports() {
+    let report = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/documents/output-report-success.json");
+    let report_arg = report.to_string_lossy().into_owned();
+    let args = [
+        "analyze",
+        "findings-diff",
+        report_arg.as_str(),
+        report_arg.as_str(),
+    ];
+    let text = assert_success(&run(&args), &args);
+    assert!(
+        text.contains("before_kind=report after_kind=report"),
+        "{text}"
+    );
+    assert!(text.contains("new=0"), "{text}");
+    assert!(text.contains("fixed=0"), "{text}");
+    assert!(text.contains("severity_changed=0"), "{text}");
+}
+
+#[test]
 fn report_caps_the_emitted_json_result_before_writing_html() {
     let directory = tempfile::tempdir().expect("tempdir");
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4832,4 +4853,23 @@ fn dns_does_not_classify_an_older_fragmented_response_as_a_duplicate() {
         transactions[2]["original_response"], transactions[1]["response"],
         "{output}"
     );
+}
+
+#[test]
+fn defender_view_rejects_metadata_over_the_retention_budget() {
+    let capture = capture_path("tls-handshake.pcapng");
+    let path = capture.to_str().unwrap();
+    let args = ["analyze", "defender-view", path];
+    let report = assert_success(&run(&args), &args);
+    assert!(report.lines().any(|line| line.starts_with("alpn ")));
+    let limited = run(&[
+        "analyze",
+        "defender-view",
+        path,
+        "--max-metadata-bytes",
+        "1",
+    ]);
+    assert!(!limited.status.success());
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("--max-metadata-bytes"));
+    assert!(limited.stdout.is_empty());
 }

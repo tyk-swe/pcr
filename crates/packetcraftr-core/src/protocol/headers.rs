@@ -226,7 +226,20 @@ impl EthernetHeader {
     }
 
     pub fn walk(frame: &[u8]) -> Result<Self, Error> {
-        let (destination, source, mut ether_type) = Self::base(frame)?;
+        let (destination, source, ether_type) = Self::base(frame)?;
+        let (vlan_tags, ether_type) = Self::walk_vlan_tags(ether_type, &frame[Self::LENGTH..])?;
+        Ok(Self {
+            destination,
+            source,
+            vlan_tags,
+            ether_type,
+        })
+    }
+
+    pub fn walk_vlan_tags(
+        mut ether_type: u16,
+        payload: &[u8],
+    ) -> Result<(Vec<VlanTag>, u16), Error> {
         let mut vlan_tags = Vec::new();
         while let Some(kind) = VlanKind::from_ether_type(ether_type) {
             if vlan_tags.len() == MAX_VLAN_DEPTH {
@@ -235,8 +248,8 @@ impl EthernetHeader {
                     limit: MAX_VLAN_DEPTH,
                 });
             }
-            let offset = Self::LENGTH + vlan_tags.len() * Self::VLAN_TAG_LENGTH;
-            let tag = frame
+            let offset = vlan_tags.len() * Self::VLAN_TAG_LENGTH;
+            let tag = payload
                 .get(offset..)
                 .and_then(<[u8]>::first_chunk::<{ Self::VLAN_TAG_LENGTH }>)
                 .ok_or(Error::Truncated(Header::Vlan))?;
@@ -246,12 +259,7 @@ impl EthernetHeader {
             ));
             ether_type = u16::from_be_bytes([tag[2], tag[3]]);
         }
-        Ok(Self {
-            destination,
-            source,
-            vlan_tags,
-            ether_type,
-        })
+        Ok((vlan_tags, ether_type))
     }
 
     pub fn destination(&self) -> MacAddress {

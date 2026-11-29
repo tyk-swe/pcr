@@ -37,7 +37,28 @@ pub fn map_frames<R: Read, W: Write, F>(
 where
     F: FnMut(u64, &Frame) -> Result<Frame, BoundaryError>,
 {
-    map_records(reader, output, limits, maximum_growth, false, map)
+    map_records(
+        reader,
+        output,
+        limits,
+        maximum_growth,
+        Metadata::InterfaceOptions,
+        map,
+    )
+}
+
+/// Maps frames into a fresh capture while dropping optional source metadata.
+pub fn map_frames_without_metadata<R: Read, W: Write, F>(
+    reader: &mut Reader<R>,
+    output: &mut Writer<W>,
+    limits: Limits,
+    maximum_growth: usize,
+    map: F,
+) -> Result<MapReport, Error>
+where
+    F: FnMut(u64, &Frame) -> Result<Frame, BoundaryError>,
+{
+    map_records(reader, output, limits, maximum_growth, Metadata::Strip, map)
 }
 
 /// Rewrites a fresh capture reader to PCAPNG, preserving source section byte order and metadata.
@@ -65,10 +86,17 @@ where
         &mut output,
         options.stream_limits,
         maximum_growth,
-        true,
+        Metadata::Preserve,
         map,
     )?;
     Ok((output.into_inner(), report))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Metadata {
+    Preserve,
+    InterfaceOptions,
+    Strip,
 }
 
 fn map_records<R: Read, W: Write, F>(
@@ -76,7 +104,7 @@ fn map_records<R: Read, W: Write, F>(
     output: &mut Writer<W>,
     limits: Limits,
     maximum_growth: usize,
-    preserve: bool,
+    metadata: Metadata,
     mut map: F,
 ) -> Result<MapReport, Error>
 where
@@ -110,12 +138,12 @@ where
     while let Some(record) = reader.next_record()? {
         let raw = &record.raw;
         match record.kind {
-            RecordKind::Metadata(metadata) => {
+            RecordKind::Metadata(block) => {
                 report.source_metadata_records += 1;
-                match metadata {
+                match block {
                     MetadataBlockKind::Section(section) => {
                         endianness = section.endianness;
-                        if preserve {
+                        if metadata == Metadata::Preserve {
                             validate_copyable_options(&section.options)?;
                             output.start_section_with(Some(&section))?;
                         } else {
@@ -129,14 +157,24 @@ where
                         ..
                     } => {
                         reader.refuse_declared_fcs()?;
-                        let id = if preserve {
+                        let id = if metadata == Metadata::Preserve {
                             validate_copyable_options(&options)?;
                             output.copy_interface_block(
                                 grow_interface(interface, maximum_growth)?,
                                 raw,
                             )?
                         } else {
-                            add_interface(output, interface, &options, maximum_growth, endianness)?
+                            add_interface(
+                                output,
+                                interface,
+                                if metadata == Metadata::Strip {
+                                    &[]
+                                } else {
+                                    &options
+                                },
+                                maximum_growth,
+                                endianness,
+                            )?
                         };
                         if id != global_id {
                             return Err(Error::TransformMetadata(
@@ -145,7 +183,7 @@ where
                         }
                         report.interfaces += 1;
                     }
-                    other if preserve => match other {
+                    other if metadata == Metadata::Preserve => match other {
                         MetadataBlockKind::NameResolution { .. }
                         | MetadataBlockKind::InterfaceStatistics { .. } => {
                             validate_metadata_options(
@@ -206,7 +244,7 @@ where
                 if changed.interface.is_none() {
                     changed.interface = Some(0);
                 }
-                if preserve && block != PacketBlockKind::Classic {
+                if metadata == Metadata::Preserve && block != PacketBlockKind::Classic {
                     validate_packet_options(block, &options, changed.bytes() != frame.bytes())?;
                     if block == PacketBlockKind::Simple {
                         output.write_simple_frame(&changed)?;

@@ -13,6 +13,7 @@ mod plan;
 mod report;
 mod request;
 mod responder;
+pub mod tcp_vantage;
 
 pub use error::Error;
 pub use plan::{PlanRow, PlanSummary};

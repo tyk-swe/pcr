@@ -168,6 +168,12 @@ macro_rules! command_catalog {
             /// Measure how much of an operator capture a sensor capture can see.
             #[command(after_long_help = analyze::capture_fidelity::AFTER_LONG_HELP)]
             CaptureFidelity(analyze::capture_fidelity::CaptureFidelity) => ("analyze", "capture-fidelity"),
+            /// Classify planned SYN observations in a recorded capture.
+            #[command(after_long_help = analyze::tcp_vantage::AFTER_LONG_HELP)]
+            TcpVantage(analyze::tcp_vantage::TcpVantage) => ("analyze", "tcp-vantage"),
+            /// Build a retest checklist from an engagement journal and an optional evidence bundle.
+            #[command(after_long_help = analyze::retest::PLAN_AFTER_LONG_HELP)]
+            RetestPlan(analyze::retest::RetestPlan) => ("analyze", "retest-plan"),
             /// Compare findings between two aggregate JSON results for retest.
             #[command(after_long_help = analyze::retest::FINDINGS_AFTER_LONG_HELP)]
             FindingsDiff(analyze::retest::FindingsDiff) => ("analyze", "findings-diff"),

@@ -5023,3 +5023,212 @@ fn defender_view_rejects_metadata_over_the_retention_budget() {
         assert!(limited.stdout.is_empty());
     }
 }
+
+#[test]
+fn tcp_vantage_counts_only_planned_tuples_and_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("scenario.pcapng");
+    let labels = dir.path().join("labels.json");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scenario = root.join("examples/documents/scenario.json");
+    let build_args: Vec<std::ffi::OsString> = vec![
+        "packet".into(),
+        "scenario-build".into(),
+        scenario.into_os_string(),
+        "--write".into(),
+        capture.clone().into_os_string(),
+        "--labels".into(),
+        labels.into_os_string(),
+        "--link-type".into(),
+        "ethernet".into(),
+    ];
+    assert_success(&run(&build_args), &build_args);
+
+    let planned: Vec<std::ffi::OsString> = vec![
+        "analyze".into(),
+        "tcp-vantage".into(),
+        capture.clone().into_os_string(),
+        "--base-sequence".into(),
+        "1000".into(),
+        "--source".into(),
+        "192.0.2.10:40000".into(),
+        "--endpoint".into(),
+        "198.51.100.20:443".into(),
+        "--variants".into(),
+        "1".into(),
+        "--repeats".into(),
+        "3".into(),
+    ];
+    let text = assert_success(&run(&planned), &planned);
+    assert!(text.contains("syn_observations=3"), "{text}");
+    assert!(text.contains("distinct_attempts=1"), "{text}");
+
+    let unplanned: Vec<std::ffi::OsString> = planned
+        .iter()
+        .map(|arg| {
+            if arg == "198.51.100.20:443" {
+                "198.51.100.20:444".into()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let text = assert_success(&run(&unplanned), &unplanned);
+    assert!(text.contains("syn_observations=0"), "{text}");
+
+    let wrong_source_port: Vec<std::ffi::OsString> = planned
+        .iter()
+        .map(|arg| {
+            if arg == "192.0.2.10:40000" {
+                "192.0.2.10:40001".into()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let text = assert_success(&run(&wrong_source_port), &wrong_source_port);
+    assert!(text.contains("syn_observations=0"), "{text}");
+}
+
+#[test]
+fn retest_plan_verifies_an_anchored_bundle_and_orders_steps() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let journal = root.join("examples/documents/journal.json");
+    let scan = root.join("examples/documents/output-scan-success.json");
+    let hunt = root.join("examples/documents/output-hunt-success.json");
+    let scope = root.join("examples/documents/scope-v2.json");
+    let dir = tempfile::tempdir().unwrap();
+    let html = dir.path().join("report.html");
+    let bundle = dir.path().join("bundle.json");
+    let report_args: Vec<std::ffi::OsString> = vec![
+        "analyze".into(),
+        "report".into(),
+        scan.clone().into_os_string(),
+        hunt.clone().into_os_string(),
+        "--html".into(),
+        html.into_os_string(),
+        "--bundle".into(),
+        bundle.clone().into_os_string(),
+        "--journal".into(),
+        journal.clone().into_os_string(),
+        "--scope-file".into(),
+        scope.into_os_string(),
+    ];
+    assert_success(&run(&report_args), &report_args);
+
+    let args: Vec<std::ffi::OsString> = vec![
+        "analyze".into(),
+        "retest-plan".into(),
+        "--journal".into(),
+        journal.clone().into_os_string(),
+        "--bundle".into(),
+        bundle.clone().into_os_string(),
+    ];
+    let text = assert_success(&run(&args), &args);
+    assert!(text.contains("bundle_anchored=true"), "{text}");
+    assert!(text.contains("step=1 rerun_command=scan"), "{text}");
+    assert!(text.contains("step=2 rerun_command=hunt"), "{text}");
+
+    let mut gated = args.clone();
+    gated.push("--fail-on".into());
+    gated.push("high".into());
+    let output = run(&gated);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stdout(&output).contains("bundle_anchored=true"));
+
+    let mut tampered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bundle).unwrap()).unwrap();
+    tampered["report"]["findings"] = serde_json::json!([]);
+    let tampered_bundle = dir.path().join("tampered-bundle.json");
+    std::fs::write(
+        &tampered_bundle,
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let tampered_args: Vec<std::ffi::OsString> = vec![
+        "analyze".into(),
+        "retest-plan".into(),
+        "--journal".into(),
+        journal.clone().into_os_string(),
+        "--bundle".into(),
+        tampered_bundle.into_os_string(),
+        "--fail-on".into(),
+        "high".into(),
+    ];
+    let output = run(&tampered_args);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "tampered bundle should not pass the gate:\n{}",
+        stdout(&output)
+    );
+
+    let original =
+        packetcraftr_core::security::bundle::Bundle::parse(&std::fs::read(&bundle).unwrap())
+            .unwrap();
+    let source_list = original.report.sources.clone();
+    let write_sources = |sources| {
+        let mut report = original.report.clone();
+        report.sources = sources;
+        let replacement =
+            packetcraftr_core::security::bundle::Bundle::new(report, original.scope.clone());
+        std::fs::write(&bundle, serde_json::to_vec(&replacement).unwrap()).unwrap();
+    };
+    let scan_source = source_list
+        .iter()
+        .find(|entry| Path::new(&entry.path) == scan)
+        .unwrap();
+    let hunt_source = source_list
+        .iter()
+        .find(|entry| Path::new(&entry.path) == hunt)
+        .unwrap();
+
+    write_sources(vec![scan_source.clone()]);
+    let output = run(&gated);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("lacks a file source for 1 journaled result")
+    );
+    assert!(output.stdout.is_empty());
+
+    let changed = dir.path().join("changed.json");
+    let mut contents = std::fs::read(&hunt).unwrap();
+    contents.push(b' ');
+    std::fs::write(&changed, contents).unwrap();
+    let mut changed_source = hunt_source.clone();
+    changed_source.path = changed.to_string_lossy().into_owned();
+    write_sources(vec![scan_source.clone(), changed_source]);
+    let output = run(&gated);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not match its journaled sha256")
+    );
+    assert!(output.stdout.is_empty());
+
+    write_sources(vec![
+        scan_source.clone(),
+        hunt_source.clone(),
+        hunt_source.clone(),
+    ]);
+    let total_bytes =
+        std::fs::metadata(&scan).unwrap().len() + std::fs::metadata(&hunt).unwrap().len();
+    let mut bounded = args.clone();
+    bounded.extend([
+        "--fail-on".into(),
+        "critical".into(),
+        "--max-result-bytes".into(),
+        total_bytes.to_string().into(),
+    ]);
+    assert_success(&run(&bounded), &bounded);
+    *bounded.last_mut().unwrap() = (total_bytes - 1).to_string().into();
+    let output = run(&bounded);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    let mut limited = args;
+    limited.push("--max-result-bytes".into());
+    limited.push("1".into());
+    let output = run(&limited);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(!stdout(&output).contains("retest_plan"));
+}

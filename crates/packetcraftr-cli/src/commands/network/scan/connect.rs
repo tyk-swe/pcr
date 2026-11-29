@@ -12,7 +12,7 @@ use crate::{errors::CliError, invocation::StreamEncoder};
 pub(super) struct Request {
     pub(super) followup: followup::ConnectRequest,
     pub(super) plan: super::output::plan::Plan,
-    pub(super) policy: crate::command_options::HostnamePolicyArgs,
+    pub(super) policy: packetcraftr::policy::Policy,
 }
 
 pub(super) fn run(
@@ -26,7 +26,6 @@ pub(super) fn run(
         plan,
         policy,
     } = request;
-    let policy = crate::system::resolve_policy(invocation, policy)?;
     policy.validate().map_err(CliError::classified)?;
     let client: Client = client(
         invocation,

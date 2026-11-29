@@ -149,10 +149,22 @@ pub(super) fn run(
     invocation: &crate::invocation::Invocation,
     arguments: Args,
 ) -> Result<(), CliError> {
-    match preparation::prepare(invocation, arguments)? {
+    match preparation::prepare(
+        invocation,
+        arguments,
+        packetcraftr::scan::profile::curated::DOCUMENT,
+    )? {
         Planned::List(request) => list::run(invocation, request),
         Planned::Connect(request) => connect::run(invocation, request),
         Planned::Raw(request) => raw::run(invocation, request),
+        Planned::PlanOnly(plan) => {
+            let gate = crate::command_options::PlanGateArgs {
+                plan_only: true,
+                plan_digest: None,
+            };
+            crate::system::enforce_plan_gate(invocation, &gate, "scan", Some(&plan))?;
+            Ok(())
+        }
     }
 }
 

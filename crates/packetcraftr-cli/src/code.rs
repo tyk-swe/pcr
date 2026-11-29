@@ -69,3 +69,5 @@ pub(crate) const PolicyTreeOutputLimit: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("policy.tree_output_limit");
 pub(crate) const PolicyVerifyReportLimit: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("policy.verify_report_limit");
+pub(crate) const PolicyPlanDigest: packetcraftr_core::error::Code =
+    packetcraftr_core::error::Code::new("policy.plan_digest");

@@ -227,6 +227,8 @@ pub(crate) const PolicyScanDurationLimit: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("policy.scan_duration_limit");
 pub(crate) const PolicyScanPipelineLimit: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("policy.scan_pipeline_limit");
+pub(crate) const PolicyScopeWindow: packetcraftr_core::error::Code =
+    packetcraftr_core::error::Code::new("policy.scope_window");
 pub(crate) const PolicySourceOwnership: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("policy.source_ownership");
 pub(crate) const PolicyTracerouteDurationLimit: packetcraftr_core::error::Code =

@@ -2390,6 +2390,48 @@ mod differential {
     }
 
     #[test]
+    fn nat_mapping_ignores_unplanned_reception_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let campaign_path = dir.path().join("campaign.json");
+        let log_path = dir.path().join("receptions.jsonl");
+        std::fs::write(&campaign_path, campaign()).unwrap();
+        let poison = |attempt_seq: u32, source: &str, digest: u8| {
+            serde_json::to_vec(&lib::ReceptionRecord {
+                variant_index: 0,
+                attempt_seq,
+                source: source.parse().unwrap(),
+                payload_sha256: packetcraftr_core::field::hex::compact_hex(&[digest; 32]),
+            })
+            .unwrap()
+        };
+        let mut log = reception(u32::MAX);
+        log.push(b'\n');
+        log.extend(poison(999, "198.51.100.9:40000", 0x11));
+        log.push(b'\n');
+        log.extend(poison(7, "203.0.113.9:40000", 0x22));
+        log.push(b'\n');
+        log.extend(reception(7));
+        log.push(b'\n');
+        std::fs::write(&log_path, log).unwrap();
+        let args = [
+            "network",
+            "nat-mapping",
+            log_path.to_str().unwrap(),
+            "--campaign",
+            campaign_path.to_str().unwrap(),
+            "--expected-source",
+            "192.0.2.1:40000",
+        ];
+        let text = super::assert_success(&super::run(&args), &args);
+        assert!(
+            text.contains("records=2 sources=1 behavior=preserved"),
+            "{text}"
+        );
+        assert!(!text.contains("198.51.100.9"), "{text}");
+        assert!(!text.contains("203.0.113.9"), "{text}");
+    }
+
+    #[test]
     fn differential_join_rejects_reception_aliasing() {
         let mut value: Value = serde_json::from_slice(&campaign()).unwrap();
         value["result"]["attempts"][0]["attempt_seq"] = json!(u64::from(u32::MAX) + 1);
@@ -4853,6 +4895,57 @@ fn dns_does_not_classify_an_older_fragmented_response_as_a_duplicate() {
         transactions[2]["original_response"], transactions[1]["response"],
         "{output}"
     );
+}
+
+#[test]
+fn scenario_labels_match_generated_frames_and_timestamps() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let scenario =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents/scenario.json");
+    let capture = dir.path().join("scenario.pcapng");
+    let labels = dir.path().join("labels.json");
+    let args = [
+        "packet",
+        "scenario-build",
+        scenario.to_str().unwrap(),
+        "--write",
+        capture.to_str().unwrap(),
+        "--labels",
+        labels.to_str().unwrap(),
+        "--link-type",
+        "ethernet",
+    ];
+    assert_success(&run(&args), &args);
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&labels).unwrap()).unwrap();
+    let labels = document["frames"].as_array().unwrap();
+    let frames = packetcraftr_core::capture_file::Reader::with_limits(
+        std::fs::File::open(&capture).unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+    assert_eq!(frames.len(), labels.len());
+    assert!(frames.len() > 1);
+    for (index, (frame, label)) in frames.iter().zip(labels).enumerate() {
+        assert_eq!(label["frame"], index + 1);
+        assert_eq!(
+            label["sha256"],
+            packetcraftr_core::field::hex::compact_hex(&Sha256::digest(frame.bytes()))
+        );
+        assert_eq!(label["captured_bytes"], frame.bytes().len());
+        assert_eq!(
+            label["timestamp_offset_ms"].as_u64().unwrap() as u128,
+            frame
+                .timestamp
+                .unwrap()
+                .duration_since(frames[0].timestamp.unwrap())
+                .unwrap()
+                .as_millis()
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use packetcraftr_core::error::{Classification, Kind};
 
-use crate::commands::Generate;
+use crate::commands::{CommandExit, Generate};
 use crate::errors::{CliError, exit_codes_help};
 use crate::output::contract::{Command, Format, OUTPUT_FORMATS_HELP};
 use crate::terminal::emit_stdout_document;
@@ -69,7 +69,7 @@ impl Generate for Args {
         self,
         invocation: &crate::invocation::Invocation,
         _command_factory: fn() -> clap::Command,
-    ) -> Result<(), CliError> {
+    ) -> Result<CommandExit, CliError> {
         let format = invocation.format;
         if format != Format::Text {
             return Err(CliError::new(
@@ -77,7 +77,8 @@ impl Generate for Args {
                 format!("topics prints text only, not --output {format}"),
             ));
         }
-        emit_stdout_document(invocation, &render(self.name.as_deref())?)
+        emit_stdout_document(invocation, &render(self.name.as_deref())?)?;
+        Ok(CommandExit::SUCCESS)
     }
 }
 

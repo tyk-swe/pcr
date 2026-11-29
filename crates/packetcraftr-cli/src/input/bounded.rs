@@ -254,6 +254,7 @@ pub(crate) fn read_bounded_json_document(
             format!("document {} exceeds {max_bytes} byte limit", path.display()),
         ));
     }
+    control.check()?;
     Ok(bytes)
 }
 

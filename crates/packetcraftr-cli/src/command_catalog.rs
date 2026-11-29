@@ -153,6 +153,12 @@ macro_rules! command_catalog {
             /// Reconstruct HTTP/3 exchanges from an encrypted QUIC capture.
             #[command(after_long_help = "Requires --keylog with NSS TLS secrets for the captured QUIC connections.\n\nExample:\n  packetcraftr analyze http3 capture.pcapng --keylog keys.log")]
             Http3(analyze::http3::Args) = "http3" [Text, Json, Ndjson] => ("analyze", "http3"),
+            /// Write a synthetic capture with a ground-truth label for each frame.
+            #[command(after_long_help = packet::scenario::AFTER_LONG_HELP)]
+            ScenarioBuild(packet::scenario::ScenarioBuild) => ("packet", "scenario-build"),
+            /// Classify source address and port stability from recorded receptions.
+            #[command(after_long_help = network::nat_mapping::AFTER_LONG_HELP)]
+            NatMapping(network::nat_mapping::NatMapping) => ("network", "nat-mapping"),
             /// Build a hash-chained engagement journal from aggregate JSON results.
             #[command(after_long_help = analyze::journal::BUILD_AFTER_LONG_HELP)]
             JournalBuild(analyze::journal::Build) => ("analyze", "journal-build"),

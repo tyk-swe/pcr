@@ -58,6 +58,29 @@ struct Aggregate {
     cipher_suites: BTreeMap<u16, u64>,
 }
 
+fn charge(remaining: &mut usize, value_bytes: usize) -> Result<(), CliError> {
+    *remaining = remaining
+        .checked_sub(value_bytes.saturating_add(64))
+        .ok_or_else(|| {
+            CliError::new(
+                Kind::Usage,
+                "defender-view metadata exceeds --max-metadata-bytes",
+            )
+        })?;
+    Ok(())
+}
+
+fn count(values: &mut BTreeMap<u16, u64>, key: u16, remaining: &mut usize) -> Result<(), CliError> {
+    match values.entry(key) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            charge(remaining, size_of::<(u16, u64)>())?;
+            entry.insert(1);
+        }
+    }
+    Ok(())
+}
+
 fn retain(
     values: &mut BTreeSet<String>,
     value: &str,
@@ -66,14 +89,7 @@ fn retain(
     if values.contains(value) {
         return Ok(());
     }
-    *remaining = remaining
-        .checked_sub(value.len().saturating_add(64))
-        .ok_or_else(|| {
-            CliError::new(
-                Kind::Usage,
-                "defender-view metadata exceeds --max-metadata-bytes",
-            )
-        })?;
+    charge(remaining, value.len())?;
     values.insert(value.to_owned());
     Ok(())
 }
@@ -105,11 +121,16 @@ impl Aggregate {
         if let Some(server) = &session.server {
             self.with_server += 1;
             retain(&mut self.ja3s, &server.ja3s, &mut self.remaining)?;
-            *self
-                .selected_versions
-                .entry(server.selected_version)
-                .or_default() += 1;
-            *self.cipher_suites.entry(server.cipher_suite).or_default() += 1;
+            count(
+                &mut self.selected_versions,
+                server.selected_version,
+                &mut self.remaining,
+            )?;
+            count(
+                &mut self.cipher_suites,
+                server.cipher_suite,
+                &mut self.remaining,
+            )?;
             if let Some(alpn) = &server.alpn {
                 retain(&mut self.alpn, alpn, &mut self.remaining)?;
             }

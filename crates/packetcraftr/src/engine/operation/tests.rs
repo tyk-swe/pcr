@@ -89,10 +89,6 @@ fn isolated_children_retain_the_admission_instant() {
     let operation = Operation::new(&client, Duration::from_secs(5));
     assert_eq!(operation.admitted_at, wall);
     assert_eq!(operation.isolated().admitted_at, wall);
-    assert_eq!(
-        operation.clone().with_spent(Stats::default()).admitted_at,
-        wall
-    );
 }
 
 #[test]

@@ -4955,14 +4955,22 @@ fn defender_view_rejects_metadata_over_the_retention_budget() {
     let args = ["analyze", "defender-view", path];
     let report = assert_success(&run(&args), &args);
     assert!(report.lines().any(|line| line.starts_with("alpn ")));
-    let limited = run(&[
-        "analyze",
-        "defender-view",
-        path,
-        "--max-metadata-bytes",
-        "1",
-    ]);
-    assert!(!limited.status.success());
-    assert!(String::from_utf8_lossy(&limited.stderr).contains("--max-metadata-bytes"));
-    assert!(limited.stdout.is_empty());
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("selected_version "))
+    );
+    assert!(report.lines().any(|line| line.starts_with("cipher_suite ")));
+    for budget in ["1", "610"] {
+        let limited = run(&[
+            "analyze",
+            "defender-view",
+            path,
+            "--max-metadata-bytes",
+            budget,
+        ]);
+        assert!(!limited.status.success());
+        assert!(String::from_utf8_lossy(&limited.stderr).contains("--max-metadata-bytes"));
+        assert!(limited.stdout.is_empty());
+    }
 }

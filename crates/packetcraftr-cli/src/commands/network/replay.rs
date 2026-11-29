@@ -257,7 +257,7 @@ fn replay_plan_summary(
     let mut hasher = Sha256::new();
     hasher.update(
         format!(
-            "packetcraftr.replay-plan/v1\npolicy={policy_digest}\nrepeat={}\ninter_pass_delay_ms={}\nmax_duration_ms={}\nlink_mode={:?}\ntiming={timing_line}\nmax_gap_ms={}\nallow_permissive_live={}\nfilter={}\nfallback={fallback_line}\ninterface_maps={}\nfilter_maps={}\n",
+            "packetcraftr.replay-plan/v2\npolicy={policy_digest}\nrepeat={}\ninter_pass_delay_ms={}\nmax_duration_ms={}\nlink_mode={:?}\ntiming={timing_line}\nmax_gap_ms={}\nallow_permissive_live={}\n",
             arguments.repeat,
             arguments.inter_pass_delay_ms,
             arguments.duration.max_duration().as_millis(),
@@ -266,12 +266,17 @@ fn replay_plan_summary(
                 .max_gap_ms
                 .map_or_else(|| "-".to_owned(), |value| value.to_string()),
             arguments.allow_permissive_live,
-            arguments.filter.as_deref().unwrap_or("-"),
-            arguments.interface_maps.join(","),
-            arguments.filter_maps.join(","),
         )
         .as_bytes(),
     );
+    let routing = serde_json::json!([
+        arguments.filter,
+        fallback_line,
+        arguments.interface_maps,
+        arguments.filter_maps,
+    ]);
+    hasher.update(routing.to_string().as_bytes());
+    hasher.update(b"\n");
     let mut frames: u64 = 0;
     let mut wire_bytes: u64 = 0;
     while let Some(frame) = reader.next_exact_frame().map_err(CliError::classified)? {

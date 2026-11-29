@@ -124,7 +124,8 @@ where
     )
 }
 
-pub(super) fn run_observations<R, F>(
+/// Analyzes physical observations without requiring capture timestamps.
+pub fn run_observations<R, F>(
     reader: &mut Reader<R>,
     registry: Arc<Registry>,
     options: &Options<'_>,

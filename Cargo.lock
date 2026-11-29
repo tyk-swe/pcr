@@ -644,6 +644,7 @@ dependencies = [
  "clap_lex",
  "clap_mangen",
  "ctrlc",
+ "libc",
  "packetcraftr",
  "packetcraftr-core",
  "packetcraftr-netio",

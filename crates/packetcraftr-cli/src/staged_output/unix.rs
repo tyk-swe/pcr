@@ -7,7 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,6 +17,11 @@ use rustix::io::Errno;
 use super::{Existing, Publication, before_publish};
 use crate::cancellation::{StagedEntry, StagedRegistration};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(super) use macos::names_alias;
+
 pub(super) type Permissions = Mode;
 
 /// The parent directory, opened once when staging starts.
@@ -25,7 +30,18 @@ pub(super) struct Directory(Arc<OwnedFd>);
 
 impl Directory {
     pub(super) fn open(requested: &Path) -> io::Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        let access = OFlags::PATH;
+        #[cfg(target_os = "macos")]
+        let access = OFlags::from_bits_retain(libc::O_SEARCH as u32);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "macos"
+        )))]
+        let access = OFlags::RDONLY;
+        let flags = access | OFlags::DIRECTORY | OFlags::CLOEXEC;
         Ok(Self(Arc::new(rustix::fs::open(
             requested,
             flags,
@@ -314,7 +330,7 @@ impl StagedEntry for StagingName {
 }
 
 /// Whether `name` in `directory` is a link to `file` itself.
-fn names(directory: &OwnedFd, name: &OsStr, file: &File) -> io::Result<bool> {
+fn names(directory: &OwnedFd, name: &OsStr, file: impl AsFd) -> io::Result<bool> {
     let entry = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(same_object(&entry, &rustix::fs::fstat(file)?))
 }

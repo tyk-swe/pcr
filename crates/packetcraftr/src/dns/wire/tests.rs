@@ -184,6 +184,113 @@ fn response_decodes_answer_and_metadata() {
     assert!(metadata.edns.is_none());
 }
 
+fn unknown_record(owner: &str, type_code: u16, rdata: Vec<u8>) -> Record {
+    Record {
+        owner: owner.parse().unwrap(),
+        class: 1,
+        ttl: 60,
+        value: RecordValue::Unknown {
+            type_code,
+            rdata: rdata.into(),
+        },
+    }
+}
+
+fn wire_name(name: &str) -> Vec<u8> {
+    let name: super::super::Name = name.parse().unwrap();
+    let mut wire = Vec::new();
+    for label in name.labels() {
+        wire.push(u8::try_from(label.len()).unwrap());
+        wire.extend_from_slice(label);
+    }
+    wire.push(0);
+    wire
+}
+
+fn signature(owner: &str, covered: u16, labels: u8, signer: &str) -> Record {
+    let mut rdata = vec![0; 18];
+    rdata[..2].copy_from_slice(&covered.to_be_bytes());
+    rdata[2] = 15;
+    rdata[3] = labels;
+    rdata.extend(wire_name(signer));
+    rdata.extend([1; 64]);
+    unknown_record(owner, 46, rdata)
+}
+
+fn nsec(owner: &str, next: &str) -> Record {
+    let mut rdata = wire_name(next);
+    rdata.extend([0, 6, 0x40, 0, 0, 0, 0, 3]);
+    unknown_record(owner, 47, rdata)
+}
+
+#[test]
+fn response_retains_dname_and_signature_for_the_accepted_alias() {
+    let dname = unknown_record("TEST.", 39, wire_name("Redirect.invalid."));
+    let dname_signature = signature("test.", 39, 1, "test.");
+    let cname = Record {
+        value: RecordValue::Cname("EXAMPLE.redirect.invalid.".parse().unwrap()),
+        ..a_answer()
+    };
+    let target = Record {
+        owner: "example.redirect.invalid.".parse().unwrap(),
+        ..a_answer()
+    };
+    let bytes = message(|dns| {
+        dns.answers = vec![
+            dname.clone(),
+            unknown_record("test.", 39, wire_name("wrong.invalid.")),
+            dname_signature.clone(),
+            signature("test.", 16, 1, "test."),
+            cname.clone(),
+            target.clone(),
+        ];
+    });
+
+    let response = decode(&bytes).unwrap();
+    assert_eq!(response.answers, [dname, dname_signature, cname, target]);
+    assert_eq!(response.metadata.rejected_record_count, 2);
+}
+
+#[test]
+fn response_retains_wildcard_proof_without_an_apex_record() {
+    let query = "example.a.w.test.";
+    let answer = Record {
+        owner: query.parse().unwrap(),
+        ..a_answer()
+    };
+    let nsec_proof = nsec("start.0.w.test.", "B.w.test.");
+    let nsec_signature = signature("START.0.W.TEST.", 47, 4, "test.");
+    for labels in [2, 4] {
+        let answer_signature = signature(query, 1, labels, "TEST.");
+        let bytes = message(|dns| {
+            dns.questions[0].name = answer.owner.clone();
+            dns.answers = vec![answer.clone(), answer_signature.clone()];
+            dns.authorities = vec![
+                nsec_proof.clone(),
+                nsec_signature.clone(),
+                nsec("b.w.test.", "c.w.test."),
+                signature("b.w.test.", 47, 3, "test."),
+                nsec("b.a.w.test.", "z.a.w.test."),
+                signature("b.a.w.test.", 47, 4, "test."),
+            ];
+        });
+
+        let response =
+            decode_response(&bytes, query, QueryType::A, ID, MessageLimits::default()).unwrap();
+        assert_eq!(response.answers, [answer.clone(), answer_signature]);
+        if labels == 2 {
+            assert_eq!(
+                response.authorities,
+                [nsec_proof.clone(), nsec_signature.clone()]
+            );
+            assert_eq!(response.metadata.rejected_record_count, 4);
+        } else {
+            assert!(response.authorities.is_empty());
+            assert_eq!(response.metadata.rejected_record_count, 6);
+        }
+    }
+}
+
 #[test]
 fn rejection_indexes_preserve_wire_positions_around_edns() {
     let bytes = message(|dns| dns.additionals.extend([a_answer(), opt(0, 0), a_answer()]));

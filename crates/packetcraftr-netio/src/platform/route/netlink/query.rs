@@ -7,7 +7,8 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     Handle, RouteMessageBuilder,
     packet_route::route::{
-        RouteAddress, RouteAttribute, RouteMetric, RouteNextHopFlags, RouteType,
+        RouteAddress, RouteAttribute, RouteMetric, RouteNextHop, RouteNextHopFlags, RouteType,
+        RouteVia,
     },
 };
 
@@ -15,6 +16,7 @@ use crate::platform::common::os_error;
 use crate::platform::interface::netlink::{query_interface, query_local_addresses};
 use crate::route::normalize::{NativeRouteSnapshot, finish_route};
 use crate::{
+    NativeCapability, Unsupported,
     interface::{self, Id as InterfaceId},
     route::{self, Decision, SelectionReason},
 };
@@ -42,14 +44,12 @@ pub(in crate::platform) async fn query_route(
 
     let mut output_index = None;
     let mut selected_source = None;
-    let mut next_hop = None;
     let mut route_mtu = None;
     let mut multipath = None;
     for attribute in &reply.attributes {
         match attribute {
             RouteAttribute::Oif(index) => output_index = Some(*index),
             RouteAttribute::PrefSource(address) => selected_source = route_address(address),
-            RouteAttribute::Gateway(address) => next_hop = route_address(address),
             RouteAttribute::Metrics(metrics) => {
                 route_mtu = metrics.iter().find_map(|metric| match metric {
                     RouteMetric::Mtu(mtu) => Some(*mtu),
@@ -68,16 +68,8 @@ pub(in crate::platform) async fn query_route(
     }
     if let Some(next_hop_entry) = multipath {
         output_index.get_or_insert(next_hop_entry.interface_index);
-        if next_hop.is_none() {
-            next_hop = next_hop_entry.attributes.iter().find_map(|attribute| {
-                if let RouteAttribute::Gateway(address) = attribute {
-                    route_address(address)
-                } else {
-                    None
-                }
-            });
-        }
     }
+    let next_hop = route_next_hop(&reply.attributes, multipath, destination)?;
     let output_index = output_index
         .or_else(|| interface_hint.as_ref().map(|interface| interface.index))
         .ok_or_else(|| route::Error::InvalidResponse {
@@ -109,6 +101,47 @@ pub(in crate::platform) async fn query_route(
             selection_reason,
         },
     )
+}
+
+fn route_next_hop(
+    attributes: &[RouteAttribute],
+    multipath: Option<&RouteNextHop>,
+    destination: IpAddr,
+) -> Result<Option<IpAddr>, route::Error> {
+    for attribute in attributes
+        .iter()
+        .chain(multipath.into_iter().flat_map(|hop| &hop.attributes))
+    {
+        let via = match attribute {
+            RouteAttribute::Gateway(address) => {
+                if let Some(address) = route_address(address) {
+                    return Ok(Some(address));
+                }
+                continue;
+            }
+            RouteAttribute::Via(RouteVia::Inet(address)) => IpAddr::V4(*address),
+            RouteAttribute::Via(RouteVia::Inet6(address)) => IpAddr::V6(*address),
+            RouteAttribute::Via(_) => {
+                return Err(Unsupported::new(
+                    NativeCapability::Route,
+                    "Linux returned a non-IP route gateway",
+                )
+                .into());
+            }
+            _ => continue,
+        };
+        if via.is_ipv4() != destination.is_ipv4() {
+            return Err(Unsupported::new(
+                NativeCapability::Route,
+                format!(
+                    "route to {destination} uses a gateway {via} in a different address family"
+                ),
+            )
+            .into());
+        }
+        return Ok(Some(via));
+    }
+    Ok(None)
 }
 
 fn netlink_errno(error: &rtnetlink::Error) -> Option<i32> {
@@ -236,5 +269,31 @@ fn route_address(address: &RouteAddress) -> Option<IpAddr> {
         RouteAddress::Inet(address) => Some(IpAddr::V4(*address)),
         RouteAddress::Inet6(address) => Some(IpAddr::V6(*address)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_family_route_via_is_unsupported() {
+        let destination = "192.0.2.10".parse().unwrap();
+        let via = RouteAttribute::Via(RouteVia::Inet6("fe80::1".parse().unwrap()));
+        let mut hop = RouteNextHop::default();
+        hop.attributes = vec![via.clone()];
+
+        for result in [
+            route_next_hop(&[via], None, destination),
+            route_next_hop(&[], Some(&hop), destination),
+        ] {
+            assert!(matches!(
+                result,
+                Err(route::Error::Unsupported(Unsupported {
+                    capability: NativeCapability::Route,
+                    ..
+                }))
+            ));
+        }
     }
 }

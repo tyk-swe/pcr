@@ -5,7 +5,7 @@
 
 use crate::codec::{DecodeContext, EncodeContext, Error};
 use crate::field;
-use crate::protocol::common::{invalid, unsupported};
+use crate::protocol::common::{invalid, truncated, unsupported};
 use crate::protocol::message::{
     MAX_RECORDS, Reader, Records, Writer, message_codec, number, record,
 };
@@ -44,6 +44,39 @@ crate::layer::reflective_layer! {
 message_codec!(Ripv2Codec, Ripv2, ripv2_schema);
 
 const NAME: &str = crate::protocol::BuiltinProtocol::Ripv2.as_str();
+const RIP_HEADER_LEN: usize = 4;
+const RIP_ENTRY_LEN: usize = 20;
+const KEYED_AUTH_HEADER: [u8; 4] = [0xff, 0xff, 0, 3];
+const KEYED_AUTH_TRAILER: [u8; 4] = [0xff, 0xff, 0, 1];
+
+fn ripv2_entries_end(input: &[u8]) -> Result<usize, Error> {
+    let Some(auth) = input
+        .get(RIP_HEADER_LEN..)
+        .filter(|entry| entry.starts_with(&KEYED_AUTH_HEADER))
+    else {
+        return Ok(input.len());
+    };
+    let auth = auth
+        .first_chunk::<RIP_ENTRY_LEN>()
+        .ok_or_else(|| truncated(NAME, RIP_HEADER_LEN + RIP_ENTRY_LEN, input.len()))?;
+    // RFC 4822 counts the RIP header in the packet length and excludes the trailer marker from the digest length.
+    let end = usize::from(u16::from_be_bytes([auth[4], auth[5]]));
+    let digest_len = usize::from(auth[7]);
+    if end < RIP_HEADER_LEN + RIP_ENTRY_LEN
+        || !(end - RIP_HEADER_LEN).is_multiple_of(RIP_ENTRY_LEN)
+        || digest_len == 0
+    {
+        return Err(invalid(NAME, "invalid keyed authentication lengths"));
+    }
+    let trailer_len = KEYED_AUTH_TRAILER.len() + digest_len;
+    let trailer = input
+        .get(end..)
+        .ok_or_else(|| truncated(NAME, end + trailer_len, input.len()))?;
+    if trailer.len() != trailer_len || !trailer.starts_with(&KEYED_AUTH_TRAILER) {
+        return Err(invalid(NAME, "invalid keyed authentication trailer"));
+    }
+    Ok(end)
+}
 
 pub(super) fn begin_rip_encode(
     name: &'static str,
@@ -69,7 +102,7 @@ pub(super) fn parse_rip_wire(
 ) -> Result<(u8, Records, Vec<crate::layout::FieldLayout>), Error> {
     let mut r = Reader::new(name, b);
     r.mark(0, 0..1);
-    r.mark(1, 4..b.len());
+    r.mark(1, RIP_HEADER_LEN..b.len());
     let command = r.u8()?;
     if !matches!(command, 1 | 2) {
         return Err(invalid(name, "invalid command"));
@@ -80,12 +113,22 @@ pub(super) fn parse_rip_wire(
     if r.u16()? != 0 {
         return Err(invalid(name, "reserved header is nonzero"));
     }
+    let entries_end = if version == 2 {
+        ripv2_entries_end(b)?
+    } else {
+        b.len()
+    };
     let mut routes = Records::default();
     while r.left() > 0 {
         if routes.0.len() == MAX_RECORDS {
             return Err(invalid(name, "too many routes"));
         }
-        routes.0.push(parse_entry(r.take(20)?)?);
+        let entry = if r.pos == entries_end {
+            record([("authentication", Bytes::copy_from_slice(r.rest()).into())])
+        } else {
+            parse_entry(r.take(RIP_ENTRY_LEN)?)?
+        };
+        routes.0.push(entry);
     }
     Ok((command, routes, r.take_layouts()))
 }
@@ -93,9 +136,11 @@ pub(super) fn parse_rip_wire(
 impl Ripv2 {
     fn encode_wire(&self, c: &EncodeContext<'_>) -> Result<Vec<u8>, Error> {
         let mut w = begin_rip_encode(NAME, self.command, 2, c)?;
-        for r in &self.routes.0 {
+        for (index, r) in self.routes.0.iter().enumerate() {
             if let Some(field::Value::Bytes(auth)) = r.get("authentication") {
-                if auth.len() != 20 || auth[..2] != [255, 255] {
+                let trailer =
+                    index + 1 == self.routes.0.len() && auth.starts_with(&KEYED_AUTH_TRAILER);
+                if !auth.starts_with(&[0xff, 0xff]) || (auth.len() != RIP_ENTRY_LEN && !trailer) {
                     return Err(invalid(NAME, "invalid authentication entry"));
                 }
                 w.put(auth)?;
@@ -129,6 +174,9 @@ impl Ripv2 {
     ) -> Result<(Self, Vec<crate::layout::FieldLayout>), Error> {
         let (command, routes, layouts) = parse_rip_wire(NAME, 2, &b, |p| {
             let family = u16::from_be_bytes([p[0], p[1]]);
+            if p.starts_with(&KEYED_AUTH_TRAILER) {
+                return Err(invalid(NAME, "unexpected keyed authentication trailer"));
+            }
             if family == 65535 {
                 return Ok(record([(
                     "authentication",

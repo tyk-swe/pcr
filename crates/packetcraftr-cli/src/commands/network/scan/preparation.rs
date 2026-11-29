@@ -140,8 +140,7 @@ pub(super) fn prepare(
             ),
         ));
     }
-    let plan_only_needs_build =
-        gate.plan_only && !list && (discovery.is_some() || reverse_dns.is_some() || traceroute);
+    let list = list && !gate.plan_only;
     let policy = crate::system::resolve_policy(invocation, policy)?;
     let gate_plan = if gate.active() {
         let schedule_lines = format!(
@@ -158,7 +157,7 @@ pub(super) fn prepare(
         );
         let udp_required = transports.contains(&Transport::Udp)
             || discovery_probes.contains(&arguments::DiscoveryProbe::Udp);
-        let prepared_discovery = if !list || plan_only_needs_build {
+        let prepared_discovery = if !list {
             Some(
                 super::selection::DiscoveryRequest {
                     mode: discovery,
@@ -225,7 +224,7 @@ pub(super) fn prepare(
         None
     };
 
-    if list || (gate.plan_only && !plan_only_needs_build) {
+    if list {
         validate_list_options(true, discovery, &reverse_dns, traceroute)?;
 
         let diagnostic = !tcp_scan.is_syn();
@@ -406,55 +405,58 @@ pub(super) fn prepare(
         &built.request,
     );
     let reverse_dns = reverse_dns
-        .map(crate::command_options::parse_target)
-        .transpose()?;
-    if gate.plan_only {
-        if selected_method == method::Method::Connect
-            && let Some(server) = reverse_dns.clone()
-        {
+        .map(|server| {
+            let transport = if selected_method == method::Method::Connect {
+                packetcraftr::dns::TransportMode::Tcp
+            } else if route.supports_kernel_tcp() {
+                packetcraftr::dns::TransportMode::UdpThenTcp
+            } else {
+                packetcraftr::dns::TransportMode::Udp
+            };
             super::validated_reverse_dns(
                 followup::ReverseDns {
-                    server,
+                    server: crate::command_options::parse_target(server)?,
                     server_port: reverse_dns_port,
-                    transport: packetcraftr::dns::TransportMode::Tcp,
+                    transport,
                 },
                 &built.request,
-            )?;
-        }
+            )
+        })
+        .transpose()?;
+    if gate.plan_only {
         let mut plan = gate_plan
             .ok_or_else(|| {
                 CliError::new(Kind::Internal, "scan plan-only preparation lost its plan")
             })?
             .summary;
         let candidates = candidate_upper_bound(&built.request.targets, &policy, max_targets);
+        let discovery = &built.request.discovery;
         let probes_per_target = built.request.endpoints.len()
-            + if built.request.discovery.runs() {
-                built.request.discovery.probes.len()
+            + if discovery.runs() {
+                discovery.probes.len()
             } else {
                 0
             };
+        let explicit_neighbor = discovery.runs() && discovery.neighbor;
+        let implicit_neighbor = !explicit_neighbor
+            && probes_per_target > 0
+            && selected_method == method::Method::Raw
+            && built.request.route.link_mode != packetcraftr_netio::link::Mode::Layer3;
+        let trace_packets = trace_stage
+            .as_ref()
+            .map_or(0, |stage| stage.plan().max_probes);
         plan.packets = candidates
-            .saturating_mul(probes_per_target as u64)
-            .saturating_mul(u64::from(built.request.attempts));
+            .saturating_mul((probes_per_target + usize::from(explicit_neighbor)) as u64)
+            .saturating_mul(u64::from(built.request.attempts))
+            .saturating_add(candidates.saturating_mul(u64::from(implicit_neighbor)))
+            .saturating_add(trace_packets as u64);
         return Ok(Planned::PlanOnly(plan));
     }
     if selected_method == method::Method::Connect {
-        let reverse = reverse_dns
-            .map(|server| {
-                super::validated_reverse_dns(
-                    followup::ReverseDns {
-                        server,
-                        server_port: reverse_dns_port,
-                        transport: packetcraftr::dns::TransportMode::Tcp,
-                    },
-                    &built.request,
-                )
-            })
-            .transpose()?;
         return Ok(Planned::Connect(connect::Request {
             followup: followup::ConnectRequest {
                 scan: built.request,
-                reverse_dns: reverse,
+                reverse_dns,
             },
             plan,
             policy,
@@ -468,7 +470,6 @@ pub(super) fn prepare(
         queue_limits: built.queue_limits,
         trace_stage,
         reverse_dns,
-        reverse_dns_port,
     }))
 }
 

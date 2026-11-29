@@ -104,6 +104,22 @@ fn substitute_staging(directory: &Path, destination: &Path) -> PathBuf {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+fn publish_requires_search_and_write_without_directory_listing() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path();
+    let destination = parent.join("capture.pcap");
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let result = StagedFile::stage(&invocation(), &destination).and_then(|mut file| {
+        file.as_file_mut().write_all(b"capture").unwrap();
+        file.persist()
+    });
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), b"capture");
+}
+
+#[test]
 fn publication_rejects_replaced_parent() {
     for &strategy in STRATEGIES {
         for stage in MODES {

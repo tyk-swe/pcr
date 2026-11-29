@@ -17,7 +17,7 @@ use crate::{
     output::contract::{Command, Format},
 };
 pub(super) use input::{read, source};
-pub(super) use options::Bounds;
+pub(super) use options::{Bounds, DEFAULT_MAX_RESULT_BYTES};
 use packetcraftr_core::{
     error::Kind,
     security::{self, Report},

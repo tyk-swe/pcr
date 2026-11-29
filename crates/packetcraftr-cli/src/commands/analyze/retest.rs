@@ -13,7 +13,7 @@ use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
-pub(crate) const PLAN_AFTER_LONG_HELP: &str = r"Build an ordered checklist of commands and recorded digests from an engagement journal. With --bundle, verify the journal head. Failure gates require a file for every distinct journaled result and evaluate its verified bytes. The combined input files must fit within --max-result-bytes.
+pub(crate) const PLAN_AFTER_LONG_HELP: &str = r"Build an ordered checklist of commands and recorded digests from an engagement journal. With --bundle, verify the journal head. Failure gates evaluate journaled commands supported by analyze report. At least one such result is required, and every distinct result of those commands must have a file with matching bytes. All records still appear in the checklist. The combined bytes read from input files must fit within --max-result-bytes.
 
 Example:
   packetcraftr analyze retest-plan --journal journal.json --bundle bundle.json";
@@ -77,49 +77,94 @@ fn journaled_gate_fails(
     bounds: &Bounds,
 ) -> Result<bool, CliError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut missing: BTreeSet<&str> = journal
+    let mut results: BTreeMap<&str, (&str, Vec<&Path>)> = BTreeMap::new();
+    for record in journal
         .records
         .iter()
-        .map(|record| record.result_sha256.as_str())
-        .collect();
-    if missing.is_empty() {
-        return Err(invalid(
-            "failure gates require at least one journaled result",
-        ));
-    }
-    let mut sources = BTreeMap::new();
-    for entry in &bundle.sources {
-        let path = Path::new(&entry.path);
-        if crate::input::is_stdin_path(path) || !missing.remove(entry.sha256.as_str()) {
-            continue;
-        }
-        if sources.insert(path, entry.sha256.as_str()).is_some() {
+        .filter(|record| input::supports_report(&record.command))
+    {
+        let digest = record.result_sha256.as_str();
+        let (command, _) = results
+            .entry(digest)
+            .or_insert((&record.command, Vec::new()));
+        if *command != record.command {
             return Err(invalid(format!(
-                "bundle path {} claims multiple journaled digests",
-                path.display()
+                "journal sha256 {digest} names different commands"
             )));
         }
     }
-    if !missing.is_empty() {
+    if results.is_empty() {
+        return Err(invalid(
+            "failure gates require at least one journaled result supported by analyze report",
+        ));
+    }
+    let mut seen_sources = BTreeSet::new();
+    for entry in &bundle.sources {
+        let path = Path::new(&entry.path);
+        let digest = entry.sha256.as_str();
+        let Some((_, paths)) = results.get_mut(digest) else {
+            continue;
+        };
+        if !crate::input::is_stdin_path(path) && seen_sources.insert((digest, path)) {
+            paths.push(path);
+        }
+    }
+    let missing = results
+        .values()
+        .filter(|(_, paths)| paths.is_empty())
+        .count();
+    if missing != 0 {
         return Err(invalid(format!(
-            "bundle lacks a file source for {} journaled result(s)",
-            missing.len()
+            "bundle lacks a file source for {missing} journaled result(s)"
         )));
     }
     let mut remaining = bounds.max_result_bytes;
     let mut fails = false;
-    for (path, digest) in sources {
-        let bytes = read(invocation, path, remaining)?;
-        remaining -= bytes.len();
-        if source(path, &bytes).sha256 != digest {
+    for (digest, (command, paths)) in results {
+        let bytes = read_matching_result(invocation, &paths, digest, &mut remaining)?;
+        let report = input::report(&bytes)?;
+        if report.kind != command {
             return Err(invalid(format!(
-                "bundle source {} does not match its journaled sha256",
-                path.display()
+                "journal command does not match result {} with sha256 {digest}",
+                report.kind
             )));
         }
-        fails |= bounds.fails(&input::report(&bytes)?);
+        fails |= bounds.fails(&report);
     }
     Ok(fails)
+}
+
+fn read_matching_result(
+    invocation: &crate::invocation::Invocation,
+    paths: &[&Path],
+    digest: &str,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, CliError> {
+    let mut failure = None;
+    for path in paths {
+        let bytes = match crate::input::read_bounded_file_allow_empty(
+            &invocation.control,
+            path,
+            *remaining,
+            crate::input::InputKind::SecurityDocument,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.classification.kind == Kind::Io => {
+                failure = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        *remaining -= bytes.len();
+        if source(path, &bytes).sha256 == digest {
+            return Ok(bytes);
+        }
+        failure = Some(invalid(format!(
+            "bundle source {} does not match its journaled sha256",
+            path.display()
+        )));
+    }
+    Err(failure.unwrap_or_else(|| invalid(format!("no file source for sha256 {digest}"))))
 }
 
 fn severities(values: &[packetcraftr_core::security::Severity]) -> String {

@@ -20,8 +20,7 @@ pub(super) struct Request {
     pub(super) route: crate::command_options::RouteSelectionArgs,
     pub(super) queue_limits: packetcraftr_netio::capture::Limits,
     pub(super) trace_stage: Option<traceroute::Stage>,
-    pub(super) reverse_dns: Option<packetcraftr::target::Target>,
-    pub(super) reverse_dns_port: u16,
+    pub(super) reverse_dns: Option<followup::ReverseDns>,
 }
 
 pub(super) fn run(
@@ -38,7 +37,6 @@ pub(super) fn run(
         queue_limits,
         trace_stage,
         reverse_dns,
-        reverse_dns_port,
     } = run;
     let workflow = prepare_workflow(&route, policy, request.timeout, queue_limits)?;
     let client = workflow.client(invocation, Runtime::Workflow);
@@ -52,23 +50,8 @@ pub(super) fn run(
     if let Some(stage) = &trace_stage {
         stage.revalidate(&request)?;
     }
-    // DNS over TCP cannot follow a packet route override.
     let reverse = reverse_dns
-        .map(|server| {
-            let transport = if route.supports_kernel_tcp() {
-                packetcraftr::dns::TransportMode::UdpThenTcp
-            } else {
-                packetcraftr::dns::TransportMode::Udp
-            };
-            super::validated_reverse_dns(
-                followup::ReverseDns {
-                    server,
-                    server_port: reverse_dns_port,
-                    transport,
-                },
-                &request,
-            )
-        })
+        .map(|reverse| super::validated_reverse_dns(reverse, &request))
         .transpose()?;
     let trace_plan = trace_stage.as_ref().map(traceroute::Stage::plan);
     let request = followup::Request {

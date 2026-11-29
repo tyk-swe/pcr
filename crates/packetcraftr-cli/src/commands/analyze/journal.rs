@@ -10,7 +10,7 @@ use packetcraftr_core::security;
 use packetcraftr_core::security::journal::{Journal, RecordInput};
 use serde_json::Value;
 
-use crate::commands::security::{Bounds, input, invalid, read};
+use crate::commands::security::{input, invalid, read};
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
 use crate::output::contract::Format;
@@ -27,6 +27,13 @@ Example:
   packetcraftr analyze journal-verify journal.json scan.json hunt.json";
 
 #[derive(Debug, Args)]
+struct ResultLimit {
+    /// Maximum bytes per aggregate result file.
+    #[arg(long, default_value_t = crate::commands::security::DEFAULT_MAX_RESULT_BYTES)]
+    max_result_bytes: usize,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct Build {
     /// Successful aggregate JSON result files, journaled in this order. One
     /// input may be - to read redirected JSON stdin.
@@ -39,7 +46,7 @@ pub(crate) struct Build {
     #[arg(long)]
     journal: PathBuf,
     #[command(flatten)]
-    bounds: Bounds,
+    bounds: ResultLimit,
     #[command(flatten)]
     scope: crate::command_options::ScopeArgs,
 }
@@ -51,7 +58,7 @@ pub(crate) struct Verify {
     /// Result files whose exact bytes must appear in the journal.
     results: Vec<PathBuf>,
     #[command(flatten)]
-    bounds: Bounds,
+    bounds: ResultLimit,
 }
 
 fn require_text(format: Format, command: &str) -> Result<(), CliError> {
@@ -74,6 +81,7 @@ pub(in crate::commands) fn record_input(
         .collect();
     let envelope = crate::output::contract::aggregate_input::<Value>(bytes, &allowed)
         .map_err(|error| invalid(error.to_string()))?;
+    input::require_finished(&envelope.command, &envelope.result)?;
     let plan_digest = envelope
         .result
         .get("plan_digest")
@@ -242,6 +250,21 @@ mod tests {
         );
         assert!(record_input(&envelope("not-a-command"), None).is_err());
         assert!(record_input(b"not json", None).is_err());
+    }
+
+    #[test]
+    fn journal_input_rejects_published_plans() {
+        for bytes in [
+            include_bytes!("../../../../../examples/documents/output-scan-list-aggregate.json")
+                .as_slice(),
+            include_bytes!(
+                "../../../../../examples/documents/output-differential-plan-success.json"
+            )
+            .as_slice(),
+        ] {
+            let error = record_input(bytes, None).unwrap_err();
+            assert!(error.message.contains("not executed"), "{error:?}");
+        }
     }
 
     #[test]

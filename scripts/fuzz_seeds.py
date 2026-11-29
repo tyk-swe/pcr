@@ -4,6 +4,9 @@
 """Derive fuzz seeds from the checked-in example captures, filters, and documents."""
 import argparse
 import collections
+from collections.abc import Iterable
+import hashlib
+import os
 import pathlib
 import struct
 import sys
@@ -274,8 +277,16 @@ def document_seed(path):
     return None if selector is None else bytes([selector]) + path.read_bytes()
 
 
-def capture_seeds(paths):
-    seeds = {"packet": [], "dns": [], "reassembly": [], "http2": [], "filter_packets": []}
+def seed_id(path: pathlib.Path) -> str:
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
+def capture_seeds(
+    paths: Iterable[pathlib.Path],
+) -> tuple[dict[str, list[tuple[str, bytes]]], int]:
+    seeds: dict[str, list[tuple[str, bytes]]] = {
+        "packet": [], "dns": [], "reassembly": [], "http2": [], "filter_packets": [],
+    }
     skipped = 0
     for path in paths:
         try:
@@ -286,24 +297,25 @@ def capture_seeds(paths):
         except (OSError, ValueError):
             skipped += 1
             continue
-        stem = path.stem
-        seeds["packet"] += [(f"{stem}-{i}", seed) for i, seed in enumerate(packets)]
+        identity = seed_id(path)
+        seeds["packet"] += [(f"{identity}-{i}", seed) for i, seed in enumerate(packets)]
         payloads = (dns_payload(linktype, frame) for linktype, _, frame in records)
-        seeds["dns"] += [(f"{stem}-{i}", p) for i, p in enumerate(p for p in payloads if p)]
+        seeds["dns"] += [(f"{identity}-{i}", p) for i, p in enumerate(p for p in payloads if p)]
         seeds["reassembly"] += [
-            (f"{stem}-{i}", seed) for i, seed in enumerate(reassembly_seeds(segments))
+            (f"{identity}-{i}", seed) for i, seed in enumerate(reassembly_seeds(segments))
         ]
         http2 = http2_seed(segments)
-        seeds["http2"] += [(stem, http2)] if http2 else []
-        seeds["filter_packets"] += [(stem, packets[0])] if packets else []
+        seeds["http2"] += [(identity, http2)] if http2 else []
+        seeds["filter_packets"] += [(identity, packets[0])] if packets else []
     return seeds, skipped
 
 
-def write_seeds(directory, named):
+def write_seeds(directory: pathlib.Path, named: Iterable[tuple[str, bytes]]) -> int:
     directory.mkdir(parents=True, exist_ok=True)
-    for name, seed in named:
+    files = dict(named)
+    for name, seed in files.items():
         (directory / f"{name}.bin").write_bytes(seed)
-    return len(named)
+    return len(files)
 
 
 def main(argv=None):
@@ -329,14 +341,14 @@ def main(argv=None):
     if args.filter_dir:
         filters = filter_examples(args.filter_source.read_text(encoding="utf-8"))
         seeds["filter"] = [(f"filter-{i}", f.encode()) for i, f in enumerate(filters)] + [
-            (f"filter-{i}-{stem}", f.encode() + b"\x00" + packet)
+            (f"filter-{i}-{identity}", f.encode() + b"\x00" + packet)
             for i, f in enumerate(filters)
-            for stem, packet in seeds["filter_packets"]
+            for identity, packet in seeds["filter_packets"]
         ]
     if args.documents_dir:
         documents = sorted(args.document_source.iterdir())
         seeds["documents"] = [
-            (path.stem, seed) for path in documents if (seed := document_seed(path))
+            (seed_id(path), seed) for path in documents if (seed := document_seed(path))
         ]
     outputs = {
         "packet": args.packet_dir,

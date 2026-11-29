@@ -14,10 +14,7 @@ use libloading::os::windows::{
 use windows::{
     Win32::{
         Foundation::NO_ERROR,
-        NetworkManagement::{
-            IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid},
-            Ndis::NET_LUID_LH,
-        },
+        NetworkManagement::IpHelper::{GetIfEntry2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2},
         System::SystemInformation::GetSystemWindowsDirectoryW,
     },
     core::GUID,
@@ -169,35 +166,28 @@ pub(in crate::platform) fn npcap_api() -> Result<Arc<NpcapApi>, Error> {
     API.clone()
 }
 
-#[expect(
-    unsafe_code,
-    reason = "interface index to Npcap GUID conversion calls Win32 IP Helper FFI"
-)]
+#[expect(unsafe_code, reason = "interface lookup calls Win32 IP Helper FFI")]
 pub(in crate::platform) fn npcap_device_name(interface: &InterfaceId) -> Result<String, Error> {
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: luid is writable and the interface index is a plain value.
-    let index_result = unsafe { ConvertInterfaceIndexToLuid(interface.index, &mut luid) };
-    if index_result != NO_ERROR {
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: interface.index,
+        ..Default::default()
+    };
+    // SAFETY: the initialized row is writable and its index selects the interface.
+    let result = unsafe { GetIfEntry2(&mut row) };
+    if result != NO_ERROR {
         return Err(interface_conversion_error(
             interface,
-            "ConvertInterfaceIndexToLuid",
-            index_result.0,
+            "GetIfEntry2",
+            result.0,
         ));
     }
-    let mut guid = GUID::zeroed();
-    // SAFETY: luid was initialized by IP Helper and guid is writable.
-    let guid_result = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
-    if guid_result != NO_ERROR {
-        return Err(interface_conversion_error(
-            interface,
-            "ConvertInterfaceLuidToGuid",
-            guid_result.0,
-        ));
-    }
-    Ok(format_npcap_device(guid))
+    Ok(format_npcap_device(row.Type, row.InterfaceGuid))
 }
 
-fn format_npcap_device(guid: GUID) -> String {
+fn format_npcap_device(interface_type: u32, guid: GUID) -> String {
+    if interface_type == IF_TYPE_SOFTWARE_LOOPBACK {
+        return r"\Device\NPF_Loopback".to_owned();
+    }
     format!(
         r"\Device\NPF_{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         guid.data1,
@@ -280,4 +270,24 @@ unsafe fn load_symbol<T: Copy>(library: &Library, name: &'static [u8]) -> Result
             ),
             source: Some(Source::new(error)),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IF_TYPE_SOFTWARE_LOOPBACK, format_npcap_device};
+    use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_ETHERNET_CSMACD;
+    use windows::core::GUID;
+
+    #[test]
+    fn npcap_uses_the_special_device_name_for_software_loopback() {
+        let guid = GUID::from_u128(0x12345678_1234_5678_9abc_def012345678);
+        assert_eq!(
+            format_npcap_device(IF_TYPE_SOFTWARE_LOOPBACK, guid),
+            r"\Device\NPF_Loopback"
+        );
+        assert_eq!(
+            format_npcap_device(IF_TYPE_ETHERNET_CSMACD, guid),
+            r"\Device\NPF_{12345678-1234-5678-9ABC-DEF012345678}"
+        );
+    }
 }

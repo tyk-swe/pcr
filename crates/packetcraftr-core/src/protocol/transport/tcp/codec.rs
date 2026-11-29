@@ -24,7 +24,7 @@ use crate::{
             resolve_u16, strict_or_diagnostic, transport_checksum_parts, truncated, typed_layer,
         },
         network::ip_protocol,
-        transport::ports::child_discriminators,
+        transport::ports::{child_discriminators, selected_child},
     },
 };
 
@@ -56,7 +56,31 @@ impl Codec for TcpCodec {
             return Err(invalid(NAME, "reserved bits exceed three bits"));
         }
         let serialized = serialize(&layer.options)?;
+        let covered_payload = payload_without_padding(NAME, payload, context)?;
         let mut diagnostics = Vec::new();
+        if !covered_payload.is_empty()
+            && let Some(child) = context.child.filter(|child| !child.is_opaque())
+            && let Some((port, selected)) =
+                selected_child([layer.destination_port, layer.source_port], context)
+            && port != 0
+            && selected != *child.protocol_id()
+        {
+            strict_or_diagnostic(
+                NAME,
+                "build.tcp_encapsulation_port",
+                if u64::from(layer.destination_port) == port {
+                    "destination_port"
+                } else {
+                    "source_port"
+                },
+                format!(
+                    "TCP port {port} selects {selected}, which conflicts with {}",
+                    child.protocol_id()
+                ),
+                context,
+                &mut diagnostics,
+            )?;
+        }
         if layer.reserved_bits != 0 {
             strict_or_diagnostic(
                 NAME,
@@ -92,7 +116,6 @@ impl Codec for TcpCodec {
         prefix.extend_from_slice(&[0, 0]);
         prefix.extend_from_slice(&layer.urgent_pointer.to_be_bytes());
         prefix.extend_from_slice(&options);
-        let covered_payload = payload_without_padding(NAME, payload, context)?;
         let network = context.network_envelope()?;
         let checksum_expected =
             transport_checksum_parts(NAME, network, ip_protocol::TCP, &[&prefix, covered_payload])?;
@@ -179,7 +202,7 @@ impl Codec for TcpCodec {
             next: if payload_len == 0 {
                 Vec::new()
             } else {
-                child_discriminators([destination_port, source_port])
+                child_discriminators([destination_port, source_port]).collect()
             },
             fields: tcp_layout(header_len),
             diagnostics,

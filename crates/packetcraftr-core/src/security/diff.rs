@@ -77,7 +77,16 @@ pub fn diff_reports(before: &Report, after: &Report) -> FindingsDiff {
         }
         let paired = row.before.min(row.after);
         if paired > 0 {
-            if row.before_severities[..paired] != row.after_severities[..paired] {
+            let (smaller, larger) = if row.before <= row.after {
+                (&row.before_severities, &row.after_severities)
+            } else {
+                (&row.after_severities, &row.before_severities)
+            };
+            let mut candidates = larger.iter();
+            if !smaller
+                .iter()
+                .all(|severity| candidates.any(|candidate| candidate == severity))
+            {
                 diff.severity_changed.push(row.clone());
             }
             diff.still_present.push(row);
@@ -149,5 +158,23 @@ mod tests {
         assert!(diff.fixed.is_empty());
         assert!(diff.severity_changed.is_empty());
         assert_eq!(diff.still_present.len(), 1);
+    }
+
+    #[test]
+    fn added_and_removed_occurrences_preserve_the_matching_severities() {
+        let high = ("rule.a", "host", Severity::High);
+        let before = report(&[high, high]);
+        let after = report(&[high, high, ("rule.a", "host", Severity::Low)]);
+        let added = diff_reports(&before, &after);
+        assert_eq!(added.new_findings.len(), 1);
+        assert_eq!(added.still_present.len(), 1);
+        assert!(added.severity_changed.is_empty());
+        let removed = diff_reports(&after, &before);
+        assert_eq!(removed.fixed.len(), 1);
+        assert_eq!(removed.still_present.len(), 1);
+        assert!(removed.severity_changed.is_empty());
+
+        let changed = report(&[high, ("rule.a", "host", Severity::Medium)]);
+        assert_eq!(diff_reports(&before, &changed).severity_changed.len(), 1);
     }
 }

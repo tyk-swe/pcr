@@ -37,6 +37,7 @@ crate::layer::reflective_layer! {
 message_codec!(EapCodec, Eap, eap_schema);
 
 const NAME: &str = crate::protocol::BuiltinProtocol::Eap.as_str();
+pub(super) const EAP_HEADER_LEN: usize = 4;
 impl Eap {
     fn encode_wire(&self, c: &EncodeContext<'_>) -> Result<Vec<u8>, Error> {
         if !(1..=4).contains(&self.code) {
@@ -48,11 +49,12 @@ impl Eap {
         if self.code >= 3 && !self.data.is_empty() {
             return Err(invalid(NAME, "success/failure cannot contain data"));
         }
-        let size = 4 + if self.code <= 2 {
-            1 + self.data.len()
-        } else {
-            0
-        };
+        let size = EAP_HEADER_LEN
+            + if self.code <= 2 {
+                1 + self.data.len()
+            } else {
+                0
+            };
         let mut w = Writer::new(NAME, c.remaining_packet_bytes);
         w.u8(self.code)?;
         w.u8(self.identifier)?;

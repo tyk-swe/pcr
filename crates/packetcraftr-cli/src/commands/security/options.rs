@@ -37,7 +37,7 @@ pub(in crate::commands) struct Bounds {
     #[arg(long, default_value_t = security::Limits::default().max_observations)]
     pub(super) max_observations: usize,
     /// Maximum serialized result bytes, in every output format.
-    #[arg(long, default_value_t = 16 * 1024 * 1024)]
+    #[arg(long, default_value_t = DEFAULT_MAX_RESULT_BYTES)]
     pub(in crate::commands) max_result_bytes: usize,
     /// Exit 1 when a finding meets or exceeds this severity.
     #[arg(long, value_enum)]
@@ -49,6 +49,8 @@ pub(in crate::commands) struct Bounds {
 fn incomplete(report: &security::Report) -> bool {
     !report.completeness.complete || report.findings.iter().any(|finding| !finding.complete)
 }
+
+pub(in crate::commands) const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 impl Bounds {
     pub(in crate::commands) fn has_failure_gates(&self) -> bool {

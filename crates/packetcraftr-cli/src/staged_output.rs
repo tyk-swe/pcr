@@ -47,6 +47,8 @@ use packetcraftr_core::error::{Classification, Kind};
 use crate::errors::CliError;
 use crate::output::envelope::source_causes;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod native_names;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -320,6 +322,47 @@ impl OutputDirectory {
             Publication::NoClobber,
             || self.directory.duplicate(),
         )
+    }
+}
+
+pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        let mut out = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if let Ok(resolved) = out.canonicalize() {
+                        out = resolved;
+                    }
+                    out.pop();
+                }
+                other => {
+                    out.push(other.as_os_str());
+                    if let Ok(resolved) = out.canonicalize() {
+                        out = resolved;
+                    }
+                }
+            }
+        }
+        out
+    }
+    let (left, right) = (normalized(left), normalized(right));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        native_names::same_destination(&left, &right)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        left == right
     }
 }
 

@@ -9,6 +9,7 @@ use crate::{
     layer::Layer,
     packet::Packet,
     protocol::{
+        BuiltinProtocol,
         application::{dtls::Dtls, sflow::Sflow, sip::Sip},
         builtin,
         framing::Framer,
@@ -809,6 +810,43 @@ fn sip_without_length_uses_datagram() {
         .build(decoded.packet, Addresses::default(), Default::default())
         .unwrap();
     assert_eq!(rebuilt.bytes, built.bytes);
+}
+
+#[test]
+fn tcp_build_respects_the_selected_decoder_and_allows_custom_ports() {
+    use crate::protocol::application::mqtt::Mqtt;
+
+    let mqtt_port = BuiltinProtocol::Mqtt.tcp_ports()[0];
+    let modbus_port = BuiltinProtocol::ModbusTcp.tcp_ports()[0];
+    let custom_port = 40000;
+    for (source, destination, conflict) in [
+        (mqtt_port, modbus_port, Some("destination_port")),
+        (modbus_port, custom_port, Some("source_port")),
+        (modbus_port, mqtt_port, None),
+        (custom_port, custom_port, None),
+    ] {
+        let mut packet = mqtt_over_tcp(vec![Box::new(Mqtt {
+            packet_type: 12,
+            ..Default::default()
+        })]);
+        let tcp = packet.get_mut::<Tcp>().unwrap();
+        tcp.source_port = source;
+        tcp.destination_port = destination;
+        let result = build_in(packet.clone(), Mode::Strict);
+        if let Some(field) = conflict {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("modbus_tcp") && error.contains("mqtt"),
+                "{error}"
+            );
+            let permissive = build_in(packet, Mode::Permissive).unwrap();
+            assert!(permissive.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "build.tcp_encapsulation_port" && diagnostic.field == Some(field)
+            }));
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
 }
 
 #[test]
@@ -2644,6 +2682,64 @@ fn decode(name: &str, wire: &[u8]) -> Result<Decoded, crate::codec::Error> {
         ));
     }
     Ok(decoded)
+}
+
+#[test]
+fn ripv2_preserves_keyed_authentication_trailers_with_variable_digests() {
+    for digest_len in [16_u8, 20] {
+        let mut wire = vec![
+            2, 2, 0, 0, 0xff, 0xff, 0, 3, 0, 44, 1, digest_len, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 2, 0, 0, 198, 51, 100, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xff, 0xff, 0,
+            1,
+        ];
+        wire.extend(std::iter::repeat_n(0x5a, usize::from(digest_len)));
+        round_trip("ripv2", &wire);
+
+        for (index, incorrect) in [(9, 43), (11, digest_len + 1), (47, 2)] {
+            let mut malformed = wire.clone();
+            malformed[index] = incorrect;
+            assert!(decode("ripv2", &malformed).is_err(), "{malformed:?}");
+        }
+    }
+}
+
+#[test]
+fn eapol_enforces_body_length_for_start_logoff_and_eap_packets() {
+    use crate::{layer::Raw, protocol::link::Eapol};
+
+    for (packet_type, body, valid) in [
+        (0, &[3, 0, 0, 4][..], true),
+        (0, &[], false),
+        (0, &[3, 0, 0], false),
+        (1, &[], true),
+        (1, &[0], false),
+        (2, &[], true),
+        (2, &[0], false),
+        (3, &[0], true),
+        (255, &[0], true),
+    ] {
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Eapol {
+            packet_type,
+            ..Default::default()
+        });
+        if !body.is_empty() {
+            packet.push(Raw::new(Bytes::copy_from_slice(body)));
+        }
+        assert_eq!(
+            build_in(packet, Mode::Strict).is_ok(),
+            valid,
+            "type {packet_type}, body {body:?}"
+        );
+
+        let header = [2, packet_type, 0, u8::try_from(body.len()).unwrap()];
+        assert_eq!(
+            decode("eapol", &[header.as_slice(), body].concat()).is_ok(),
+            valid,
+            "type {packet_type}, body {body:?}"
+        );
+    }
 }
 
 #[test]

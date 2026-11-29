@@ -27,12 +27,21 @@ pub(super) fn prepare(frame: Layer3Frame<'_>) -> Result<PreparedRawIp, Error> {
         validated.packet_source,
         validated.interface_source,
     )?;
+    let interface = validated.interface;
+    #[cfg(target_os = "windows")]
+    let interface = InterfaceId {
+        index: crate::platform::interface::iphelper::socket_interface_index(
+            &interface,
+            validated.destination,
+        )?,
+        ..interface
+    };
     let submission = match validated.destination {
         IpAddr::V4(_) => ipv4_submission(&validated.bytes)?,
         IpAddr::V6(_) => validated.bytes.clone(),
     };
     Ok(PreparedRawIp {
-        interface: validated.interface,
+        interface,
         destination: validated.destination,
         submission,
         wire_bytes: validated.bytes,

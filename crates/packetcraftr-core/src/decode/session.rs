@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::codec::{Codec, DecodeContext, Decoded};
-use crate::protocol::identity;
+use crate::protocol::{BuiltinProtocol, identity};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -42,6 +42,35 @@ struct ValidatedLayer {
     protocol: crate::layer::Id,
     layer_end: usize,
     payload_end: usize,
+}
+
+impl ValidatedLayer {
+    fn child_missing_tail(&self, cursor: &DecodeCursor, child: &ChildSelection) -> usize {
+        if self.payload_end < cursor.bytes.end
+            || self.decoded.network.is_some()
+            || self.protocol == BuiltinProtocol::Pppoe.id()
+        {
+            return 0;
+        }
+        if identity::erspan_payload_truncated(self.decoded.layer.as_ref()) {
+            // ERSPAN gives no original mirror length. The supported inner lengths need at most a 16-bit deficit.
+            return usize::from(u16::MAX);
+        }
+        if child.discriminator
+            == Some(Discriminator(
+                crate::protocol::link::LLC_FRAME_DISCRIMINATOR,
+            ))
+        {
+            return identity::ether_type(self.decoded.layer.as_ref())
+                .and_then(|value| value.exact().copied())
+                .map_or(0, |length| {
+                    usize::from(length)
+                        .saturating_sub(self.decoded.payload_len)
+                        .min(cursor.missing_tail)
+                });
+        }
+        cursor.missing_tail
+    }
 }
 
 pub(super) struct DecodeSession<'registry> {
@@ -319,6 +348,7 @@ impl<'registry> DecodeSession<'registry> {
         child: ChildSelection,
     ) -> Result<Option<DecodeCursor>, Error> {
         let index = self.packet.len();
+        let missing_tail = layer.child_missing_tail(&cursor, &child);
         let ValidatedLayer {
             decoded,
             protocol: decoded_protocol,
@@ -373,19 +403,7 @@ impl<'registry> DecodeSession<'registry> {
             protocol: next_protocol,
             discriminator: child.discriminator,
             bytes: layer_end..payload_end,
-            missing_tail: if payload_end < cursor.bytes.end
-                || decoded.network.is_some()
-                || child.discriminator
-                    == Some(Discriminator(
-                        crate::protocol::link::LLC_FRAME_DISCRIMINATOR,
-                    ))
-                || crate::protocol::BuiltinProtocol::from_id(decoded_protocol)
-                    == Some(crate::protocol::BuiltinProtocol::Pppoe)
-            {
-                0
-            } else {
-                cursor.missing_tail
-            },
+            missing_tail,
         }))
     }
 

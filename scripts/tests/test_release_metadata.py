@@ -1,6 +1,7 @@
 # Copyright (C) 2026 tyk-swe
 # SPDX-License-Identifier: AGPL-3.0-only
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +26,50 @@ def cli(version: str) -> dict[str, str]:
 
 
 class ReleaseMetadataTests(unittest.TestCase):
+    def test_provenance_preflight_requires_the_dispatch_commit_to_match_the_tag(self):
+        import yaml
+
+        workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release.yml").read_text())
+        preflight = workflow["jobs"]["preflight"]["steps"]
+        step = next(step["run"] for step in preflight if step.get("id") == "provenance")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                     "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", *args],
+                    cwd=root, capture_output=True, text=True, check=True, timeout=10,
+                ).stdout.strip()
+
+            git("init", "--initial-branch=default")
+            git("commit", "--allow-empty", "-m", "Tagged release")
+            git("tag", "-a", "v1.2.3", "-m", "Release")
+            release = git("rev-parse", "refs/tags/v1.2.3^{commit}")
+            git("commit", "--allow-empty", "-m", "New default branch tip")
+            tip = git("rev-parse", "HEAD")
+            git("remote", "add", "origin", ".")
+            git("checkout", "--detach", "refs/tags/v1.2.3")
+            output = root / "workflow-output"
+
+            def preflight_result(dispatch: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", "gh() { echo default; }\n" + step],
+                    cwd=root, capture_output=True, text=True, check=False, timeout=10,
+                    env=os.environ | {"GITHUB_SHA": dispatch, "GITHUB_OUTPUT": str(output),
+                                      "GITHUB_REPOSITORY": "owner/repo", "RELEASE_TAG": "v1.2.3"},
+                )
+
+            mismatch = preflight_result(tip)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn(tip, mismatch.stderr)
+            self.assertIn(release, mismatch.stderr)
+            self.assertFalse(output.exists())
+
+            match = preflight_result(release)
+            self.assertEqual(match.returncode, 0, match.stderr)
+            self.assertEqual(output.read_text(), f"release_sha={release}\n")
+
     def test_prerelease_classification_ignores_build_metadata(self):
         cases = (
             ("1.2.3", "false"),

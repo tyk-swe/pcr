@@ -933,7 +933,14 @@ fn server_first_payload_uses_handshake_port() {
             });
         }
         let built = builder
-            .build(packet, Addresses::default(), Default::default())
+            .build(
+                packet,
+                Addresses::default(),
+                crate::build::Options {
+                    mode: crate::codec::Mode::Permissive,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         writer
             .write_frame(&Frame::new(Some(UNIX_EPOCH), LinkType::ETHERNET, built.bytes).unwrap())

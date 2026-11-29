@@ -1,11 +1,11 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::capture_file::error::Error;
 use crate::capture_file::format::{Format, TimestampResolution};
-use crate::frame::unix_floor;
+use crate::frame::{time_from_unix, unix_floor};
 
 impl TimestampResolution {
     pub(in crate::capture_file) fn ticks_per_second(self) -> Option<u128> {
@@ -137,30 +137,5 @@ pub(in crate::capture_file) fn system_time_from_signed_unix(
     seconds: i128,
     nanoseconds: u32,
 ) -> Result<SystemTime, Error> {
-    if seconds >= 0 {
-        let seconds_since_epoch = u64::try_from(seconds).map_err(|_| out_of_range())?;
-        UNIX_EPOCH
-            .checked_add(Duration::new(seconds_since_epoch, nanoseconds))
-            .ok_or_else(out_of_range)
-    } else if nanoseconds == 0 {
-        let magnitude = seconds
-            .checked_neg()
-            .and_then(|magnitude| u64::try_from(magnitude).ok())
-            .ok_or_else(out_of_range)?;
-        UNIX_EPOCH
-            .checked_sub(Duration::from_secs(magnitude))
-            .ok_or_else(out_of_range)
-    } else {
-        let whole_seconds = seconds
-            .checked_neg()
-            .and_then(|magnitude| magnitude.checked_sub(1))
-            .and_then(|magnitude| u64::try_from(magnitude).ok())
-            .ok_or_else(out_of_range)?;
-        let subsecond_nanoseconds = 1_000_000_000_u32
-            .checked_sub(nanoseconds)
-            .ok_or_else(out_of_range)?;
-        UNIX_EPOCH
-            .checked_sub(Duration::new(whole_seconds, subsecond_nanoseconds))
-            .ok_or_else(out_of_range)
-    }
+    time_from_unix(seconds, nanoseconds).ok_or_else(out_of_range)
 }

@@ -39,7 +39,7 @@ pub(crate) fn send(outbound: Outbound<'_>) -> Result<Report, Error> {
             send_layer2(frame)
         }
         Outbound::Layer3(frame) => {
-            #[cfg(native_layer3)]
+            #[cfg(all(native_layer3, not(target_os = "windows")))]
             super::interface::verify_identity(&frame.route().decision.interface)?;
             send_layer3(frame)
         }

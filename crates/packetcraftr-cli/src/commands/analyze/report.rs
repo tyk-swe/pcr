@@ -64,7 +64,7 @@ impl Spec for Assessment {
         if self
             .bundle
             .as_deref()
-            .is_some_and(|bundle| same_destination(bundle, &self.html))
+            .is_some_and(|bundle| crate::staged_output::same_destination(bundle, &self.html))
         {
             return Err(invalid("--html and --bundle must name different files"));
         }
@@ -240,46 +240,6 @@ fn anchor_journal(
         .measurements
         .insert("journal_label".into(), serde_json::json!(journal.label));
     Ok(())
-}
-
-fn same_destination(left: &std::path::Path, right: &std::path::Path) -> bool {
-    fn normalized(path: &std::path::Path) -> PathBuf {
-        use std::path::Component;
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(path)
-        };
-        let mut out = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if let Ok(resolved) = out.canonicalize() {
-                        out = resolved;
-                    }
-                    out.pop();
-                }
-                other => {
-                    out.push(other.as_os_str());
-                    if let Ok(resolved) = out.canonicalize() {
-                        out = resolved;
-                    }
-                }
-            }
-        }
-        out
-    }
-    let left = normalized(left);
-    let right = normalized(right);
-    if cfg!(windows) {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    } else {
-        left == right
-    }
 }
 
 fn append_sources(

@@ -141,7 +141,7 @@ pub enum CheckKind {
 }
 
 /// One rule echoed beside the outcome it produced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Check {
     pub kind: CheckKind,
     pub field: String,

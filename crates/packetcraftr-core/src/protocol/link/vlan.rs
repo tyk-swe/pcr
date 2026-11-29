@@ -135,6 +135,7 @@ where
 fn decode_vlan(
     name: &'static str,
     input: &[u8],
+    missing_tail: usize,
     layout: fn() -> Vec<crate::layout::FieldLayout>,
     layer: impl FnOnce(u8, bool, u16, WireValue<u16>) -> Box<dyn Layer>,
 ) -> Result<Decoded, crate::codec::Error> {
@@ -149,6 +150,7 @@ fn decode_vlan(
         ether_type,
         input.len().saturating_sub(VLAN_LEN),
         VLAN_LEN,
+        missing_tail,
     )?;
     Ok(Decoded {
         layer: layer(
@@ -200,11 +202,21 @@ impl Codec for VlanCodec {
     fn decode(
         &self,
         input: Bytes,
+        context: &DecodeContext<'_>,
+    ) -> Result<Decoded, crate::codec::Error> {
+        self.decode_capture_prefix(input, context, 0)
+    }
+
+    fn decode_capture_prefix(
+        &self,
+        input: Bytes,
         _context: &DecodeContext<'_>,
+        missing_tail: usize,
     ) -> Result<Decoded, crate::codec::Error> {
         decode_vlan(
             VLAN_NAME,
             &input,
+            missing_tail,
             vlan_layout,
             |priority, drop_eligible, vlan_id, ether_type| {
                 Box::new(Vlan {
@@ -259,11 +271,21 @@ impl Codec for Vlan8021adCodec {
     fn decode(
         &self,
         input: Bytes,
+        context: &DecodeContext<'_>,
+    ) -> Result<Decoded, crate::codec::Error> {
+        self.decode_capture_prefix(input, context, 0)
+    }
+
+    fn decode_capture_prefix(
+        &self,
+        input: Bytes,
         _context: &DecodeContext<'_>,
+        missing_tail: usize,
     ) -> Result<Decoded, crate::codec::Error> {
         decode_vlan(
             SERVICE_NAME,
             &input,
+            missing_tail,
             vlan_ad_layout,
             |priority, drop_eligible, vlan_id, ether_type| {
                 Box::new(Vlan8021ad {

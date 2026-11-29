@@ -4,6 +4,8 @@
 pub(in crate::platform) mod adapter;
 
 use std::mem::{align_of, size_of};
+#[cfg(native_layer3)]
+use std::net::IpAddr;
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -52,11 +54,33 @@ pub(in crate::platform) fn interfaces_for_identity(
     .map_err(interface::Error::native)
 }
 
-#[cfg(native_send)]
+#[cfg(native_layer2)]
 pub(super) fn verify_identity(expected: &interface::Id) -> Result<(), crate::Error> {
     let adapters = adapter_snapshots().map_err(interface::Error::native)?;
     let interfaces = snapshots_for_index(adapters, expected.index);
     interface::verify_snapshot_identity(interfaces, expected).map(|_| ())
+}
+
+#[cfg(native_layer3)]
+pub(in crate::platform) fn socket_interface_index(
+    expected: &interface::Id,
+    destination: IpAddr,
+) -> Result<u32, crate::Error> {
+    let adapters = adapter_snapshots().map_err(interface::Error::native)?;
+    let index = adapters
+        .iter()
+        .find(|adapter| adapter.has_identity(expected))
+        .map(|adapter| adapter::adapter_index_for(adapter, destination));
+    interface::verify_snapshot_identity(snapshots_for_index(adapters, expected.index), expected)?;
+    index
+        .filter(|index| *index != 0)
+        .ok_or_else(|| crate::Error::Device {
+            interface: expected.name.clone(),
+            message: format!(
+                "interface has no Windows index for the address family of {destination}"
+            ),
+            source: None,
+        })
 }
 
 #[cfg(native_send)]

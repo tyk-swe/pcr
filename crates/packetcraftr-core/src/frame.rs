@@ -1,10 +1,10 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::error::{Classification, Classified, Kind};
@@ -70,7 +70,11 @@ impl Classified for Error {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Frame {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Serialized as floored Unix seconds and a nonnegative nanosecond fraction.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_timestamp"
+    )]
     pub timestamp: Option<SystemTime>,
     captured_length: u32,
     original_length: u32,
@@ -185,6 +189,45 @@ pub fn unix_floor(time: SystemTime) -> (i128, u32) {
     }
 }
 
+pub(crate) fn time_from_unix(seconds: i128, nanoseconds: u32) -> Option<SystemTime> {
+    if seconds >= 0 {
+        UNIX_EPOCH.checked_add(Duration::new(u64::try_from(seconds).ok()?, nanoseconds))
+    } else {
+        let magnitude = seconds.checked_neg()?;
+        if nanoseconds == 0 {
+            UNIX_EPOCH.checked_sub(Duration::from_secs(u64::try_from(magnitude).ok()?))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::new(
+                u64::try_from(magnitude - 1).ok()?,
+                1_000_000_000_u32.checked_sub(nanoseconds)?,
+            ))
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "SystemTime")]
+struct UnixTimestamp {
+    secs_since_epoch: i64,
+    nanos_since_epoch: u32,
+}
+
+fn serialize_timestamp<S: Serializer>(
+    timestamp: &Option<SystemTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let timestamp = timestamp
+        .map(|timestamp| {
+            let (seconds, nanos_since_epoch) = unix_floor(timestamp);
+            Ok(UnixTimestamp {
+                secs_since_epoch: i64::try_from(seconds).map_err(serde::ser::Error::custom)?,
+                nanos_since_epoch,
+            })
+        })
+        .transpose()?;
+    timestamp.serialize(serializer)
+}
+
 pub(crate) fn checked_slice(bytes: &Bytes, start: usize, end: usize) -> Option<Bytes> {
     if start > end || end > bytes.len() {
         return None;
@@ -232,7 +275,7 @@ impl<'de> Deserialize<'de> for Frame {
     {
         #[derive(Deserialize)]
         struct Record {
-            timestamp: Option<SystemTime>,
+            timestamp: Option<UnixTimestamp>,
             captured_length: u32,
             original_length: u32,
             link_type: LinkType,
@@ -242,8 +285,17 @@ impl<'de> Deserialize<'de> for Frame {
         }
 
         let record = Record::deserialize(deserializer)?;
+        let timestamp = record
+            .timestamp
+            .map(|timestamp| {
+                let seconds = i128::from(timestamp.secs_since_epoch)
+                    + i128::from(timestamp.nanos_since_epoch / 1_000_000_000);
+                time_from_unix(seconds, timestamp.nanos_since_epoch % 1_000_000_000)
+                    .ok_or_else(|| serde::de::Error::custom("timestamp out of range"))
+            })
+            .transpose()?;
         let mut frame = Self::try_with_optional_timestamp(
-            record.timestamp,
+            timestamp,
             record.link_type,
             Lengths {
                 captured: record.captured_length,
@@ -261,6 +313,24 @@ impl<'de> Deserialize<'de> for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_timestamps_round_trip_on_both_sides_of_the_epoch() {
+        let fraction = Duration::from_millis(250);
+        for (timestamp, seconds, nanos) in [
+            (UNIX_EPOCH + fraction, 0, 250_000_000),
+            (UNIX_EPOCH - fraction, -1, 750_000_000),
+            (UNIX_EPOCH - Duration::from_secs(1), -1, 0),
+        ] {
+            let frame = Frame::new(Some(timestamp), LinkType::ETHERNET, vec![1, 2]).unwrap();
+            let value = serde_json::to_value(&frame).unwrap();
+            assert_eq!(
+                value["timestamp"],
+                serde_json::json!({"secs_since_epoch": seconds, "nanos_since_epoch": nanos})
+            );
+            assert_eq!(serde_json::from_value::<Frame>(value).unwrap(), frame);
+        }
+    }
 
     #[test]
     fn truncated_preserves_original_length_and_metadata() {

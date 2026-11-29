@@ -21,7 +21,7 @@ use crate::platform::interface::iphelper::{
 use crate::platform::route::{InterfaceCandidate, constrain_by_preferred_source};
 use crate::route::normalize::{NativeRouteSnapshot, finish_route, interface_decision};
 use crate::{
-    interface::Id as InterfaceId,
+    interface::{self, Id as InterfaceId},
     route::{self, Decision, SelectionReason},
 };
 use packetcraftr_core::budget::Deadline;
@@ -37,17 +37,35 @@ pub(in crate::platform) fn route(
     deadline.live_remaining().map_err(|interrupted| {
         route::Error::interrupted(interrupted, "selecting the Windows best route")
     })?;
-    let BestRoute {
-        row: best_route,
-        source: best_source,
-    } = query_best_route(
+    let best_route = query_best_route(
         destination,
         preferred_source,
         constrained_interface.as_ref(),
     )?;
+    let requested = interface_hint.cloned().or_else(|| {
+        constrained_interface.as_ref().map(|adapter| InterfaceId {
+            name: adapter.interface.id.name.clone(),
+            index: adapter_index_for(adapter, destination),
+        })
+    });
+    finish_best_route(
+        &available,
+        destination,
+        requested.as_ref(),
+        preferred_source,
+        best_route,
+    )
+}
 
+fn finish_best_route(
+    available: &[WindowsAdapter],
+    destination: IpAddr,
+    requested: Option<&InterfaceId>,
+    preferred_source: Option<IpAddr>,
+    best: BestRoute,
+) -> Result<Decision, route::Error> {
     let selected_source =
-        sockaddr_inet_ip(&best_source).filter(|address| !address.is_unspecified());
+        sockaddr_inet_ip(&best.source).filter(|address| !address.is_unspecified());
     let local_addresses = available
         .iter()
         .flat_map(|adapter| {
@@ -58,43 +76,11 @@ pub(in crate::platform) fn route(
                 .map(|assigned| assigned.address)
         })
         .collect();
-    let output_index = best_route.InterfaceIndex;
-    let adapter = available
-        .iter()
-        .find(|adapter| adapter_index_for(adapter, destination) == output_index)
-        .cloned()
-        .or_else(|| {
-            selected_source.and_then(|source| {
-                available
-                    .iter()
-                    .find(|adapter| {
-                        adapter
-                            .interface
-                            .addresses
-                            .iter()
-                            .any(|assigned| assigned.address == source)
-                    })
-                    .cloned()
-            })
-        })
-        .ok_or_else(|| route::Error::InterfaceNotFound {
-            name: constrained_interface.as_ref().map_or_else(
-                || format!("index-{output_index}"),
-                |adapter| adapter.interface.id.name.clone(),
-            ),
-            index: output_index,
-        })?;
-    let mut interface = adapter.interface;
-    interface.id.index = output_index;
-    let normalized_constraint = constrained_interface.as_ref().map(|adapter| InterfaceId {
-        name: adapter.interface.id.name.clone(),
-        index: adapter_index_for(adapter, destination),
-    });
-    let next_hop =
-        sockaddr_inet_ip(&best_route.NextHop).filter(|address| !address.is_unspecified());
+    let interface = best_route_interface(available, &best.row, requested)?;
+    let next_hop = sockaddr_inet_ip(&best.row.NextHop).filter(|address| !address.is_unspecified());
     finish_route(
         destination,
-        normalized_constraint.as_ref(),
+        requested,
         preferred_source,
         NativeRouteSnapshot {
             interface,
@@ -102,7 +88,7 @@ pub(in crate::platform) fn route(
             selected_source,
             next_hop,
             route_mtu: None,
-            selection_reason: if best_route.Loopback {
+            selection_reason: if best.row.Loopback {
                 SelectionReason::Local
             } else if next_hop.is_some() {
                 SelectionReason::Gateway
@@ -111,6 +97,31 @@ pub(in crate::platform) fn route(
             },
         },
     )
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reads the integer value of initialized adapter LUIDs"
+)]
+fn best_route_interface(
+    adapters: &[WindowsAdapter],
+    row: &MIB_IPFORWARD_ROW2,
+    requested: Option<&InterfaceId>,
+) -> Result<interface::Info, route::Error> {
+    let output_index = row.InterfaceIndex;
+    let adapter = adapters
+        .iter()
+        // SAFETY: every initialized byte of a NET_LUID_LH is valid as a u64.
+        .find(|adapter| unsafe { adapter.luid.Value == row.InterfaceLuid.Value })
+        .ok_or_else(|| route::Error::InterfaceNotFound {
+            name: requested.map_or_else(|| format!("index-{output_index}"), |id| id.name.clone()),
+            index: output_index,
+        })?;
+    let mut interface = adapter.interface.clone();
+    interface.id.index = requested
+        .filter(|requested| adapter.has_identity(requested))
+        .map_or(output_index, |requested| requested.index);
+    Ok(interface)
 }
 
 fn constrain_interface(
@@ -179,10 +190,12 @@ fn query_best_route(
 }
 
 pub(in crate::platform) fn interface_route(
+    adapters: &[WindowsAdapter],
     requested: &InterfaceId,
 ) -> Result<Decision, route::Error> {
-    let adapters = adapter_snapshots()?;
-    interface_decision(find_windows_adapter(&adapters, requested)?.interface)
+    let mut interface = find_windows_adapter(adapters, requested)?.interface;
+    interface.id.index = requested.index;
+    interface_decision(interface)
 }
 
 fn encode_address(address: IpAddr, scope_id: u32) -> SOCKADDR_INET {
@@ -241,5 +254,61 @@ fn sockaddr_inet_ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
             Some(IpAddr::V6(Ipv6Addr::from(bytes)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::Capability;
+    use packetcraftr_core::frame::LinkType;
+
+    #[test]
+    fn windows_route_preserves_the_requested_dual_stack_identity() {
+        let source = "2001:db8::1".parse().unwrap();
+        let destination = "2001:db8::2".parse().unwrap();
+        let adapter = WindowsAdapter {
+            interface: interface::Info {
+                id: InterfaceId {
+                    name: "dual stack".to_owned(),
+                    index: 8,
+                },
+                description: None,
+                mac_address: None,
+                addresses: vec![interface::Address {
+                    address: source,
+                    prefix_length: 64,
+                }],
+                flags: interface::Flags::default(),
+                mtu: Some(1500),
+                capability: Capability::Layer3,
+                link_type: LinkType::RAW,
+            },
+            ipv4_index: 8,
+            ipv6_index: 23,
+            luid: NET_LUID_LH { Value: 1 },
+        };
+        let ipv4_identity = adapter.interface.id.clone();
+        let ipv6_identity = adapter.clone().ipv6_interface().unwrap().id;
+        let best = BestRoute {
+            row: MIB_IPFORWARD_ROW2 {
+                InterfaceIndex: adapter.ipv6_index,
+                InterfaceLuid: adapter.luid,
+                ..Default::default()
+            },
+            source: encode_address(source, adapter.ipv6_index),
+        };
+        let adapters = [adapter];
+
+        let decision =
+            finish_best_route(&adapters, destination, Some(&ipv4_identity), None, best).unwrap();
+        assert_eq!(decision.interface, ipv4_identity);
+        assert_eq!(decision.selected_source, Some(source));
+        assert_eq!(
+            interface_route(&adapters, &ipv6_identity)
+                .unwrap()
+                .interface,
+            ipv6_identity
+        );
     }
 }

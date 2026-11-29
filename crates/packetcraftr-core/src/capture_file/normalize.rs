@@ -111,22 +111,41 @@ fn normalize_to_pcapng<R: Read, W: Write>(
     )?;
     let mut budget = Budget::new(options.stream_limits)?;
     let mut interface_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut interfaces = 0;
     while let Some((_, mut frame)) = next_selected(reader, &mut budget, &mut predicate)? {
         // Classic PCAP exposes its single interface at zero; PCAPNG frame IDs are global.
         let source_interface = frame.interface.unwrap_or(0);
+        let simple = frame.timestamp.is_none();
+        if simple {
+            let (base, section) = writer.pcapng_section()?;
+            if !section.is_empty() && interface_map.get(&source_interface) != Some(&base) {
+                writer.start_section()?;
+                interface_map.clear();
+            }
+        }
         let output_interface = match interface_map.get(&source_interface) {
             Some(&id) => id,
             None => {
+                if interfaces == options.max_interfaces {
+                    return Err(Error::InterfaceLimit {
+                        limit: options.max_interfaces,
+                    });
+                }
                 let description = source_description(reader, source_interface).clone();
                 let id = writer.add_interface_description_with_options(description, &[])?;
                 interface_map.insert(source_interface, id);
+                interfaces += 1;
                 id
             }
         };
         frame.interface = Some(output_interface);
-        writer.write_frame(&frame)?;
+        if simple {
+            writer.write_simple_frame(&frame)?;
+        } else {
+            writer.write_frame(&frame)?;
+        }
     }
-    finish(writer, &budget, interface_map.len())
+    finish(writer, &budget, interfaces)
 }
 
 /// Classic PCAP fixes its header before the first record, so the writer opens at the first
@@ -367,6 +386,66 @@ mod tests {
             report.captured_bytes_read,
             selected_bytes + u64::from(skipped.captured_length())
         );
+    }
+
+    #[test]
+    fn normalizes_untimed_frames_after_timed_frames_on_another_interface() {
+        let mut input = Writer::pcapng_with_options(Vec::new(), PcapNgOptions::default()).unwrap();
+        let simple_interface = Interface {
+            link_type: LinkType::ETHERNET,
+            snap_len: 3,
+            timestamp_resolution: TimestampResolution::Decimal(9),
+            timestamp_offset: 2,
+        };
+        let first_id = input
+            .add_interface_description_with_options(simple_interface.clone(), &[])
+            .unwrap();
+        let timed_interface = Interface {
+            link_type: LinkType::IPV4,
+            snap_len: 8,
+            timestamp_resolution: TimestampResolution::Decimal(6),
+            timestamp_offset: 0,
+        };
+        let second_id = input
+            .add_interface_description_with_options(timed_interface.clone(), &[])
+            .unwrap();
+        let mut timed = Frame::new(Some(UNIX_EPOCH), LinkType::IPV4, vec![1, 2, 3]).unwrap();
+        timed.interface = Some(second_id);
+        let mut simple = Frame::new(None, LinkType::ETHERNET, vec![4, 5, 6, 7])
+            .unwrap()
+            .truncated(3);
+        simple.interface = Some(first_id);
+        input.write_frame(&timed).unwrap();
+        input.write_simple_frame(&simple).unwrap();
+        input.write_frame(&timed).unwrap();
+
+        let mut reader =
+            Reader::with_limits(Cursor::new(input.into_inner()), Default::default()).unwrap();
+        let (capture, report) = normalize(
+            &mut reader,
+            Vec::new(),
+            Format::PcapNg,
+            NormalizeOptions::default(),
+            |_, _| Ok(true),
+        )
+        .unwrap();
+        let mut output = Reader::with_limits(capture.as_slice(), Default::default()).unwrap();
+        for (mut expected, interface) in [
+            (timed.clone(), &timed_interface),
+            (simple, &simple_interface),
+            (timed, &timed_interface),
+        ] {
+            let actual = output.next_exact_frame().unwrap().unwrap();
+            assert_eq!(
+                &output.interfaces()[actual.interface.unwrap() as usize],
+                interface
+            );
+            expected.interface = actual.interface;
+            assert_eq!(actual, expected);
+        }
+        assert!(output.next_exact_frame().unwrap().is_none());
+        assert_eq!(report.frames_selected, 3);
+        assert_eq!(report.interfaces, output.interfaces().len());
     }
 
     #[test]

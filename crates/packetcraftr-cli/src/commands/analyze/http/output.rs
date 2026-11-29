@@ -155,7 +155,11 @@ impl TryFrom<analysis::Message> for Message {
             framing: value.framing.map(Into::into),
             body_bytes: value.body_bytes,
             trailers: value.trailers.into_iter().map(Into::into).collect(),
-            error: value.error.map(|error| error.to_string()),
+            error: value.error.map(|error| error.to_string()).or_else(|| {
+                value
+                    .response_order_uncertain
+                    .then(|| "request and response capture order is ambiguous".to_owned())
+            }),
             sources: sources(&value.sources)?,
         })
     }

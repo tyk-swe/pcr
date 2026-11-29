@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Hashable
 import hashlib
 from pathlib import Path
 import re
@@ -60,6 +61,42 @@ def load_jsonschema():
     return jsonschema
 
 
+def read_yaml(path: Path) -> object:
+    try:
+        import yaml
+    except ImportError as error:
+        raise CheckError('YAML validation requires PyYAML. Install python3-yaml '
+                         'or `pip install PyYAML`') from error
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        def compose_mapping_node(self, anchor: str | None) -> yaml.nodes.MappingNode:
+            node = super().compose_mapping_node(anchor)
+            # PyYAML expands merge keys later, when legitimate overrides can repeat a key.
+            keys: set[object] = set()
+            merge_key = object()
+            for key_node, _ in node.value:
+                if not isinstance(key_node, yaml.nodes.ScalarNode):
+                    continue
+                if key_node.tag == 'tag:yaml.org,2002:merge':
+                    key = merge_key
+                elif key_node.tag == 'tag:yaml.org,2002:value':
+                    key = key_node.value
+                else:
+                    key = self.construct_object(key_node)
+                if not isinstance(key, Hashable):
+                    continue
+                if key in keys:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"duplicate key: {key_node.value}", key_node.start_mark)
+                keys.add(key)
+            return node
+
+    try:
+        return yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+    except yaml.YAMLError as error:
+        raise CheckError(f"{path}: invalid YAML: {error}") from error
+
+
 def check_documents(root: Path = ROOT) -> list[str]:
     jsonschema = load_jsonschema()
 
@@ -71,18 +108,7 @@ def check_documents(root: Path = ROOT) -> list[str]:
         for path in sorted((root / tree).glob("*")):
             if path.suffix not in (".json", ".yaml", ".yml") or path.name.startswith("output-"):
                 continue
-            if path.suffix == ".json":
-                document = read_json(path)
-            else:
-                try:
-                    import yaml
-                except ImportError as error:
-                    raise CheckError('YAML validation requires PyYAML. Install python3-yaml '
-                                     'or `pip install PyYAML`') from error
-                try:
-                    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-                except yaml.YAMLError as error:
-                    raise CheckError(f"{path}: invalid YAML: {error}") from error
+            document = read_json(path) if path.suffix == ".json" else read_yaml(path)
             identity = document.get("schema") if isinstance(document, dict) else None
             shown = path.relative_to(root)
             if not isinstance(identity, str):

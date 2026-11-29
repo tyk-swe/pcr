@@ -34,9 +34,10 @@ converting to the platform's clock precision. Capture output rejects
 sub-nanosecond timestamps.
 
 Capture output preserves the input format unless --normalize is set. --normalize
-writes matching physical frames into one PCAPNG section or a single-interface
-classic PCAP (requiring one link type, timestamps, and no direction metadata),
+writes matching physical frames into PCAPNG or a single-interface classic PCAP
+(requiring one link type, timestamps, and no direction metadata),
 discarding comments and unknown blocks/options while rejecting declared FCS.
+Untimestamped PCAPNG frames may require additional sections.
 
 See `packetcraftr reference topics filters` for the --filter language.";
 

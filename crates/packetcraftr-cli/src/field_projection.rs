@@ -52,21 +52,16 @@ impl Budget {
         error.into_cli_error(|| self.limit())
     }
 
-    fn write_line<C>(
-        &mut self,
-        invocation: &Invocation,
-        cells: impl IntoIterator<Item = C>,
-        push: impl Fn(&mut Limited<Vec<u8>>, C) -> Result<(), BoundedJsonError>,
-    ) -> Result<(), CliError> {
+    fn write_text_row(&mut self, invocation: &Invocation, row: &Row) -> Result<(), CliError> {
         let mut line = Limited::buffer(self.remaining);
-        cells
-            .into_iter()
+        row.values
+            .iter()
             .enumerate()
-            .try_for_each(|(index, cell)| {
+            .try_for_each(|(index, value)| {
                 if index != 0 {
                     line.push(b"\t")?;
                 }
-                push(&mut line, cell)
+                line.push_json(&value.as_ref().map(Cell))
             })
             .and_then(|()| line.push(b"\n"))
             .map_err(|error| self.error(error))?;
@@ -74,22 +69,19 @@ impl Budget {
         self.remaining = remaining;
         crate::terminal::write_raw_line(invocation, &bytes)
     }
+}
 
-    fn write_header(
-        &mut self,
-        invocation: &Invocation,
-        header_written: &mut bool,
-        projection: &Projection,
-    ) -> Result<(), CliError> {
-        if *header_written {
-            return Ok(());
-        }
-        self.write_line(invocation, projection.columns(), |line, column| {
-            line.push(column.as_bytes())
-        })?;
+fn write_header(
+    invocation: &Invocation,
+    header_written: &mut bool,
+    projection: &Projection,
+) -> Result<(), CliError> {
+    if !*header_written {
+        let line = format!("{}\n", projection.columns().join("\t"));
+        crate::terminal::write_raw_line(invocation, line.as_bytes())?;
         *header_written = true;
-        Ok(())
     }
+    Ok(())
 }
 
 impl Projector {
@@ -168,12 +160,8 @@ impl Projector {
         let row = Row::try_from((source_frame, values)).map_err(CliError::classified)?;
         match &mut self.sink {
             Sink::Text { header_written } => {
-                self.budget
-                    .write_header(invocation, header_written, &self.projection)?;
-                self.budget
-                    .write_line(invocation, &row.values, |line, value| {
-                        line.push_json(&value.as_ref().map(Cell))
-                    })?;
+                write_header(invocation, header_written, &self.projection)?;
+                self.budget.write_text_row(invocation, &row)?;
             }
             Sink::Json { rows } => {
                 let bytes = bounded_json_len(
@@ -216,7 +204,7 @@ impl Projector {
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         invocation: &Invocation,
         frames_read: u64,
         captured_bytes_read: u64,
@@ -229,8 +217,7 @@ impl Projector {
         ));
         match self.sink {
             Sink::Text { mut header_written } => {
-                self.budget
-                    .write_header(invocation, &mut header_written, &self.projection)
+                write_header(invocation, &mut header_written, &self.projection)
             }
             Sink::Json { rows } => emit_published(
                 invocation,

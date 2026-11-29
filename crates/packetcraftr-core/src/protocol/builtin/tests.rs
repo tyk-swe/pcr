@@ -89,6 +89,140 @@ fn filter_field_bindings_read_their_declared_fields() {
 }
 
 #[test]
+fn ieee_8023_capture_prefix_retains_link_and_snap_headers() {
+    use crate::{
+        build::Builder,
+        decode::Dissector,
+        frame::{Frame, LinkType},
+        layer::{Layer, Malformed},
+        packet::Packet,
+        protocol::{
+            link::{Ethernet, Llc, Snap, Vlan, Vlan8021ad},
+            transport::Udp,
+        },
+    };
+
+    let registry = super::registry();
+    let builder = Builder::new(registry.clone());
+    let dissector = Dissector::new(registry);
+    let source = [2, 0, 0, 0, 0, 1];
+    let tags: [Option<Box<dyn Layer>>; 3] = [
+        None,
+        Some(Box::new(Vlan::default())),
+        Some(Box::new(Vlan8021ad::default())),
+    ];
+    for tag in tags {
+        let mut packet = Packet::default();
+        packet.push(Ethernet {
+            source,
+            ..Default::default()
+        });
+        let tag_id = tag.as_ref().map(|layer| *layer.protocol_id());
+        if let Some(tag) = tag {
+            packet.push_boxed(tag);
+        }
+        packet.push(Llc::default());
+        packet.push(Snap::default());
+        packet.push(Ipv4::default());
+        packet.push(Udp::default());
+        let built = builder
+            .build(packet, Addresses::default(), Default::default())
+            .unwrap();
+        let complete = Frame::new(None, LinkType::ETHERNET, built.bytes).unwrap();
+        let clipped = complete.truncated(complete.bytes().len() - 8);
+        let decoded = dissector
+            .decode(clipped.clone(), Default::default())
+            .unwrap();
+        assert_eq!(decoded.packet.get::<Ethernet>().unwrap().source, source);
+        if let Some(tag_id) = tag_id {
+            assert_eq!(*decoded.packet.layer(1).unwrap().protocol_id(), tag_id);
+        }
+        assert!(decoded.packet.get::<Llc>().is_some());
+        assert!(decoded.packet.get::<Snap>().is_some());
+        assert!(decoded.packet.get::<Ipv4>().is_some());
+        assert!(decoded.packet.get::<Udp>().is_none());
+        assert!(decoded.packet.get::<Malformed>().is_none());
+
+        for original in [clipped.bytes().len(), complete.bytes().len() - 1] {
+            let inconsistent =
+                Frame::new(None, LinkType::ETHERNET, complete.bytes().slice(..original))
+                    .unwrap()
+                    .truncated(clipped.bytes().len());
+            let decoded = dissector.decode(inconsistent, Default::default()).unwrap();
+            assert!(decoded.packet.get::<Llc>().is_none());
+            assert!(decoded.packet.get::<Malformed>().is_some());
+        }
+    }
+}
+
+#[test]
+fn erspan_mirror_truncation_preserves_the_inner_ip_header() {
+    use crate::{
+        build::{Builder, Options},
+        codec::Mode,
+        decode::Dissector,
+        frame::{Frame, LinkType},
+        layer::{Malformed, Raw},
+        packet::Packet,
+        protocol::{
+            link::Ethernet,
+            transport::Udp,
+            tunnel::{Erspan, Gre},
+        },
+    };
+
+    let registry = super::registry();
+    let builder = Builder::new(registry.clone());
+    let dissector = Dissector::new(registry);
+    let source = "192.0.2.7".parse().unwrap();
+    let mut inner = Packet::default();
+    inner.push(Ethernet::default());
+    inner.push(Ipv4 {
+        source,
+        ..Default::default()
+    });
+    inner.push(Udp::default());
+    let mirrored = builder
+        .build(inner, Addresses::default(), Default::default())
+        .unwrap()
+        .bytes;
+    let mirrored = mirrored.slice(..mirrored.len() - 8);
+    for truncated in [true, false] {
+        let mut outer = Packet::default();
+        outer.push(Ethernet::default());
+        outer.push(Ipv4::default());
+        outer.push(Gre::default());
+        outer.push(Erspan {
+            truncated,
+            ..Default::default()
+        });
+        outer.push(Raw::new(mirrored.clone()));
+        let bytes = builder
+            .build(
+                outer,
+                Addresses::default(),
+                Options {
+                    mode: Mode::Permissive,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .bytes;
+        let frame = Frame::new(None, LinkType::ETHERNET, bytes).unwrap();
+        let decoded = dissector.decode(frame, Default::default()).unwrap();
+        assert_eq!(
+            decoded
+                .packet
+                .iter()
+                .filter_map(|layer| layer.downcast_ref::<Ipv4>())
+                .any(|ip| ip.source == source),
+            truncated
+        );
+        assert_eq!(decoded.packet.get::<Malformed>().is_none(), truncated);
+    }
+}
+
+#[test]
 fn filter_field_bindings_reject_incompatible_literals() {
     let registry = super::registry();
     let error =

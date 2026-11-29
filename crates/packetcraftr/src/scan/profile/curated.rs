@@ -24,9 +24,11 @@ const DATA_SET: DataSet = DataSet {
     version: CURATED_UDP_PAYLOADS_VERSION,
 };
 
+pub const DOCUMENT: &[u8] = crate::data::UDP_PAYLOADS;
+
 static BUNDLED: LazyLock<BTreeMap<u16, Arc<UdpProfile>>> = LazyLock::new(|| {
-    let assignments = udp_profiles::parse(crate::data::UDP_PAYLOADS)
-        .expect("bundled UDP payloads are a valid profile document");
+    let assignments =
+        udp_profiles::parse(DOCUMENT).expect("bundled UDP payloads are a valid profile document");
     super::compile(assignments).expect("bundled UDP payloads compile")
 });
 

@@ -3,7 +3,7 @@
 
 #[cfg(all(native_route, target_os = "macos"))]
 pub(in crate::platform) mod af_route;
-#[cfg(native_send)]
+#[cfg(any(native_layer2, all(native_layer3, not(target_os = "windows"))))]
 mod identity;
 #[cfg(all(native_route, target_os = "windows"))]
 pub(in crate::platform) mod iphelper;
@@ -32,7 +32,7 @@ pub(crate) use backend::interfaces as enumerate;
 pub(crate) use backend::ipv6_interfaces as enumerate_ipv6;
 #[cfg(not(all(native_route, target_os = "windows")))]
 pub(crate) use enumerate as enumerate_ipv6;
-#[cfg(native_send)]
+#[cfg(any(native_layer2, all(native_layer3, not(target_os = "windows"))))]
 pub(crate) use identity::verify_interface_identity as verify_identity;
 
 #[cfg(not(native_route))]

@@ -1,7 +1,13 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet, VecDeque},
+};
+
+use bytes::Bytes;
+use packetcraftr_core::protocol::application::dns::{Limits, decode_name};
 
 use crate::dns::CLASS_IN;
 use crate::dns::{Name, QueryType, Record, RecordValue, RejectedRecord, Section};
@@ -9,10 +15,14 @@ use crate::dns::{Name, QueryType, Record, RecordValue, RejectedRecord, Section};
 const TYPE_NS: u16 = 2;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
+const TYPE_DNAME: u16 = 39;
 const TYPE_DS: u16 = 43;
 const TYPE_RRSIG: u16 = 46;
 const TYPE_NSEC: u16 = 47;
 const TYPE_NSEC3: u16 = 50;
+const RRSIG_SIGNER_OFFSET: usize = 18;
+
+type CanonicalName = Vec<Vec<u8>>;
 
 pub(super) struct RelevantRecords {
     pub(super) answers: Vec<Record>,
@@ -30,8 +40,10 @@ pub(super) fn filter_relevant_records(
     additionals: Vec<Record>,
     rejected_limit: usize,
 ) -> RelevantRecords {
-    let (relevant_names, accepted_answers) = accepted_answers(query_name, query_type, &answers);
-    let accepted_authorities = accepted_authorities(&relevant_names, &authorities);
+    let (relevant_names, mut accepted_answers) = accepted_answers(query_name, query_type, &answers);
+    retain_dname_evidence(&answers, &mut accepted_answers);
+    let wildcards = wildcard_expansions(&answers, &accepted_answers);
+    let accepted_authorities = accepted_authorities(&relevant_names, &authorities, &wildcards);
     let references = referenced_names(
         &answers,
         &accepted_answers,
@@ -44,7 +56,7 @@ pub(super) fn filter_relevant_records(
         Section::Answer,
         answers,
         &accepted_answers,
-        "record owner/type is unrelated to the validated question or CNAME chain",
+        "record owner/type is unrelated to the validated question or alias chain",
     );
     let authorities = audit.retain(
         Section::Authority,
@@ -73,7 +85,7 @@ fn accepted_answers(
     query_type: QueryType,
     answers: &[Record],
 ) -> (Vec<Name>, Vec<bool>) {
-    let mut owners: HashMap<Vec<Vec<u8>>, Vec<usize>> = HashMap::new();
+    let mut owners: HashMap<CanonicalName, Vec<usize>> = HashMap::new();
     for (index, record) in answers.iter().enumerate() {
         if record.class == CLASS_IN {
             owners
@@ -117,14 +129,138 @@ fn accepted_answers(
     (relevant_names, accepted)
 }
 
-fn canonical(name: &Name) -> Vec<Vec<u8>> {
+fn retain_dname_evidence(answers: &[Record], accepted: &mut [bool]) {
+    let mut dnames: HashMap<CanonicalName, HashMap<CanonicalName, Vec<usize>>> = HashMap::new();
+    for (index, record) in answers.iter().enumerate() {
+        let Some(rdata) = unknown_rdata(&record.value, TYPE_DNAME) else {
+            continue;
+        };
+        let Some((target, end)) = uncompressed_name(rdata, 0) else {
+            continue;
+        };
+        if record.class == CLASS_IN && end == rdata.len() {
+            dnames
+                .entry(canonical(&record.owner))
+                .or_default()
+                .entry(canonical(&target))
+                .or_default()
+                .push(index);
+        }
+    }
+    if dnames.is_empty() {
+        return;
+    }
+    let mut signed_owners = HashSet::new();
+    for (index, record) in answers.iter().enumerate() {
+        let RecordValue::Cname(target) = &record.value else {
+            continue;
+        };
+        if !accepted[index] {
+            continue;
+        }
+        let owner = canonical(&record.owner);
+        let target = canonical(target);
+        // A DNAME substitution leaves at least one complete leading label unchanged.
+        for (label, _) in owner
+            .iter()
+            .zip(&target)
+            .take_while(|(a, b)| a == b)
+            .enumerate()
+        {
+            let suffix = &owner[label + 1..];
+            let Some(indexes) = dnames
+                .get_mut(suffix)
+                .and_then(|targets| targets.remove(&target[label + 1..]))
+            else {
+                continue;
+            };
+            signed_owners.insert(suffix.to_vec());
+            for index in indexes {
+                accepted[index] = true;
+            }
+        }
+    }
+    for (record, accepted) in answers.iter().zip(accepted) {
+        if record.class == CLASS_IN
+            && rrsig_covered_type(&record.value) == Some(TYPE_DNAME)
+            && signed_owners.contains(&canonical(&record.owner))
+        {
+            *accepted = true;
+        }
+    }
+}
+
+fn canonical(name: &Name) -> CanonicalName {
     name.labels()
         .iter()
         .map(|label| label.to_ascii_lowercase())
         .collect()
 }
 
-fn accepted_authorities(relevant_names: &[Name], authorities: &[Record]) -> Vec<bool> {
+#[derive(PartialEq, Eq, Hash)]
+struct WildcardExpansion {
+    zone: CanonicalName,
+    next_closer: CanonicalName,
+}
+
+fn wildcard_expansions(answers: &[Record], accepted: &[bool]) -> HashSet<WildcardExpansion> {
+    let accepted_answers = answers
+        .iter()
+        .zip(accepted)
+        .filter_map(|(record, accepted)| accepted.then_some(record));
+    let rrsets: HashSet<_> = accepted_answers
+        .clone()
+        .filter(|record| record.value.type_code() != TYPE_RRSIG)
+        .map(|record| (canonical(&record.owner), record.value.type_code()))
+        .collect();
+    accepted_answers
+        .filter_map(|record| {
+            let rdata = unknown_rdata(&record.value, TYPE_RRSIG)?;
+            let covered = rrsig_covered_type(&record.value)?;
+            let owner = canonical(&record.owner);
+            let labels = usize::from(*rdata.get(3)?);
+            let closer_start = owner.len().checked_sub(labels + 1)?;
+            if (closer_start == 0 && owner.first().is_some_and(|label| label == b"*"))
+                || !rrsets.contains(&(owner.clone(), covered))
+            {
+                return None;
+            }
+            let (signer, end) = uncompressed_name(rdata, RRSIG_SIGNER_OFFSET)?;
+            let zone = canonical(&signer);
+            (end < rdata.len() && labels >= zone.len() && owner.ends_with(&zone)).then(|| {
+                WildcardExpansion {
+                    zone,
+                    next_closer: owner[closer_start..].to_vec(),
+                }
+            })
+        })
+        .collect()
+}
+
+impl WildcardExpansion {
+    fn covered_by_nsec(&self, owner: &[Vec<u8>], next: &[Vec<u8>]) -> bool {
+        if !owner.ends_with(&self.zone)
+            || !next.ends_with(&self.zone)
+            || next.ends_with(&self.next_closer)
+        {
+            return false;
+        }
+        // DNSSEC canonical name order compares labels starting at the root.
+        let after_owner = owner.iter().rev().cmp(self.next_closer.iter().rev()) == Ordering::Less;
+        let before_next = self.next_closer.iter().rev().cmp(next.iter().rev()) == Ordering::Less;
+        if owner.iter().rev().cmp(next.iter().rev()) == Ordering::Less {
+            after_owner && before_next
+        } else {
+            next == self.zone && after_owner
+        }
+    }
+}
+
+fn accepted_authorities(
+    relevant_names: &[Name],
+    authorities: &[Record],
+    wildcards: &HashSet<WildcardExpansion>,
+) -> Vec<bool> {
     let mut ancestors = HashSet::new();
     for name in relevant_names {
         let key = canonical(name);
@@ -154,16 +290,46 @@ fn accepted_authorities(relevant_names: &[Name], authorities: &[Record]) -> Vec<
                 .is_some_and(|suffix| apexes.contains(suffix))
         })
     };
-    authorities
+    let wildcard_nsec: Vec<_> = authorities
         .iter()
         .zip(&keys)
         .map(|(record, key)| {
+            if wildcards.is_empty() || record.class != CLASS_IN {
+                return false;
+            }
+            let next = unknown_rdata(&record.value, TYPE_NSEC).and_then(|rdata| {
+                let (next, end) = uncompressed_name(rdata, 0)?;
+                (end < rdata.len()).then(|| canonical(&next))
+            });
+            next.is_some_and(|next| {
+                wildcards
+                    .iter()
+                    .any(|wildcard| wildcard.covered_by_nsec(key, &next))
+            })
+        })
+        .collect();
+    let wildcard_nsec_owners: HashSet<_> = keys
+        .iter()
+        .zip(&wildcard_nsec)
+        .filter_map(|(key, matched)| matched.then_some(key))
+        .collect();
+    authorities
+        .iter()
+        .zip(&keys)
+        .zip(wildcard_nsec)
+        .map(|((record, key), wildcard_nsec)| {
             record.class == CLASS_IN
                 && match rrsig_covered_type(&record.value)
                     .unwrap_or_else(|| record.value.type_code())
                 {
                     TYPE_NS | TYPE_SOA | TYPE_DS => ancestors.contains(key),
-                    TYPE_NSEC => ancestors.contains(key) || below_apex(key),
+                    TYPE_NSEC => {
+                        ancestors.contains(key)
+                            || below_apex(key)
+                            || wildcard_nsec
+                            || (record.value.type_code() == TYPE_RRSIG
+                                && wildcard_nsec_owners.contains(key))
+                    }
                     TYPE_NSEC3 => {
                         ancestors.contains(key)
                             || key
@@ -176,17 +342,29 @@ fn accepted_authorities(relevant_names: &[Name], authorities: &[Record]) -> Vec<
         .collect()
 }
 
-// Core decodes RRSIG, DS, NSEC and NSEC3 as `Unknown`; an RRSIG's covered type leads its RDATA.
 fn rrsig_covered_type(value: &RecordValue) -> Option<u16> {
+    unknown_rdata(value, TYPE_RRSIG)?
+        .first_chunk::<2>()
+        .map(|covered| u16::from_be_bytes(*covered))
+}
+
+fn unknown_rdata(value: &RecordValue, expected_type: u16) -> Option<&Bytes> {
     match value {
-        RecordValue::Unknown {
-            type_code: TYPE_RRSIG,
-            rdata,
-        } => rdata
-            .first_chunk::<2>()
-            .map(|covered| u16::from_be_bytes(*covered)),
+        RecordValue::Unknown { type_code, rdata } if *type_code == expected_type => Some(rdata),
         _ => None,
     }
+}
+
+fn uncompressed_name(rdata: &Bytes, offset: usize) -> Option<(Name, usize)> {
+    decode_name(
+        rdata,
+        offset,
+        Limits {
+            max_name_pointers: 0,
+            ..Limits::default()
+        },
+    )
+    .ok()
 }
 
 fn referenced_names(

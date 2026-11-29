@@ -19,10 +19,16 @@ pub(in crate::platform) fn sockaddr_ip(bytes: &[u8]) -> Option<IpAddr> {
         }
         libc::AF_INET6 if bytes.len() >= size_of::<libc::sockaddr_in6>() => {
             let offset = offset_of!(libc::sockaddr_in6, sin6_addr);
-            let octets: [u8; 16] = bytes
+            let mut octets: [u8; 16] = bytes
                 .get(offset..offset.checked_add(16)?)?
                 .try_into()
                 .ok()?;
+            let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
+            let scoped_multicast = octets[0] == 0xff && matches!(octets[1] & 0x0f, 1 | 2);
+            if link_local || scoped_multicast {
+                // XNU stores the interface index in the second word of scoped addresses.
+                octets[2..4].fill(0);
+            }
             Some(IpAddr::V6(Ipv6Addr::from(octets)))
         }
         _ => None,
@@ -134,5 +140,28 @@ pub(in crate::platform) fn roundup(length: usize) -> usize {
         alignment
     } else {
         length.next_multiple_of(alignment)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_gateway_uses_canonical_ipv6_address() {
+        for (on_wire, canonical) in [("fe80:7::1", "fe80::1"), ("2001:db8::1", "2001:db8::1")] {
+            let mut bytes = [0; size_of::<libc::sockaddr_in6>()];
+            bytes[0] = u8::try_from(bytes.len()).unwrap();
+            bytes[1] = u8::try_from(libc::AF_INET6).unwrap();
+            let offset = offset_of!(libc::sockaddr_in6, sin6_addr);
+            bytes[offset..offset + 16]
+                .copy_from_slice(&on_wire.parse::<Ipv6Addr>().unwrap().octets());
+
+            let addresses = parse_route_addresses(&bytes, libc::RTA_GATEWAY).unwrap();
+            assert_eq!(
+                addresses[libc::RTAX_GATEWAY as usize],
+                Some(canonical.parse().unwrap())
+            );
+        }
     }
 }

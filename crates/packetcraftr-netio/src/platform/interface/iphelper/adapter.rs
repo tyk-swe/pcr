@@ -34,6 +34,13 @@ pub(in crate::platform) struct WindowsAdapter {
 }
 
 impl WindowsAdapter {
+    pub(in crate::platform) fn has_identity(&self, requested: &InterfaceId) -> bool {
+        requested.is_complete()
+            && self.interface.id.name == requested.name
+            && [self.interface.id.index, self.ipv4_index, self.ipv6_index]
+                .contains(&requested.index)
+    }
+
     pub(in crate::platform) fn ipv6_interface(mut self) -> Option<interface::Info> {
         if self.ipv6_index == 0 {
             return None;
@@ -90,15 +97,10 @@ pub(in crate::platform) fn find_windows_adapter(
     adapters: &[WindowsAdapter],
     requested: &InterfaceId,
 ) -> Result<WindowsAdapter, native::Error> {
-    if let Some(adapter) = adapters.iter().find(|adapter| {
-        adapter.interface.id.name == requested.name
-            && matches!(
-                requested.index,
-                index if index == adapter.interface.id.index
-                    || index == adapter.ipv4_index
-                    || index == adapter.ipv6_index
-            )
-    }) {
+    if let Some(adapter) = adapters
+        .iter()
+        .find(|adapter| adapter.has_identity(requested))
+    {
         return Ok(adapter.clone());
     }
     if let Some(actual) = adapters.iter().find(|adapter| {

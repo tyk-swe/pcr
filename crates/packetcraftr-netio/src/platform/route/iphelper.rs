@@ -7,6 +7,7 @@ use std::net::IpAddr;
 
 use packetcraftr_core::budget::Deadline;
 
+use crate::platform::interface::iphelper::adapter_snapshots;
 use crate::{
     interface::Id as InterfaceId,
     route::{self, Decision},
@@ -39,6 +40,6 @@ pub(crate) fn interface_route(
 ) -> Result<Decision, route::Error> {
     let requested = requested.clone();
     crate::platform::common::on_worker(deadline, "selecting a Windows interface", move |_| {
-        query::interface_route(&requested)
+        query::interface_route(&adapter_snapshots()?, &requested)
     })
 }

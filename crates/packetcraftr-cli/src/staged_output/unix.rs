@@ -21,16 +21,16 @@ pub(super) type Permissions = Mode;
 
 #[cfg(target_os = "macos")]
 pub(super) fn case_insensitive(path: &Path) -> bool {
-    use std::os::fd::AsRawFd as _;
-
-    let Ok(directory) = Directory::open(path) else {
+    let Ok(staged) = Directory::open(path).and_then(|directory| directory.stage(false)) else {
         return false;
     };
-    #[allow(unsafe_code, reason = "Rustix does not expose Darwin pathconf")]
-    // SAFETY: the directory owns a valid descriptor throughout the call.
-    let case_sensitive =
-        unsafe { libc::fpathconf(directory.0.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
-    case_sensitive == 0
+    let Staging::Named(named) = &staged.staging;
+    names(
+        &staged.directory.0,
+        &named.entry.name.to_ascii_uppercase(),
+        &staged.file,
+    )
+    .unwrap_or(false)
 }
 
 /// The parent directory, opened once when staging starts.

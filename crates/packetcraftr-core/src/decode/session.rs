@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::codec::{Codec, DecodeContext, Decoded};
-use crate::protocol::{BuiltinProtocol, identity, tunnel::Erspan};
+use crate::protocol::{BuiltinProtocol, identity};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -52,12 +52,7 @@ impl ValidatedLayer {
         {
             return 0;
         }
-        if self
-            .decoded
-            .layer
-            .downcast_ref::<Erspan>()
-            .is_some_and(|layer| layer.truncated)
-        {
+        if identity::erspan_payload_truncated(self.decoded.layer.as_ref()) {
             // ERSPAN gives no original mirror length. The supported inner lengths need at most a 16-bit deficit.
             return usize::from(u16::MAX);
         }

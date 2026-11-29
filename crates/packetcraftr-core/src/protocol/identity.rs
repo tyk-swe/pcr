@@ -149,6 +149,10 @@ pub fn tunnel_identifier(
     }
 }
 
+pub(crate) fn erspan_payload_truncated(layer: &dyn Layer) -> bool {
+    cast::<Erspan>(layer).is_some_and(|erspan| erspan.truncated)
+}
+
 fn next_header(layer: &dyn Layer) -> Option<u8> {
     let index = layer.schema().field_index("next_header")?;
     match layer.field_by_index(index) {

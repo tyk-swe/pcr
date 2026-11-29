@@ -327,7 +327,8 @@ pub(crate) fn read_file_capped(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CliError> {
-    read_file_reader_capped(open_file(control, path)?, path, max_bytes)
+    open_file(control, path)
+        .and_then(|reader| read_file_reader_capped(reader, path, max_bytes))
         .map_err(|error| interrupted_or(control, error))
 }
 

@@ -355,17 +355,20 @@ pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
     }
     let left = normalized(left);
     let right = normalized(right);
-    if left == right {
-        return true;
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    if left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase() {
-        #[cfg(windows)]
-        return true;
-        #[cfg(target_os = "macos")]
-        return left.parent().is_some_and(platform::case_insensitive);
+    #[cfg(target_os = "macos")]
+    {
+        left == right
+            || (left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
+                && left.parent().is_some_and(platform::case_insensitive))
     }
-    false
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        left == right
+    }
 }
 
 /// Syncs every staged file before persisting any, reporting already-published

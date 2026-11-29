@@ -76,7 +76,7 @@ fn journaled_gate_fails(
     bundle: &bundle::Bundle,
     bounds: &Bounds,
 ) -> Result<bool, CliError> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     let mut results: BTreeMap<&str, (&str, Vec<&Path>)> = BTreeMap::new();
     for record in journal
         .records
@@ -98,13 +98,14 @@ fn journaled_gate_fails(
             "failure gates require at least one journaled result supported by analyze report",
         ));
     }
+    let mut seen_sources = BTreeSet::new();
     for entry in &bundle.sources {
         let path = Path::new(&entry.path);
         let digest = entry.sha256.as_str();
         let Some((_, paths)) = results.get_mut(digest) else {
             continue;
         };
-        if !crate::input::is_stdin_path(path) && !paths.contains(&path) {
+        if !crate::input::is_stdin_path(path) && seen_sources.insert((digest, path)) {
             paths.push(path);
         }
     }
@@ -141,7 +142,6 @@ fn read_matching_result(
 ) -> Result<Vec<u8>, CliError> {
     let mut failure = None;
     for path in paths {
-        invocation.check()?;
         let bytes = match crate::input::read_bounded_file_allow_empty(
             &invocation.control,
             path,

@@ -26,8 +26,6 @@ pub(crate) const LLC_FRAME_DISCRIMINATOR: u64 = 0x1_0000;
 pub(crate) const SNAP_DISCRIMINATOR: u64 = (SNAP_SAP as u64) << 8 | SNAP_SAP as u64;
 pub(crate) const STP_DISCRIMINATOR: u64 = (STP_SAP as u64) << 8 | STP_SAP as u64;
 pub(crate) const CDP_SNAP_DISCRIMINATOR: u64 = snap_discriminator(0x0000_000c, 0x2000);
-/// The largest 802.3 length; 1501–1535 are undefined, 1536+ are EtherTypes.
-pub(crate) const MAX_FRAME_LENGTH: u16 = 1500;
 
 const LLC_MIN_LEN: usize = 3;
 const SNAP_LEN: usize = 5;

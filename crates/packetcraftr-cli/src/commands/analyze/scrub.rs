@@ -24,7 +24,7 @@ use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
-pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. Other Linux cooked hardware addresses and address padding are cleared. PCAPNG interface option metadata is dropped. Scrub refuses 802.3 LLC framing and outer IP headers with unsupported embedded addresses. Protocol payloads are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
+pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. Other Linux cooked hardware addresses and address padding are cleared. PCAPNG interface option metadata is dropped. Scrub refuses 802.3 LLC framing and outer IP headers with unsupported embedded addresses. Protocol payloads, including IP addresses inside PPPoE and MPLS, are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
 
 Example:
   packetcraftr analyze scrub capture.pcapng --write scrubbed.pcapng --truncate 128";
@@ -197,6 +197,17 @@ enum LinkPatch {
     Ip(usize),
     Arp(usize),
     LinkOnly,
+}
+
+impl LinkPatch {
+    fn from_protocol(protocol: u16, offset: usize) -> Option<Self> {
+        match protocol {
+            ..=ether_type::MAX_FRAME_LENGTH => None,
+            ether_type::ARP => Some(Self::Arp(offset)),
+            ether_type::IPV4 | ether_type::IPV6 => Some(Self::Ip(offset)),
+            _ => Some(Self::LinkOnly),
+        }
+    }
 }
 
 fn outer_ip(frame: &Frame) -> Option<&[u8]> {
@@ -559,11 +570,7 @@ fn cooked_payload(bytes: &[u8], offset: usize, ether_type: u16) -> Option<LinkPa
     let (tags, ether_type) =
         EthernetHeader::walk_vlan_tags(ether_type, bytes.get(offset..)?).ok()?;
     let offset = offset + tags.len() * EthernetHeader::VLAN_TAG_LENGTH;
-    Some(match ether_type {
-        0x0806 => LinkPatch::Arp(offset),
-        0x0800 | 0x86dd => LinkPatch::Ip(offset),
-        _ => LinkPatch::LinkOnly,
-    })
+    LinkPatch::from_protocol(ether_type, offset)
 }
 
 fn scrub_cooked_address(slot: &mut [u8], length: u16, pseudonyms: &mut Pseudonyms) -> u8 {
@@ -599,13 +606,7 @@ fn patch_link_bytes(
                 bytes[0..6].copy_from_slice(&pseudonyms.mac(destination));
                 bytes[6..12].copy_from_slice(&pseudonyms.mac(source));
             }
-            if ether_type == 0x0806 {
-                Some(LinkPatch::Arp(link.network_offset()))
-            } else if link.carries_ip() {
-                Some(LinkPatch::Ip(link.network_offset()))
-            } else {
-                Some(LinkPatch::LinkOnly)
-            }
+            LinkPatch::from_protocol(ether_type, link.network_offset())
         }
         LinkType::LINUX_SLL => {
             if bytes.len() < 16 {

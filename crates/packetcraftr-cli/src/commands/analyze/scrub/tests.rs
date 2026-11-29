@@ -512,12 +512,17 @@ fn scrub_refuses_snap_encapsulated_addresses() {
             payload.extend_from_slice(&[0; 6]);
             payload.extend_from_slice(&V4_DESTINATION);
         }
-        let mut bytes = vec![0; 12];
-        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        bytes.extend(payload);
-        let frame = Frame::new(None, LinkType::ETHERNET, bytes).unwrap();
-        let error = scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1000).unwrap_err();
-        assert!(error.message.contains("802.3 LLC"));
+        for (link, header_len, field, protocol) in [
+            (LinkType::ETHERNET, 14, 12, payload.len() as u16),
+            (LinkType::LINUX_SLL, 16, 14, 0x0004),
+            (LinkType::LINUX_SLL2, 20, 0, 0x0004),
+        ] {
+            let mut bytes = vec![0; header_len];
+            bytes[field..field + 2].copy_from_slice(&protocol.to_be_bytes());
+            bytes.extend_from_slice(&payload);
+            let frame = Frame::new(None, link, bytes).unwrap();
+            assert!(scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1000).is_err());
+        }
     }
 }
 

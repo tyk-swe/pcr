@@ -7,8 +7,8 @@ use clap::ValueEnum;
 use packetcraftr_core as core;
 
 use crate::command_options::{
-    AddressFamily, CaptureLimitsArgs, HostnamePolicyArgs, MaxDurationArgs, RouteSelectionArgs,
-    TimeoutArgs,
+    AddressFamily, CaptureLimitsArgs, HostnamePolicyArgs, MaxDurationArgs, PlanGateArgs,
+    RouteSelectionArgs, TimeoutArgs,
 };
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Examples:
@@ -687,4 +687,9 @@ pub(crate) struct Args {
     pub(crate) limits: CaptureLimitsArgs,
     #[command(flatten)]
     pub(crate) policy: HostnamePolicyArgs,
+    /// For scans the plan digest binds target declarations, endpoint
+    /// selection, scheduling and policy before resolution, so hostname
+    /// answers are not themselves pinned by the digest.
+    #[command(flatten)]
+    pub(crate) gate: PlanGateArgs,
 }

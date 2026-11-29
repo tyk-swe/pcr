@@ -4,7 +4,7 @@
 use crate::output::envelope::Published;
 use std::time::Duration;
 
-use crate::command_options::{AddressFamily, HostnamePolicyArgs};
+use crate::command_options::AddressFamily;
 use crate::errors::CliError;
 use crate::input::manifest::Declaration;
 use crate::output::{self, contract::Format};
@@ -24,7 +24,8 @@ pub(super) struct Request {
     pub(super) max_targets: usize,
     pub(super) max_duration: Duration,
     pub(super) shuffle_seed: Option<u64>,
-    pub(super) policy: HostnamePolicyArgs,
+    pub(super) policy: packetcraftr::policy::Policy,
+    pub(super) plan: Option<crate::system::PlanSummary>,
 }
 
 pub(super) fn run(
@@ -43,8 +44,8 @@ pub(super) fn run(
         max_duration,
         shuffle_seed,
         policy,
+        plan,
     } = request;
-    let policy = crate::system::resolve_policy(invocation, policy)?;
     policy.validate().map_err(CliError::classified)?;
     let client = client(
         invocation,
@@ -68,7 +69,10 @@ pub(super) fn run(
                 &origins,
                 ports.as_ref(),
                 ip_protocols.as_ref(),
-                shuffle_seed,
+                RenderExtras {
+                    shuffle_seed,
+                    plan: plan.as_ref(),
+                },
             )?;
             crate::terminal::render_diagnostics_text(invocation, &diagnostics)
         }
@@ -142,14 +146,23 @@ fn duplicate_diagnostics(duplicates: &[u32], origins: &[Declaration]) -> Vec<Dia
         .collect()
 }
 
+struct RenderExtras<'a> {
+    shuffle_seed: Option<u64>,
+    plan: Option<&'a crate::system::PlanSummary>,
+}
+
 fn render_text(
     invocation: &crate::invocation::Invocation,
     report: &plan::Report,
     origins: &[Declaration],
     ports: Option<&super::output::plan::Ports>,
     ip_protocols: Option<&super::output::plan::IpProtocols>,
-    shuffle_seed: Option<u64>,
+    extras: RenderExtras<'_>,
 ) -> Result<(), CliError> {
+    let RenderExtras {
+        shuffle_seed,
+        plan: plan_summary,
+    } = extras;
     write_stdout_line(
         invocation,
         format_args!(
@@ -196,6 +209,15 @@ fn render_text(
     }
     if let Some(seed) = shuffle_seed {
         write_stdout_line(invocation, format_args!("shuffle_seed={seed}"))?;
+    }
+    if let Some(plan) = plan_summary {
+        write_stdout_line(
+            invocation,
+            format_args!(
+                "plan_digest={} planned_probes_max={} policy_digest={}",
+                plan.digest, plan.packets, plan.policy_digest
+            ),
+        )?;
     }
     if let Some(ports) = ports {
         if let Some(tcp_scan) = ports.tcp_scan {

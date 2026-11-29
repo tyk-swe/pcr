@@ -277,9 +277,11 @@ impl<P: PacketProviders, K: Clock> Client<P, K> {
                 presented,
             });
         }
-        plan::authorize(&self.policy, &request, &prepared)?;
-
         let operation = Operation::new(self, request.max_duration);
+        self.policy
+            .authorize_window_at(operation.admitted_at)
+            .map_err(|source| Error::Authorization(BoundaryError::from_error(source)))?;
+        plan::authorize(&self.policy, &request, &prepared)?;
         let deadline = operation.deadline(self, request.max_duration);
         let publish = publisher(sink, duration_limit, |source| Error::Output { source })?;
         let mut runner = ClientRunner {

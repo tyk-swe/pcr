@@ -16,7 +16,7 @@ use crate::system::{Runtime, prepare_workflow};
 pub(super) struct Request {
     pub(super) request: packetcraftr::scan::Request,
     pub(super) plan: super::output::plan::Plan,
-    pub(super) policy: crate::command_options::HostnamePolicyArgs,
+    pub(super) policy: packetcraftr::policy::Policy,
     pub(super) route: crate::command_options::RouteSelectionArgs,
     pub(super) queue_limits: packetcraftr_netio::capture::Limits,
     pub(super) trace_stage: Option<traceroute::Stage>,
@@ -40,7 +40,6 @@ pub(super) fn run(
         reverse_dns,
         reverse_dns_port,
     } = run;
-    let policy = crate::system::resolve_policy(invocation, policy)?;
     let workflow = prepare_workflow(&route, policy, request.timeout, queue_limits)?;
     let client = workflow.client(invocation, Runtime::Workflow);
     let request = packetcraftr::scan::Request {

@@ -7,6 +7,7 @@ pub mod bundle;
 pub mod capture;
 pub mod http;
 pub mod indicators;
+pub mod journal;
 pub mod scan;
 
 use crate::error::{Classification, Classified, Kind};

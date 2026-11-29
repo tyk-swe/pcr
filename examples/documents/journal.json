@@ -1,0 +1,24 @@
+{
+  "schema": "packetcraftr.journal/v1",
+  "label": "lab-segment",
+  "records": [
+    {
+      "sequence": 1,
+      "command": "scan",
+      "result_sha256": "9152361d3723fcf3108ac047ec47a5426526a2cc3032aa6c27c81da3f840d9c2",
+      "scope_digest": "35269fd9055de3c873b33459fc79e16eebbdc120799bed1e1ddb9922c5f0635d",
+      "plan_digest": null,
+      "previous": "313dce02b063e4af5076c07c8c7b9af0435d1ee6ad53de80dfe0e2e06f73c20f",
+      "digest": "8434c12f592b21ab2fdd06fe854bf19efbfce57c072de2c0ea69152853858c02"
+    },
+    {
+      "sequence": 2,
+      "command": "hunt",
+      "result_sha256": "8ba1e3bb8bde5de82b125d6bb89843663ceb8e733a939e7baa4c68395113c909",
+      "scope_digest": "35269fd9055de3c873b33459fc79e16eebbdc120799bed1e1ddb9922c5f0635d",
+      "plan_digest": null,
+      "previous": "8434c12f592b21ab2fdd06fe854bf19efbfce57c072de2c0ea69152853858c02",
+      "digest": "f238014b5be93bc6d8a80fb46660105cf4aa7b3a8a50ec72d93a73e2ad888581"
+    }
+  ]
+}

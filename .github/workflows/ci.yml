@@ -358,7 +358,7 @@ jobs:
                 -f crates/packetcraftr-cli/src/staged_output/unix.rs \
                 -f crates/packetcraftr-cli/src/input/source.rs \
                 -E 'replace \| with \^ in (Directory::open|Directory::stage|anchored)' \
-                -E 'unix.rs:65:76: replace \| with & in Directory::stage' \
+                -E 'unix.rs:81:76: replace \| with & in Directory::stage' \
                 -E 'source.rs:75:5: replace open_nonblocking -> io::Result<File>' \
                 -E 'source.rs:(105:5: replace open|110:5: replace stdin) -> io::Result<Source>' \
                 -E 'source.rs:.*replace match guard .*io::ErrorKind::WouldBlock \| io::ErrorKind::Interrupted.* with false in <impl Read for Polled>::read' \

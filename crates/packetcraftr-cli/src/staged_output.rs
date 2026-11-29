@@ -353,17 +353,10 @@ pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
         }
         out
     }
-    let left = normalized(left);
-    let right = normalized(right);
-    #[cfg(windows)]
+    let (left, right) = (normalized(left), normalized(right));
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        left == right
-            || (left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
-                && left.parent().is_some_and(platform::case_insensitive))
+        platform::same_destination(&left, &right)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

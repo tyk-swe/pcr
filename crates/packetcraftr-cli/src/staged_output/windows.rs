@@ -16,6 +16,10 @@ use crate::cancellation::{StagedEntry, StagedRegistration};
 
 pub(super) type Permissions = std::fs::Permissions;
 
+pub(super) fn same_destination(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
+}
+
 // Values from the Win32 `CreateFileW` documentation (winnt.h).
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;

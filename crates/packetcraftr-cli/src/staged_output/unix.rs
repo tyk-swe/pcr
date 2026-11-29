@@ -17,21 +17,12 @@ use rustix::io::Errno;
 use super::{Existing, Publication, before_publish};
 use crate::cancellation::{StagedEntry, StagedRegistration};
 
-pub(super) type Permissions = Mode;
-
 #[cfg(target_os = "macos")]
-pub(super) fn case_insensitive(path: &Path) -> bool {
-    let Ok(staged) = Directory::open(path).and_then(|directory| directory.stage(false)) else {
-        return false;
-    };
-    let Staging::Named(named) = &staged.staging;
-    names(
-        &staged.directory.0,
-        &named.entry.name.to_ascii_uppercase(),
-        &staged.file,
-    )
-    .unwrap_or(false)
-}
+mod macos;
+#[cfg(target_os = "macos")]
+pub(super) use macos::same_destination;
+
+pub(super) type Permissions = Mode;
 
 /// The parent directory, opened once when staging starts.
 #[derive(Debug)]

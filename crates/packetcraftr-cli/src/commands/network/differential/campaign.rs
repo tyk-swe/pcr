@@ -84,13 +84,13 @@ pub(crate) fn load(
     invocation: &Invocation,
     campaign_path: &Path,
     log_path: &Path,
+    max_records: Option<usize>,
 ) -> Result<JoinInputs, CliError> {
     let bytes = crate::input::read_bounded_json_document(
         &invocation.control,
         campaign_path,
         MAX_INPUT_BYTES,
     )?;
-    invocation.check()?;
     let campaign = crate::output::contract::aggregate_input::<Campaign>(
         &bytes,
         &[
@@ -118,13 +118,21 @@ pub(crate) fn load(
     };
     let bytes =
         crate::input::read_bounded_json_document(&invocation.control, log_path, MAX_INPUT_BYTES)?;
-    invocation.check()?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| CliError::new(Kind::Usage, "responder log is not UTF-8 JSON lines"))?;
     let receptions = text
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .map(|(index, line)| {
+            if let Some(limit) = max_records
+                && index >= limit
+            {
+                return Err(CliError::new(
+                    Kind::Usage,
+                    format!("responder log exceeds {limit} records"),
+                ));
+            }
             serde_json::from_str::<lib::ReceptionRecord>(line).map_err(|error| {
                 CliError::new(
                     Kind::Usage,

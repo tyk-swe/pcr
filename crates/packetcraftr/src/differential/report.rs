@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 use packetcraftr_core::diagnostic::Diagnostic;
@@ -295,6 +296,91 @@ pub fn join_receptions(mut aggregate: Aggregate, records: &[ReceptionRecord]) ->
     aggregate
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatBehavior {
+    NoReceptions,
+    Preserved,
+    StableTuple,
+    StableAddressVaryingPort,
+    VaryingAddress,
+}
+
+impl NatBehavior {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoReceptions => "no_receptions",
+            Self::Preserved => "preserved",
+            Self::StableTuple => "stable_tuple",
+            Self::StableAddressVaryingPort => "stable_address_varying_port",
+            Self::VaryingAddress => "varying_address",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NatMapping {
+    pub records: usize,
+    pub sources: Vec<std::net::SocketAddr>,
+    pub behavior: NatBehavior,
+}
+
+/// Classifies distinct planned attempts observed at one responder destination.
+/// Conflicting source tuples for the same attempt make the log ambiguous.
+pub fn nat_mapping(
+    records: &[ReceptionRecord],
+    attempts: &[AttemptEvidence],
+    expected_source: Option<SocketAddr>,
+) -> Result<NatMapping, super::Error> {
+    let planned: BTreeMap<_, _> = attempts
+        .iter()
+        .map(|attempt| {
+            (
+                (attempt.variant_index, attempt.attempt_seq),
+                compact_hex(&attempt.payload_sha256),
+            )
+        })
+        .collect();
+    let mut observed = BTreeMap::new();
+    for record in records {
+        let key = (usize::from(record.variant_index), record.attempt_seq);
+        if planned.get(&key) != Some(&record.payload_sha256) {
+            continue;
+        }
+        if observed
+            .insert(key, record.source)
+            .is_some_and(|source| source != record.source)
+        {
+            return Err(super::Error::ConflictingReception {
+                variant_index: record.variant_index,
+                attempt_seq: record.attempt_seq,
+            });
+        }
+    }
+    let records = observed.len();
+    let sources: Vec<_> = observed
+        .into_values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let behavior = if sources.is_empty() {
+        NatBehavior::NoReceptions
+    } else if expected_source.is_some_and(|expected| sources == [expected]) {
+        NatBehavior::Preserved
+    } else if sources.len() == 1 {
+        NatBehavior::StableTuple
+    } else if sources.iter().all(|source| source.ip() == sources[0].ip()) {
+        NatBehavior::StableAddressVaryingPort
+    } else {
+        NatBehavior::VaryingAddress
+    };
+    Ok(NatMapping {
+        records,
+        sources,
+        behavior,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +395,66 @@ mod tests {
             payload_sha256: [0x11; 32],
             reply: None,
         }
+    }
+
+    #[test]
+    fn nat_mapping_classifies_tuple_stability() {
+        let planned = [attempt(0, 0, false), attempt(0, 1, false)];
+        let record = |attempt_seq, source: &str| ReceptionRecord {
+            variant_index: 0,
+            attempt_seq,
+            source: source.parse().unwrap(),
+            payload_sha256: compact_hex(&[0x11; 32]),
+        };
+        let preserved = nat_mapping(
+            &[record(0, "192.0.2.1:53210")],
+            &planned,
+            Some("192.0.2.1:53210".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(preserved.behavior, NatBehavior::Preserved);
+        let varying_port = nat_mapping(
+            &[record(0, "192.0.2.1:1000"), record(1, "192.0.2.1:1001")],
+            &planned,
+            None,
+        )
+        .unwrap();
+        assert_eq!(varying_port.behavior, NatBehavior::StableAddressVaryingPort);
+        let varying_ip = nat_mapping(
+            &[record(0, "192.0.2.1:1000"), record(1, "192.0.2.2:1000")],
+            &planned,
+            None,
+        )
+        .unwrap();
+        assert_eq!(varying_ip.behavior, NatBehavior::VaryingAddress);
+        assert_eq!(
+            nat_mapping(&[], &planned, None).unwrap().behavior,
+            NatBehavior::NoReceptions
+        );
+    }
+
+    #[test]
+    fn nat_mapping_ignores_unplanned_reception_identities() {
+        let planned = [attempt(0, 7, false)];
+        let record = |attempt_seq: u32, source: &str, digest: u8| ReceptionRecord {
+            variant_index: 0,
+            attempt_seq,
+            source: source.parse().unwrap(),
+            payload_sha256: compact_hex(&[digest; 32]),
+        };
+        let mapping = nat_mapping(
+            &[
+                record(7, "192.0.2.1:40000", 0x11),
+                record(999, "198.51.100.9:40000", 0x11),
+                record(7, "203.0.113.9:40000", 0x22),
+            ],
+            &planned,
+            Some("192.0.2.1:40000".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(mapping.records, 1);
+        assert_eq!(mapping.sources, ["192.0.2.1:40000".parse().unwrap()]);
+        assert_eq!(mapping.behavior, NatBehavior::Preserved);
     }
 
     #[test]

@@ -13,6 +13,23 @@ use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
+pub(crate) const PLAN_AFTER_LONG_HELP: &str = r"Build an ordered checklist of commands and recorded digests from an engagement journal. With --bundle, verify the journal head. Failure gates require a file for every distinct journaled result and evaluate its verified bytes. The combined input files must fit within --max-result-bytes.
+
+Example:
+  packetcraftr analyze retest-plan --journal journal.json --bundle bundle.json";
+
+#[derive(Debug, Args)]
+pub(crate) struct RetestPlan {
+    /// Engagement journal to turn into a retest checklist.
+    #[arg(long)]
+    journal: PathBuf,
+    /// Evidence bundle that must be anchored to the journal head.
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    #[command(flatten)]
+    bounds: Bounds,
+}
+
 pub(crate) const FINDINGS_AFTER_LONG_HELP: &str = r"Compare findings from two aggregate JSON results by rule and subject. Repeated findings keep their multiplicity, a severity change is reported separately from presence, and coverage is never inferred: this compares the supplied reports, it does not rerun either assessment. The shared --fail-on gate checks the after report and --fail-incomplete checks either report
 
 Example:
@@ -53,16 +70,56 @@ fn require_text(format: Format, command: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_stdin(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<(), CliError> {
-    if paths
-        .into_iter()
-        .filter(|path| path.as_ref() == Path::new("-"))
-        .count()
-        > 1
-    {
-        return Err(invalid("stdin may serve at most one input"));
+fn journaled_gate_fails(
+    invocation: &crate::invocation::Invocation,
+    journal: &packetcraftr_core::security::journal::Journal,
+    bundle: &bundle::Bundle,
+    bounds: &Bounds,
+) -> Result<bool, CliError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut missing: BTreeSet<&str> = journal
+        .records
+        .iter()
+        .map(|record| record.result_sha256.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Err(invalid(
+            "failure gates require at least one journaled result",
+        ));
     }
-    Ok(())
+    let mut sources = BTreeMap::new();
+    for entry in &bundle.sources {
+        let path = Path::new(&entry.path);
+        if crate::input::is_stdin_path(path) || !missing.remove(entry.sha256.as_str()) {
+            continue;
+        }
+        if sources.insert(path, entry.sha256.as_str()).is_some() {
+            return Err(invalid(format!(
+                "bundle path {} claims multiple journaled digests",
+                path.display()
+            )));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(invalid(format!(
+            "bundle lacks a file source for {} journaled result(s)",
+            missing.len()
+        )));
+    }
+    let mut remaining = bounds.max_result_bytes;
+    let mut fails = false;
+    for (path, digest) in sources {
+        let bytes = read(invocation, path, remaining)?;
+        remaining -= bytes.len();
+        if source(path, &bytes).sha256 != digest {
+            return Err(invalid(format!(
+                "bundle source {} does not match its journaled sha256",
+                path.display()
+            )));
+        }
+        fails |= bounds.fails(&input::report(&bytes)?);
+    }
+    Ok(fails)
 }
 
 fn severities(values: &[packetcraftr_core::security::Severity]) -> String {
@@ -81,7 +138,7 @@ impl Generate for FindingsDiff {
     ) -> Result<CommandExit, CliError> {
         let format = invocation.format;
         require_text(format, "findings-diff")?;
-        check_stdin([&self.before, &self.after])?;
+        input::validate_stdin_sources([self.before.as_path(), self.after.as_path()])?;
         let before = input::report(&read(
             invocation,
             &self.before,
@@ -135,7 +192,11 @@ impl Generate for BundleVerify {
     ) -> Result<CommandExit, CliError> {
         let format = invocation.format;
         require_text(format, "bundle-verify")?;
-        check_stdin(std::iter::once(&self.bundle).chain(self.results.iter()))?;
+        input::validate_stdin_sources(
+            std::iter::once(&self.bundle)
+                .chain(self.results.iter())
+                .map(PathBuf::as_path),
+        )?;
         let bytes = read(invocation, &self.bundle, bundle::MAX_BUNDLE_DOCUMENT_BYTES)?;
         let bundle = bundle::Bundle::parse(&bytes).map_err(CliError::classified)?;
         let mut matched_sources = std::collections::BTreeSet::new();
@@ -178,5 +239,84 @@ impl Generate for BundleVerify {
         Ok(CommandExit::status(u8::from(
             self.bounds.fails(&bundle.report),
         )))
+    }
+}
+
+impl Generate for RetestPlan {
+    fn generate(
+        self,
+        invocation: &crate::invocation::Invocation,
+        _: fn() -> clap::Command,
+    ) -> Result<CommandExit, CliError> {
+        require_text(invocation.format, "retest-plan")?;
+        input::validate_stdin_sources(
+            std::iter::once(&self.journal)
+                .chain(self.bundle.iter())
+                .map(PathBuf::as_path),
+        )?;
+        let journal_bytes = read(
+            invocation,
+            &self.journal,
+            packetcraftr_core::security::journal::MAX_JOURNAL_DOCUMENT_BYTES,
+        )?;
+        let journal = packetcraftr_core::security::journal::Journal::parse(&journal_bytes)
+            .map_err(CliError::classified)?;
+        if self.bundle.is_none() && self.bounds.has_failure_gates() {
+            return Err(invalid(
+                "--fail-on and --fail-incomplete require --bundle so gates can bind to journaled sources",
+            ));
+        }
+        let bundle_fails = if let Some(bundle_path) = &self.bundle {
+            let bundle_bytes = read(invocation, bundle_path, bundle::MAX_BUNDLE_DOCUMENT_BYTES)?;
+            let bundle = bundle::Bundle::parse(&bundle_bytes).map_err(CliError::classified)?;
+            let anchored_head = bundle
+                .report
+                .measurements
+                .get("journal_head")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("bundle is not anchored to a journal head"))?;
+            if anchored_head != journal.head() {
+                return Err(invalid(
+                    "bundle journal head does not match the supplied journal",
+                ));
+            }
+            if self.bounds.has_failure_gates() {
+                journaled_gate_fails(invocation, &journal, &bundle, &self.bounds)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let mut text = format!(
+            "retest_plan journal_label={} journal_head={} records={} bundle_anchored={} arguments_recorded=false\n",
+            journal.label,
+            journal.head(),
+            journal.records.len(),
+            self.bundle.is_some(),
+        );
+        for record in &journal.records {
+            text.push_str(&format!(
+                "step={} rerun_command={} result_sha256={} scope_digest={} plan_digest={}\n",
+                record.sequence,
+                record.command,
+                record.result_sha256,
+                record.scope_digest.as_deref().unwrap_or("-"),
+                record.plan_digest.as_deref().unwrap_or("-"),
+            ));
+        }
+        text.push_str(
+            "note: rerun each named command with its engagement inputs, then compare with analyze findings-diff\n",
+        );
+        if text.len() > self.bounds.max_result_bytes {
+            return Err(CliError::classified(
+                packetcraftr_core::security::Error::Limit {
+                    field: "max_result_bytes",
+                    limit: self.bounds.max_result_bytes,
+                },
+            ));
+        }
+        emit_stdout_document(invocation, &text)?;
+        Ok(CommandExit::status(u8::from(bundle_fails)))
     }
 }

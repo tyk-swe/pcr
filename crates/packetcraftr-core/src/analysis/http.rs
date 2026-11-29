@@ -574,13 +574,14 @@ impl Collector {
                             Some(request.method.clone())
                         }
                     }
-                    Some(RequestOrder::Ambiguous) => {
-                        live.response_order_uncertain = true;
-                        return Ok(());
-                    }
                     None if !ending && status != 101 => return Ok(()),
-                    _ if !can_frame_unpaired(status) => return Ok(()),
-                    _ => None,
+                    order => {
+                        live.response_order_uncertain = order == Some(RequestOrder::Ambiguous);
+                        if !can_frame_unpaired(status) {
+                            return Ok(());
+                        }
+                        None
+                    }
                 }
             }
             None => None,

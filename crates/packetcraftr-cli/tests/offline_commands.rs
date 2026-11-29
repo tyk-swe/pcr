@@ -5074,6 +5074,54 @@ fn http_unpaired_bodyless_response_does_not_block_a_later_exchange() {
 }
 
 #[test]
+fn http_frames_an_ambiguous_continue_without_losing_the_final_response() {
+    let packet = |reverse, sequence, flags, payload: &[u8]| {
+        sourced_tcp_packet(80, reverse, sequence, flags, payload)
+    };
+    let request =
+        b"POST /data HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n";
+    let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let capture = sourced_ipv4_capture_at([
+        (0, packet(false, 100, 2, &[])),
+        (1, packet(true, 500, 18, &[])),
+        (2, packet(false, 101, 16, &[])),
+        (3, packet(true, 501, 24, interim)),
+        (3, packet(false, 101, 24, request)),
+        (4, packet(false, 101 + request.len() as u32, 24, b"hi")),
+        (5, packet(true, 501 + interim.len() as u32, 24, response)),
+    ]);
+    let args = [
+        "--output",
+        "json",
+        "analyze",
+        "http",
+        capture.path().to_str().unwrap(),
+    ];
+    let report: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let result = &report["result"];
+    let messages = result["messages"].as_array().unwrap();
+    let request = messages
+        .iter()
+        .find(|message| message["start"]["method"] == "POST")
+        .unwrap();
+    let interim = messages
+        .iter()
+        .find(|message| message["start"]["status"] == 100)
+        .unwrap();
+    let response = messages
+        .iter()
+        .find(|message| message["start"]["status"] == 200)
+        .unwrap_or_else(|| panic!("missing final response in {result}"));
+    assert!(interim["request"].is_null(), "{interim}");
+    assert_eq!(interim["status"], "complete", "{interim}");
+    assert_eq!(response["request"], request["index"], "{response}");
+    assert_eq!(response["status"], "complete", "{response}");
+    assert_eq!(result["summary"]["requests_without_final_response"], 0);
+}
+
+#[test]
 fn http_deferral_limits_preserve_an_incomplete_response() {
     let head = b"HTTP/1.1 200 OK\r\nContent-Length: 256\r\n\r\n";
     let body = [b'x'; 128];

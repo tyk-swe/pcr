@@ -354,26 +354,33 @@ fn scrub_refuses_embedded_addresses_on_cooked_links() {
 
 #[test]
 fn scrub_pseudonymizes_cooked_addresses_on_non_ip_frames() {
-    let sender_mac = [2, 0, 0, 0, 0, 8];
     let dissector = Dissector::new(packetcraftr_core::protocol::builtin::registry());
-
-    let mut sll = vec![0_u8; 16];
-    sll[4..6].copy_from_slice(&6_u16.to_be_bytes());
-    sll[6..12].copy_from_slice(&sender_mac);
-    sll[14..16].copy_from_slice(&0x88cc_u16.to_be_bytes());
-    sll.extend_from_slice(b"lldp-payload");
-    let frame = Frame::new(None, LinkType::LINUX_SLL, sll).unwrap();
-    let scrubbed = scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1_000_000).unwrap();
-    assert_eq!(&scrubbed.bytes()[6..12], &[2, 0, 0, 0, 0, 1]);
-
-    let mut sll2 = vec![0_u8; 20];
-    sll2[0..2].copy_from_slice(&0x88cc_u16.to_be_bytes());
-    sll2[11] = 6;
-    sll2[12..18].copy_from_slice(&sender_mac);
-    sll2.extend_from_slice(b"lldp-payload");
-    let frame = Frame::new(None, LinkType::LINUX_SLL2, sll2).unwrap();
-    let scrubbed = scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1_000_000).unwrap();
-    assert_eq!(&scrubbed.bytes()[12..18], &[2, 0, 0, 0, 0, 1]);
+    for (link, header_len, protocol, address) in [
+        (LinkType::LINUX_SLL, 16, 14, 6),
+        (LinkType::LINUX_SLL2, 20, 0, 12),
+    ] {
+        for length in [0, 4, 6, 8] {
+            let mut bytes = vec![0_u8; header_len];
+            bytes[protocol..protocol + 2].copy_from_slice(&0x88cc_u16.to_be_bytes());
+            bytes[address - 1] = length;
+            bytes[address..address + 8].copy_from_slice(&[2, 0, 0, 0, 0, 8, 0xab, 0xcd]);
+            bytes.extend_from_slice(b"lldp-payload");
+            let frame = Frame::new(None, link, bytes).unwrap();
+            let scrubbed =
+                scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1_000_000).unwrap();
+            let expected = if length == 6 {
+                [2, 0, 0, 0, 0, 1, 0, 0]
+            } else {
+                [0; 8]
+            };
+            assert_eq!(&scrubbed.bytes()[address..address + 8], &expected);
+            assert_eq!(
+                scrubbed.bytes()[address - 1],
+                if length == 6 { 6 } else { 0 }
+            );
+            assert_eq!(&scrubbed.bytes()[header_len..], b"lldp-payload");
+        }
+    }
 }
 
 #[test]
@@ -483,6 +490,34 @@ fn scrub_refuses_incomplete_ethernet_headers() {
             "incomplete Ethernet header was published: {:02x?}",
             frame.bytes()
         );
+    }
+}
+
+#[test]
+fn scrub_refuses_snap_encapsulated_addresses() {
+    let dissector = Dissector::new(packetcraftr_core::protocol::builtin::registry());
+    for protocol in [ether_type::IPV4, ether_type::ARP] {
+        let mut payload = vec![0xaa, 0xaa, 0x03, 0, 0, 0];
+        payload.extend_from_slice(&protocol.to_be_bytes());
+        if protocol == ether_type::IPV4 {
+            let segment = udp_segment(
+                IpAddr::from(V4_SOURCE),
+                IpAddr::from(V4_DESTINATION),
+                b"snap",
+            );
+            payload.extend_from_slice(ipv4_option_frame(1, &segment).bytes());
+        } else {
+            payload.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 8]);
+            payload.extend_from_slice(&V4_SOURCE);
+            payload.extend_from_slice(&[0; 6]);
+            payload.extend_from_slice(&V4_DESTINATION);
+        }
+        let mut bytes = vec![0; 12];
+        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        bytes.extend(payload);
+        let frame = Frame::new(None, LinkType::ETHERNET, bytes).unwrap();
+        let error = scrub_frame(&frame, &dissector, &mut Pseudonyms::default(), 1000).unwrap_err();
+        assert!(error.message.contains("802.3 LLC"));
     }
 }
 

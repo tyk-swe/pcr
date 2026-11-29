@@ -24,7 +24,7 @@ use crate::errors::CliError;
 use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
-pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. PCAPNG interface option metadata is dropped and frames whose outer IP header carries embedded addresses scrub cannot rewrite are refused. Protocol payloads are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
+pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. Other Linux cooked hardware addresses and address padding are cleared. PCAPNG interface option metadata is dropped. Scrub refuses 802.3 LLC framing and outer IP headers with unsupported embedded addresses. Protocol payloads are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
 
 Example:
   packetcraftr analyze scrub capture.pcapng --write scrubbed.pcapng --truncate 128";
@@ -268,6 +268,13 @@ fn scrub_frame(
         return Err(CliError::new(
             Kind::Policy,
             "scrub refuses an incomplete Ethernet header it cannot pseudonymize",
+        ));
+    }
+    if matches!(&outer_link, Ok(Some(LinkHeader::Ethernet(header))) if header.ether_type() <= ether_type::MAX_FRAME_LENGTH)
+    {
+        return Err(CliError::new(
+            Kind::Policy,
+            "scrub refuses 802.3 LLC frames it cannot pseudonymize",
         ));
     }
     if outer_ip(frame).is_some_and(embedded_outer_addresses) {
@@ -559,6 +566,18 @@ fn cooked_payload(bytes: &[u8], offset: usize, ether_type: u16) -> Option<LinkPa
     })
 }
 
+fn scrub_cooked_address(slot: &mut [u8], length: u16, pseudonyms: &mut Pseudonyms) -> u8 {
+    if length == 6
+        && let Some((mac, padding)) = slot.split_first_chunk_mut::<6>()
+    {
+        *mac = pseudonyms.mac(*mac);
+        padding.fill(0);
+        return 6;
+    }
+    slot.fill(0);
+    0
+}
+
 fn patch_link_bytes(
     bytes: &mut [u8],
     link_type: LinkType,
@@ -592,22 +611,17 @@ fn patch_link_bytes(
             if bytes.len() < 16 {
                 return None;
             }
-            let address_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-            if address_len >= 6 {
-                let source = <[u8; 6]>::try_from(&bytes[6..12]).ok()?;
-                bytes[6..12].copy_from_slice(&pseudonyms.mac(source));
-            }
+            let length = u16::from_be_bytes([bytes[4], bytes[5]]);
+            let retained = scrub_cooked_address(&mut bytes[6..14], length, pseudonyms);
+            bytes[4..6].copy_from_slice(&u16::from(retained).to_be_bytes());
             cooked_payload(bytes, 16, u16::from_be_bytes([bytes[14], bytes[15]]))
         }
         LinkType::LINUX_SLL2 => {
             if bytes.len() < 20 {
                 return None;
             }
-            if usize::from(bytes[11]) >= 6 {
-                let source = <[u8; 6]>::try_from(&bytes[12..18]).ok()?;
-                bytes[12..18].copy_from_slice(&pseudonyms.mac(source));
-                bytes[18..20].fill(0);
-            }
+            let length = u16::from(bytes[11]);
+            bytes[11] = scrub_cooked_address(&mut bytes[12..20], length, pseudonyms);
             cooked_payload(bytes, 20, u16::from_be_bytes([bytes[0], bytes[1]]))
         }
         _ => None,

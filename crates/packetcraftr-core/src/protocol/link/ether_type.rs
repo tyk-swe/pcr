@@ -5,13 +5,16 @@ use crate::{
     codec::EncodeContext, diagnostic::Diagnostic, field::WireValue, registry::Discriminator,
 };
 
-use super::llc::{LLC_FRAME_DISCRIMINATOR, MAX_FRAME_LENGTH};
+use super::llc::LLC_FRAME_DISCRIMINATOR;
 use crate::protocol::BuiltinProtocol;
 use crate::protocol::common::{
     ValueExpectation, expected_discriminator, invalid, payload_without_padding, resolve_u16,
     strict_or_diagnostic, truncated, validate_auto_raw_discriminator,
     validate_raw_child_discriminator,
 };
+
+/// The largest 802.3 length; 1501–1535 are undefined, 1536+ are EtherTypes.
+pub const MAX_FRAME_LENGTH: u16 = 1500;
 
 const LINK_RAW_FALLBACK_DISCRIMINATOR: u16 = MAX_FRAME_LENGTH + 1;
 

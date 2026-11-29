@@ -456,3 +456,6 @@ fn read_frame<R: Read>(
         }));
     }
 }
+
+#[cfg(test)]
+mod tests;

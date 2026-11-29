@@ -36,6 +36,7 @@ pub(super) enum Planned {
 pub(super) fn prepare(
     invocation: &crate::invocation::Invocation,
     arguments: Args,
+    curated_document: &[u8],
 ) -> Result<Planned, CliError> {
     let Args {
         connect,
@@ -205,7 +206,7 @@ pub(super) fn prepare(
                 udp_payload_hex: &udp_payload_hex,
                 udp_payload_file: &udp_payload_file,
                 udp_profiles: &udp_profiles,
-                curated_udp_payloads,
+                curated_document: curated_udp_payloads.then_some(curated_document),
                 schedule_lines: &schedule_lines,
                 udp_required,
                 prepared_discovery: prepared_discovery.as_ref(),
@@ -586,7 +587,7 @@ struct ScanPlanInputs<'a> {
     udp_payload_hex: &'a Option<String>,
     udp_payload_file: &'a Option<std::path::PathBuf>,
     udp_profiles: &'a Option<std::path::PathBuf>,
-    curated_udp_payloads: bool,
+    curated_document: Option<&'a [u8]>,
     schedule_lines: &'a str,
     udp_required: bool,
     prepared_discovery: Option<&'a super::selection::PreparedDiscovery>,
@@ -768,7 +769,7 @@ fn scan_plan_summary(
             inputs.reverse_dns.as_deref().unwrap_or("-"),
             inputs.reverse_dns_port,
             inputs.traceroute,
-            inputs.curated_udp_payloads,
+            inputs.curated_document.is_some(),
         )
         .as_bytes(),
     );
@@ -782,11 +783,15 @@ fn scan_plan_summary(
     for endpoint in &endpoints {
         hasher.update(format!("endpoint={endpoint}\n").as_bytes());
     }
-    if inputs.curated_udp_payloads && !udp_required {
-        return Err(CliError::new(
-            Kind::Usage,
-            "--curated-udp-payloads requires UDP scan or discovery probes",
-        ));
+    if let Some(document) = inputs.curated_document {
+        if !udp_required {
+            return Err(CliError::new(
+                Kind::Usage,
+                "--curated-udp-payloads requires UDP scan or discovery probes",
+            ));
+        }
+        hasher.update(b"curated_document_sha256=");
+        hasher.update(Sha256::digest(document));
     }
     hasher.update(b"udp_payload=");
     let mut preloaded_payload = None;

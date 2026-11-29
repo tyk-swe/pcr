@@ -95,3 +95,44 @@ fn list_rejects_live_discovery_options() {
         assert_usage_error(error);
     }
 }
+
+#[test]
+fn approval_depends_on_selected_curated_document_bytes() {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Scan {
+        #[command(flatten)]
+        options: super::Args,
+    }
+    let invocation = crate::invocation::Invocation::new(
+        crate::output::contract::Format::Text,
+        crate::invocation::StreamEncoder::unattributed(std::io::sink()),
+        None,
+        Default::default(),
+        None,
+    );
+    let plan = |document: &[u8], curated: bool| {
+        let mut args = vec![
+            "scan",
+            "127.0.0.1",
+            "--ports",
+            "53",
+            "--transport",
+            "udp",
+            "--plan-only",
+        ];
+        if curated {
+            args.push("--curated-udp-payloads");
+        }
+        let options = Scan::try_parse_from(args).unwrap().options;
+        match super::prepare(&invocation, options, document).unwrap() {
+            super::Planned::List(request) => request.plan.unwrap().digest,
+            super::Planned::PlanOnly(summary) => summary.digest,
+            _ => panic!("expected an offline plan"),
+        }
+    };
+    let original = packetcraftr::scan::profile::curated::DOCUMENT;
+    let changed = [original, b" "].concat();
+    assert_ne!(plan(original, true), plan(&changed, true));
+    assert_eq!(plan(original, false), plan(&changed, false));
+}

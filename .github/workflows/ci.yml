@@ -63,7 +63,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ci-v2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
+          key: ci-v2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ci-v2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Format
@@ -288,7 +288,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *workspace-cache-paths
-          key: ci-v2-mutants-${{ matrix.crate_cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
+          key: ci-v2-mutants-${{ matrix.crate_cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ci-v2-mutants-${{ matrix.crate_cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11

@@ -114,10 +114,37 @@ class DocumentValidationTests(unittest.TestCase):
         self.assertTrue(any('stream.ndjson:2' in p for p in problems))
 
     def test_ndjson_keeps_unicode_line_separators_inside_strings(self):
-        document = dict(VALID, label='first\u0085second\u2028third\u2029fourth')
+        document = dict(VALID, command='read', event='packet', seq=0,
+                        label='first\u0085second\u2028third\u2029fourth')
+        complete = dict(VALID, command='read', event='complete', seq=1)
         text = '\r\n'.join(json.dumps(record, ensure_ascii=False)
-                           for record in (document, VALID)) + '\r\n'
+                           for record in (document, complete)) + '\r\n'
         self.assertEqual(checker.validated(self.validator, 'stream', text, ndjson=True), [])
+
+    def test_ndjson_examples_require_complete_ordered_streams_for_one_command(self):
+        packet = dict(VALID, command='read', event='packet', seq=0)
+        complete = dict(VALID, command='read', event='complete', seq=1)
+        cases = (
+            ((packet, complete), []),
+            ((packet,), ['stream.ndjson:1: missing terminal event']),
+            ((packet, complete, dict(complete, seq=2)),
+             ['stream.ndjson:2: terminal event before end of stream']),
+            ((dict(packet, seq=1), dict(complete, seq=2)),
+             ['stream.ndjson:1: non-contiguous stream sequence, expected 0']),
+            ((packet, dict(complete, seq=2)),
+             ['stream.ndjson:2: non-contiguous stream sequence, expected 1']),
+            ((dict(packet, command='decode'), complete),
+             ['stream.ndjson:1: command changed within stream']),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'examples/documents/stream.ndjson'
+            path.parent.mkdir(parents=True)
+            for records, problems in cases:
+                with self.subTest(records=records):
+                    path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                    _, found = checker.read_examples(root, set(), self.validator, set())
+                    self.assertEqual(found, [f'examples/documents/{problem}' for problem in problems])
 
     def test_unpublished_code_is_rejected(self):
         document = dict(VALID, error={'code': 'cli.invented', 'message': 'x', 'kind': 'usage'})

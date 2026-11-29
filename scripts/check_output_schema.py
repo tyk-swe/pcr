@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Iterable, Literal, NamedTuple
+from typing import Any, Iterable, Literal, NamedTuple, Sequence
 
 from release_assets import validate_manifest
 from rust_source import blank_comments, blank_comments_and_strings, production_sources
@@ -318,12 +318,32 @@ def code_problems(label: str, record: Any, published: set[str]) -> list[str]:
     return problems[:MAX_PROBLEMS_PER_DOCUMENT]
 
 
-def record_problems(validator: Any, records: list[tuple[str, Any]], published: set[str] | None) -> list[str]:
+def stream_problem(records: Sequence[tuple[str, object]]) -> str | None:
+    for label, record in records[:-1]:
+        if isinstance(record, dict) and record.get('event') in ('complete', 'error'):
+            return f'{label}: terminal event before end of stream'
+    label, terminal = records[-1]
+    if not isinstance(terminal, dict) or terminal.get('event') not in ('complete', 'error'):
+        return f'{label}: missing terminal event'
+    command = terminal.get('command')
+    for expected, (label, record) in enumerate(records):
+        if (not isinstance(record, dict) or type(record.get('seq')) is not int
+                or record['seq'] != expected):
+            return f'{label}: non-contiguous stream sequence, expected {expected}'
+        if record.get('command') != command:
+            return f'{label}: command changed within stream'
+    return None
+
+
+def record_problems(validator: Any, records: list[tuple[str, Any]], published: set[str] | None,
+                    *, ndjson: bool) -> list[str]:
     problems = []
     for label, record in records:
         problems.extend(document_problems(validator, label, record))
         if published is not None:
             problems.extend(code_problems(label, record, published))
+    if ndjson and not problems and records and (problem := stream_problem(records)):
+        problems.append(problem)
     return problems
 
 
@@ -331,22 +351,9 @@ def validated(validator: Any, label: str, text: str, ndjson: bool,
               published: set[str] | None = None, *,
               expected_status: Literal['success', 'error'] | None = None) -> list[str]:
     records, problems = parsed_records(label, text, ndjson)
-    problems.extend(record_problems(validator, records, published))
+    problems.extend(record_problems(validator, records, published, ndjson=ndjson and not problems))
     if expected_status is not None and not problems and records:
         record_label, record = records[-1]
-        if ndjson:
-            for earlier_label, earlier in records[:-1]:
-                if isinstance(earlier, dict) and earlier.get('event') in ('complete', 'error'):
-                    return [f'{earlier_label}: terminal event before end of stream']
-            if not isinstance(record, dict) or record.get('event') not in ('complete', 'error'):
-                return [f'{record_label}: missing terminal event']
-            command = record.get('command')
-            for expected, (line_label, item) in enumerate(records):
-                if (not isinstance(item, dict) or type(item.get('seq')) is not int
-                        or item['seq'] != expected):
-                    return [f'{line_label}: non-contiguous stream sequence, expected {expected}']
-                if item.get('command') != command:
-                    return [f'{line_label}: command changed within stream']
         status = record.get('status') if isinstance(record, dict) else None
         if status != expected_status:
             problems.append(f'{record_label}: expected {expected_status!r} envelope status, got {status!r}')
@@ -369,9 +376,9 @@ def read_examples(root: Path, registered: set[str], validator: Any,
         if not path.is_file():
             continue
         ndjson = path.suffix == '.ndjson'
+        errors: list[str] = []
         if relative in registered or ndjson or path.name.startswith('output-'):
             records, errors = parsed_records(relative, path.read_bytes().decode('utf-8'), ndjson)
-            problems.extend(errors)
         else:
             try:
                 candidate = read_json(path)
@@ -381,7 +388,8 @@ def read_examples(root: Path, registered: set[str], validator: Any,
             if not isinstance(candidate, dict) or not is_output_identity(candidate.get('schema')):
                 continue
             records = [(relative, candidate)]
-        problems.extend(record_problems(validator, records, published))
+        problems.extend(errors)
+        problems.extend(record_problems(validator, records, published, ndjson=ndjson and not errors))
         examples[relative] = [record for _, record in records]
     if not examples:
         problems.append(f'{directory}: no output examples found')

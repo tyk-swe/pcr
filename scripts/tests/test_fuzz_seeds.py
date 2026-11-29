@@ -160,6 +160,27 @@ class FuzzSeedTests(unittest.TestCase):
             self.assertEqual(len(list((root / "r").iterdir())), 3)
             self.assertEqual(len(list((root / "h").iterdir())), 1)
 
+    def test_same_basename_captures_keep_distinct_seeds_and_report_files_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            first, second = (root / name / "same.pcap" for name in ("a", "b"))
+            first.parent.mkdir()
+            second.parent.mkdir()
+            ethernet, raw = dns_frame(1), dns_frame(228)
+            first.write_bytes(pcap(1, [ethernet]))
+            second.write_bytes(pcap(228, [raw]))
+
+            corpus = root / "packet"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(seeds.main([
+                    "--packet-dir", str(corpus), str(first), str(second), str(first),
+                ]), 0)
+
+            files = list(corpus.iterdir())
+            self.assertCountEqual([path.read_bytes() for path in files], [b"\x01" + ethernet, b"\x06" + raw])
+            self.assertIn(f"packet seeds {len(files)},", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

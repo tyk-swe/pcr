@@ -145,6 +145,19 @@ class CheckDocumentsTests(unittest.TestCase):
         with self.assertRaisesRegex(documents.CheckError, "broken.yaml"):
             self.check({"examples/documents/broken.yaml": "schema: [\n"})
 
+    def test_duplicate_yaml_keys_fail_before_schema_validation(self):
+        path = "examples/documents/indicators.yaml"
+        source = "schema: packetcraftr.indicators/v1\n"
+        cases = (
+            ('"schema": packetcraftr.indicators/v1\n', "schema"),
+            ('data: [{fields: {}, "fields": {}}]\n', "fields"),
+        )
+        for duplicate, key in cases:
+            with self.subTest(key=key), self.assertRaisesRegex(
+                documents.CheckError, rf"{path}: invalid YAML: duplicate key: {key}"
+            ):
+                self.check({path: source + duplicate})
+
     def test_missing_yaml_parser_reports_install_steps(self):
         import sys
         from unittest.mock import patch

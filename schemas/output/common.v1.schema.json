@@ -164,7 +164,9 @@
             "differential-join",
             "quic",
             "inventory",
-            "http3"
+            "http3",
+            "split",
+            "dedup"
           ]
         },
         "mode": {

@@ -46,11 +46,12 @@ fn heading(name: &str) -> &'static str {
         "Discovery"
     } else if name.starts_with("identify") || name.starts_with("reverse-dns") {
         "Identification"
-    } else if name.contains("window")
-        || name.contains("backoff")
+    } else if name.contains("backoff")
         || matches!(
             name,
             "adaptive"
+                | "min-window"
+                | "initial-window"
                 | "host-timeout-ms"
                 | "min-timeout-ms"
                 | "max-timeout-ms"
@@ -388,5 +389,7 @@ mod tests {
         assert!(!scan_flags.contains("--discovery"));
         assert!(!scan_flags.contains("--reverse-dns"));
         assert!(!scan_flags.contains("--adaptive"));
+        assert!(!scan_flags.contains("--min-window"));
+        assert!(!scan_flags.contains("--initial-window"));
     }
 }

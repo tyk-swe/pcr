@@ -1,0 +1,35 @@
+{
+  "schema": "packetcraftr.output/v23",
+  "payload_schema": "packetcraftr.output.split/v1",
+  "command": "split",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "frames_read": 4,
+    "frames_written": 4,
+    "captured_bytes_read": 256,
+    "captured_bytes_written": 256,
+    "interfaces": 1,
+    "files": [
+      {
+        "path": "chunk.000001.pcapng",
+        "index": 1,
+        "frames": 2,
+        "capture_bytes": 248,
+        "encoded_bytes": 248,
+        "first_source_frame": 1,
+        "last_source_frame": 2
+      },
+      {
+        "path": "chunk.000002.pcapng",
+        "index": 2,
+        "frames": 2,
+        "capture_bytes": 248,
+        "encoded_bytes": 248,
+        "first_source_frame": 3,
+        "last_source_frame": 4
+      }
+    ]
+  },
+  "diagnostics": []
+}

@@ -31,12 +31,9 @@ pub(in crate::capture_file) const PCAPNG_OPTION_CUSTOM_UTF8: u16 = 2988;
 pub(in crate::capture_file) const PCAPNG_OPTION_CUSTOM_BINARY: u16 = 2989;
 pub(in crate::capture_file) const PCAPNG_OPTION_CUSTOM_UTF8_NO_COPY: u16 = 19372;
 pub(in crate::capture_file) const PCAPNG_OPTION_CUSTOM_BINARY_NO_COPY: u16 = 19373;
-pub(in crate::capture_file) const PCAPNG_OPTION_IF_SPEED: u16 = 8;
 pub(in crate::capture_file) const PCAPNG_OPTION_IF_TSRESOL: u16 = 9;
 pub(in crate::capture_file) const PCAPNG_OPTION_IF_FCSLEN: u16 = 13;
 pub(in crate::capture_file) const PCAPNG_OPTION_IF_TSOFFSET: u16 = 14;
-pub(in crate::capture_file) const PCAPNG_OPTION_IF_TXSPEED: u16 = 16;
-pub(in crate::capture_file) const PCAPNG_OPTION_IF_RXSPEED: u16 = 17;
 pub(in crate::capture_file) const DEFAULT_TIMESTAMP_RESOLUTION: TimestampResolution =
     TimestampResolution::Decimal(6);
 pub(in crate::capture_file) const WRITER_TIMESTAMP_RESOLUTION: TimestampResolution =

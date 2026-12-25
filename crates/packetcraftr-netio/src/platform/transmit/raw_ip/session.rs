@@ -5,9 +5,8 @@ use std::net::IpAddr;
 
 use crate::Error;
 use crate::interface::Id;
-use crate::platform::transmit::namespace::{ExecutionContext, Reuse};
-use crate::platform::transmit::session::{Backend as SessionBackend, Bounded, Preparation};
-use crate::transmit::{Outbound, Provider, Report};
+use crate::platform::transmit::session::{Preparation, SlotBackend};
+use crate::transmit::{Outbound, Report};
 
 use super::preparation::{PreparedRawIp, prepare};
 use super::submission::{map_raw_error, open_loopback};
@@ -27,18 +26,13 @@ struct Key {
     family: Family,
 }
 
-trait Environment: Send + Sync {
-    fn verify(&self) -> Result<Reuse, Error>;
+trait InterfaceVerifier: Send + Sync {
     fn verify_interface(&self, interface: &Id) -> Result<(), Error>;
 }
 
-struct NativeEnvironment(ExecutionContext);
+struct NativeVerifier;
 
-impl Environment for NativeEnvironment {
-    fn verify(&self) -> Result<Reuse, Error> {
-        self.0.verify()
-    }
-
+impl InterfaceVerifier for NativeVerifier {
     fn verify_interface(&self, interface: &Id) -> Result<(), Error> {
         crate::platform::interface::verify_identity(interface)
     }
@@ -65,21 +59,17 @@ impl Transport for NativeTransport {
     }
 }
 
-struct Backend<P, E, T> {
-    fallback: P,
-    environment: E,
+struct Backend<V, T> {
+    verifier: V,
     transport: T,
 }
 
-impl<P: Provider, E: Environment, T: Transport> SessionBackend for Backend<P, E, T> {
+impl<V: InterfaceVerifier, T: Transport> SlotBackend for Backend<V, T> {
     type Key = Key;
     type Packet<'a> = PreparedRawIp;
     type Resource = T::Socket;
 
     fn prepare(&self, outbound: Outbound<'_>) -> Result<Preparation<Key, PreparedRawIp>, Error> {
-        let Reuse::Verified = self.environment.verify()? else {
-            return Ok(Preparation::Fallback);
-        };
         let Outbound::Layer3(frame) = outbound else {
             return Ok(Preparation::Fallback);
         };
@@ -87,7 +77,6 @@ impl<P: Provider, E: Environment, T: Transport> SessionBackend for Backend<P, E,
         if interface.index != LOOPBACK_IFINDEX {
             return Ok(Preparation::Fallback);
         }
-        self.environment.verify_interface(interface)?;
         let packet = prepare(frame)?;
         let family = match packet.destination {
             IpAddr::V4(_) => Family::Ipv4,
@@ -102,27 +91,24 @@ impl<P: Provider, E: Environment, T: Transport> SessionBackend for Backend<P, E,
         })
     }
 
+    fn verify_interface(&self, key: &Key) -> Result<(), Error> {
+        self.verifier.verify_interface(&key.interface)
+    }
+
     fn open(&self, packet: &PreparedRawIp) -> Result<Option<Self::Resource>, Error> {
-        let socket = self.transport.open(packet)?;
-        self.environment.verify_interface(&packet.interface)?;
-        Ok(socket)
+        self.transport.open(packet)
     }
 
     fn send(&self, socket: &mut Self::Resource, packet: PreparedRawIp) -> Result<Report, Error> {
         self.transport.send(socket, packet)
     }
-
-    fn fallback(&self, outbound: Outbound<'_>) -> Result<Report, Error> {
-        self.fallback.send(outbound)
-    }
 }
 
-pub(in crate::platform::transmit) fn wrap(fallback: impl Provider + 'static) -> Box<dyn Provider> {
-    Box::new(Bounded::new(Backend {
-        fallback,
-        environment: NativeEnvironment(ExecutionContext::capture()),
+pub(in crate::platform::transmit) fn backend() -> impl SlotBackend {
+    Backend {
+        verifier: NativeVerifier,
         transport: NativeTransport,
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -136,10 +122,12 @@ mod tests {
     use packetcraftr_core::{frame::LinkType, protocol::checksum_parts};
 
     use super::*;
+    use crate::platform::transmit::namespace::ExecutionContext;
+    use crate::platform::transmit::session::{Context, DisabledSlot, Reuse, Unified};
     use crate::{
         link::{Capability, Mode},
         route::{Decision, Scope, SelectionReason},
-        transmit::Route,
+        transmit::{Provider, Route},
     };
 
     #[derive(Default)]
@@ -147,6 +135,7 @@ mod tests {
         opens: AtomicUsize,
         drops: AtomicUsize,
         fallbacks: AtomicUsize,
+        interface_checks: AtomicUsize,
         frames: Mutex<Vec<Bytes>>,
         bad_namespace: AtomicBool,
         bad_credentials: AtomicBool,
@@ -156,10 +145,10 @@ mod tests {
         fail_send: AtomicBool,
     }
 
-    struct FakeEnvironment(Arc<Counts>);
+    struct FakeContext(Arc<Counts>);
 
-    impl Environment for FakeEnvironment {
-        fn verify(&self) -> Result<Reuse, Error> {
+    impl Context for FakeContext {
+        fn verify(&mut self) -> Result<Reuse, Error> {
             if self.0.bad_credentials.load(Ordering::SeqCst) {
                 return Err(Error::Privilege {
                     message: "credentials changed".to_owned(),
@@ -174,8 +163,13 @@ mod tests {
             }
             Ok(Reuse::Verified)
         }
+    }
 
+    struct FakeVerifier(Arc<Counts>);
+
+    impl InterfaceVerifier for FakeVerifier {
         fn verify_interface(&self, _interface: &Id) -> Result<(), Error> {
+            self.0.interface_checks.fetch_add(1, Ordering::SeqCst);
             if self.0.bad_interface.load(Ordering::SeqCst) {
                 return Err(Error::Send {
                     message: "interface changed".to_owned(),
@@ -236,11 +230,15 @@ mod tests {
     }
 
     fn session(counts: &Arc<Counts>) -> impl Provider {
-        Bounded::new(Backend {
-            fallback: FakeFallback(counts.clone()),
-            environment: FakeEnvironment(counts.clone()),
-            transport: FakeTransport(counts.clone()),
-        })
+        Unified::new(
+            FakeContext(counts.clone()),
+            DisabledSlot,
+            Backend {
+                verifier: FakeVerifier(counts.clone()),
+                transport: FakeTransport(counts.clone()),
+            },
+            FakeFallback(counts.clone()),
+        )
     }
 
     fn decision(index: u32, source: IpAddr) -> Decision {
@@ -335,6 +333,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 9);
         let frames = counts.frames.lock().unwrap().clone();
         assert_eq!(frames.len(), 8);
         assert!(frames.iter().all(|frame| frame == &bytes));
@@ -348,6 +347,7 @@ mod tests {
             .validate_exact(&changed)
             .unwrap();
         assert_eq!(counts.frames.lock().unwrap().last(), Some(&changed));
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 10);
 
         let other_destination = IpAddr::V6("::2".parse().unwrap());
         assert!(matches!(
@@ -356,12 +356,14 @@ mod tests {
         ));
         session.send(outbound(&bytes, &route, destination)).unwrap();
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 11);
 
         let (v4_bytes, v4_destination) = ipv4();
         let v4_route = decision(LOOPBACK_IFINDEX, v4_destination);
         session
             .send(outbound(&v4_bytes, &v4_route, v4_destination))
             .unwrap();
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 12);
         let other_route = decision(LOOPBACK_IFINDEX + 1, destination);
         session
             .send(outbound(&bytes, &other_route, destination))
@@ -400,6 +402,13 @@ mod tests {
         counts.bad_credentials.store(false, Ordering::SeqCst);
         counts.bad_interface.store(true, Ordering::SeqCst);
         assert!(session.send(outbound(&bytes, &route, destination)).is_err());
+        let (v6_bytes, v6_destination) = ipv6();
+        let v6_route = decision(LOOPBACK_IFINDEX, v6_destination);
+        assert!(
+            session
+                .send(outbound(&v6_bytes, &v6_route, v6_destination))
+                .is_err()
+        );
         counts.bad_interface.store(false, Ordering::SeqCst);
         counts.fail_send.store(true, Ordering::SeqCst);
         assert!(session.send(outbound(&bytes, &route, destination)).is_err());
@@ -414,11 +423,15 @@ mod tests {
     fn missing_snapshot_sends_every_frame_one_shot() {
         let counts = Arc::new(Counts::default());
         let empty_root = tempfile::tempdir().unwrap();
-        let session = Bounded::new(Backend {
-            fallback: FakeFallback(counts.clone()),
-            environment: NativeEnvironment(ExecutionContext::capture_at(empty_root.path())),
-            transport: FakeTransport(counts.clone()),
-        });
+        let session = Unified::new(
+            ExecutionContext::capture_at(empty_root.path()),
+            DisabledSlot,
+            Backend {
+                verifier: FakeVerifier(counts.clone()),
+                transport: FakeTransport(counts.clone()),
+            },
+            FakeFallback(counts.clone()),
+        );
         let (bytes, destination) = ipv4();
         let loopback = decision(LOOPBACK_IFINDEX, destination);
         let other = decision(LOOPBACK_IFINDEX + 1, destination);

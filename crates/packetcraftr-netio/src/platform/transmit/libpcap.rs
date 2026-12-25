@@ -51,6 +51,6 @@ fn submit(
 mod session;
 
 #[cfg(target_os = "linux")]
-pub(super) fn session() -> impl crate::transmit::Provider {
-    super::session::Bounded::new(session::Backend::new())
+pub(super) fn session_backend() -> impl super::session::SlotBackend {
+    session::backend()
 }

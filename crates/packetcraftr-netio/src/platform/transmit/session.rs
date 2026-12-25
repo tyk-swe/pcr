@@ -6,28 +6,69 @@ use std::sync::{Mutex, TryLockError};
 use crate::Error;
 use crate::transmit::{Outbound, Provider, Report};
 
+pub(super) enum Reuse {
+    Verified,
+    Unavailable,
+}
+
+pub(super) trait Context: Send {
+    fn verify(&mut self) -> Result<Reuse, Error>;
+}
+
 pub(super) enum Preparation<K, P> {
     Reusable { key: K, packet: P },
     Fallback,
 }
 
-pub(super) trait Backend: Send + Sync {
+pub(super) trait SlotBackend: Send + Sync {
     type Key: Eq + Send;
     type Packet<'a>;
     type Resource: Send;
 
-    /// Checks session context even when the packet requires one-shot fallback.
     fn prepare<'a>(
         &self,
         outbound: Outbound<'a>,
     ) -> Result<Preparation<Self::Key, Self::Packet<'a>>, Error>;
+    fn verify_interface(&self, key: &Self::Key) -> Result<(), Error>;
     fn open(&self, packet: &Self::Packet<'_>) -> Result<Option<Self::Resource>, Error>;
     fn send(
         &self,
         resource: &mut Self::Resource,
         packet: Self::Packet<'_>,
     ) -> Result<Report, Error>;
-    fn fallback(&self, outbound: Outbound<'_>) -> Result<Report, Error>;
+}
+
+#[cfg(any(test, not(all(pcap_backend, native_layer3))))]
+pub(super) struct DisabledSlot;
+
+#[cfg(any(test, not(all(pcap_backend, native_layer3))))]
+impl SlotBackend for DisabledSlot {
+    type Key = ();
+    type Packet<'a> = ();
+    type Resource = ();
+
+    fn prepare<'a>(
+        &self,
+        _outbound: Outbound<'a>,
+    ) -> Result<Preparation<Self::Key, Self::Packet<'a>>, Error> {
+        Ok(Preparation::Fallback)
+    }
+
+    fn verify_interface(&self, _key: &Self::Key) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn open(&self, _packet: &Self::Packet<'_>) -> Result<Option<Self::Resource>, Error> {
+        Ok(None)
+    }
+
+    fn send(
+        &self,
+        _resource: &mut Self::Resource,
+        _packet: Self::Packet<'_>,
+    ) -> Result<Report, Error> {
+        unreachable!("disabled slot never caches a resource")
+    }
 }
 
 struct Cached<K, R> {
@@ -35,21 +76,86 @@ struct Cached<K, R> {
     resource: Result<R, Error>,
 }
 
-pub(super) struct Bounded<B: Backend> {
-    backend: B,
-    state: Mutex<Option<Cached<B::Key, B::Resource>>>,
+struct Slot<K, R> {
+    cached: Option<Cached<K, R>>,
 }
 
-impl<B: Backend> Bounded<B> {
-    pub(super) fn new(backend: B) -> Self {
+impl<K: Eq, R> Slot<K, R> {
+    const fn new() -> Self {
+        Self { cached: None }
+    }
+
+    fn dispatch<B, F>(
+        &mut self,
+        backend: &B,
+        fallback: &F,
+        outbound: Outbound<'_>,
+    ) -> Result<Report, Error>
+    where
+        B: SlotBackend<Key = K, Resource = R>,
+        F: Provider,
+    {
+        let Preparation::Reusable { key, packet } = backend.prepare(outbound)? else {
+            return fallback.send(outbound);
+        };
+        backend.verify_interface(&key)?;
+        let cached = match &mut self.cached {
+            Some(cached) if cached.key != key => {
+                return fallback.send(outbound);
+            }
+            Some(cached) => cached,
+            empty @ None => {
+                let Some(resource) = backend.open(&packet)? else {
+                    return fallback.send(outbound);
+                };
+                if let Err(error) = backend.verify_interface(&key) {
+                    drop(resource);
+                    return Err(error);
+                }
+                empty.insert(Cached {
+                    key,
+                    resource: Ok(resource),
+                })
+            }
+        };
+        let resource = cached.resource.as_mut().map_err(|error| error.clone())?;
+        let result = backend.send(resource, packet);
+        if let Err(error) = &result {
+            cached.resource = Err(error.clone());
+        }
+        result
+    }
+}
+
+struct State<C, L2: SlotBackend, L3: SlotBackend> {
+    context: C,
+    layer2: Slot<L2::Key, L2::Resource>,
+    layer3: Slot<L3::Key, L3::Resource>,
+}
+
+pub(super) struct Unified<C, L2: SlotBackend, L3: SlotBackend, F> {
+    layer2: L2,
+    layer3: L3,
+    fallback: F,
+    state: Mutex<State<C, L2, L3>>,
+}
+
+impl<C: Context, L2: SlotBackend, L3: SlotBackend, F: Provider> Unified<C, L2, L3, F> {
+    pub(super) fn new(context: C, layer2: L2, layer3: L3, fallback: F) -> Self {
         Self {
-            backend,
-            state: Mutex::new(None),
+            layer2,
+            layer3,
+            fallback,
+            state: Mutex::new(State {
+                context,
+                layer2: Slot::new(),
+                layer3: Slot::new(),
+            }),
         }
     }
 }
 
-impl<B: Backend> Provider for Bounded<B> {
+impl<C: Context, L2: SlotBackend, L3: SlotBackend, F: Provider> Provider for Unified<C, L2, L3, F> {
     fn send(&self, outbound: Outbound<'_>) -> Result<Report, Error> {
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
@@ -60,30 +166,17 @@ impl<B: Backend> Provider for Bounded<B> {
                 });
             }
         };
-        let Preparation::Reusable { key, packet } = self.backend.prepare(outbound)? else {
-            return self.backend.fallback(outbound);
+        let Reuse::Verified = state.context.verify()? else {
+            return self.fallback.send(outbound);
         };
-        let cached = match &mut *state {
-            Some(cached) if cached.key != key => {
-                return self.backend.fallback(outbound);
-            }
-            Some(cached) => cached,
-            empty @ None => {
-                let Some(resource) = self.backend.open(&packet)? else {
-                    return self.backend.fallback(outbound);
-                };
-                empty.insert(Cached {
-                    key,
-                    resource: Ok(resource),
-                })
-            }
-        };
-        let resource = cached.resource.as_mut().map_err(|error| error.clone())?;
-        let result = self.backend.send(resource, packet);
-        if let Err(error) = &result {
-            cached.resource = Err(error.clone());
+        match outbound {
+            Outbound::Layer2(_) => state
+                .layer2
+                .dispatch(&self.layer2, &self.fallback, outbound),
+            Outbound::Layer3(_) => state
+                .layer3
+                .dispatch(&self.layer3, &self.fallback, outbound),
         }
-        result
     }
 }
 

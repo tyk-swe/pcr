@@ -131,7 +131,9 @@ fn validate_rewrite_format(
             Classification::new(
                 crate::code::CliCaptureRewriteFormat,
                 Kind::Usage,
-                Some("select the capture output format matching the input capture"),
+                Some(
+                    "pass --normalize to convert between capture formats, or select the capture output format matching the input capture",
+                ),
             ),
             format!(
                 "capture rewriting cannot convert {input} input to {output} without normalization"
@@ -183,6 +185,22 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             panic!("cancelled publication called flush");
         }
+    }
+
+    #[test]
+    fn rewrite_format_mismatch_recommends_normalize() {
+        let error = super::validate_rewrite_format(
+            super::capture::Format::Pcap,
+            super::capture::Format::PcapNg,
+        )
+        .unwrap_err();
+        assert_eq!(error.classification.kind, super::Kind::Usage);
+        assert!(
+            error
+                .classification
+                .remediation
+                .is_some_and(|help| help.contains("--normalize"))
+        );
     }
 
     #[test]

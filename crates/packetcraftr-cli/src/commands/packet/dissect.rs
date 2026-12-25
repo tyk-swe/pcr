@@ -109,6 +109,12 @@ pub(super) fn run(
         .map(|source| filtering::compile(source, &registry, Capabilities::frames_only()))
         .transpose()?;
     let hex_limit = hex_text_limit(max_packet_size);
+    let raw_stdin =
+        arguments.hex.is_none() && arguments.hex_file.is_none() && arguments.file.is_none();
+    let explicit_link_type = arguments.link_type.is_some();
+    let link_type = arguments
+        .link_type
+        .unwrap_or(core::frame::LinkType::ETHERNET);
     let bytes = match (arguments.hex, arguments.hex_file, arguments.file) {
         (Some(value), None, None) if value == "-" => hex_frame_bytes(
             &read_stdin_bounded(&invocation.control, hex_limit, InputKind::FrameHex)?,
@@ -126,7 +132,14 @@ pub(super) fn run(
             InputKind::Frame,
         )?,
         (None, None, None) => {
-            read_stdin_bounded(&invocation.control, max_packet_size, InputKind::Frame)?
+            let bytes = read_stdin_bounded(&invocation.control, max_packet_size, InputKind::Frame)?;
+            if looks_like_hex_text(&bytes) {
+                return Err(CliError::new(
+                    Kind::Usage,
+                    "stdin contains hexadecimal text; pass --hex - to dissect hex from stdin",
+                ));
+            }
+            bytes
         }
         _ => unreachable!("clap enforces conflicts"),
     };
@@ -134,13 +147,16 @@ pub(super) fn run(
         .tree
         .tree
         .then(|| FieldTree::new(Arc::clone(&registry), arguments.tree.max_tree_bytes));
-    let decoded = core::decode::Dissector::new(registry)
+    let decoded = core::decode::Dissector::new(Arc::clone(&registry))
         .decode(
-            Frame::new(Some(SystemClock.wall_now()), arguments.link_type, bytes)
+            Frame::new(Some(SystemClock.wall_now()), link_type, bytes)
                 .map_err(CliError::classified)?,
             arguments.budget.decode_options(),
         )
         .map_err(CliError::classified)?;
+    if raw_stdin && !explicit_link_type {
+        guard_default_ethernet_stdin(&registry, &decoded)?;
+    }
     let context = core::filter::Context::frame(&decoded, 1);
     // The filter selects emission, not validity.
     let kept = match &filter {
@@ -203,6 +219,62 @@ fn render_text(
         }
     }
     render_diagnostics_text(invocation, &decoded.diagnostics)
+}
+
+fn looks_like_hex_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .is_some_and(|text| parse_hex_text(text).is_ok())
+}
+
+fn guard_default_ethernet_stdin(
+    registry: &core::registry::Registry,
+    decoded: &DecodedPacket,
+) -> Result<(), CliError> {
+    let suspicious_ethernet = decoded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "decode.trailing_padding"
+            || (diagnostic.layer == Some(0) && diagnostic.code == "decode.malformed_layer")
+    });
+    if !suspicious_ethernet {
+        return Ok(());
+    }
+    if let Some(link_type) = detect_raw_ip_link_type(registry, decoded.frame.bytes()) {
+        return Err(CliError::new(
+            Kind::Usage,
+            format!(
+                "stdin looks like raw {link_type} bytes, not an Ethernet frame; pass --link-type {link_type} or pipe PCAPNG with --output pcapng"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn detect_raw_ip_link_type(
+    registry: &core::registry::Registry,
+    bytes: &bytes::Bytes,
+) -> Option<&'static str> {
+    let protocol = match *bytes.first()? >> 4 {
+        4 => core::protocol::BuiltinProtocol::Ipv4,
+        6 => core::protocol::BuiltinProtocol::Ipv6,
+        _ => return None,
+    };
+    let codec = registry.codec(protocol.as_str())?;
+    let decoded = codec
+        .decode(
+            bytes.clone(),
+            &core::codec::DecodeContext {
+                parent: None,
+                registry,
+                network: None,
+                hop_limit: None,
+                discriminator: None,
+            },
+        )
+        .ok()?;
+    if decoded.consumed.checked_add(decoded.payload_len) != Some(bytes.len()) {
+        return None;
+    }
+    Some(protocol.as_str())
 }
 
 fn parse_hex_text(text: &str) -> Result<bytes::Bytes, CliError> {
@@ -286,5 +358,72 @@ mod tests {
         assert!(hex_frame_bytes(&vec![b' '; hex_text_limit(1) + 1], 1).is_err());
         let error = hex_frame_bytes(b"aabbc", 2).unwrap_err();
         assert_eq!(error.classification.kind, Kind::Policy);
+    }
+
+    #[test]
+    fn hex_text_detection_distinguishes_ascii_hex_from_raw_bytes() {
+        assert!(looks_like_hex_text(
+            b"4500001c0000000040018eaac0000201c63364020800f7ff00000000\n"
+        ));
+        assert!(looks_like_hex_text(b"0x45:00-00:1c\r\n"));
+        assert!(!looks_like_hex_text(b""));
+        assert!(!looks_like_hex_text(b"   \n"));
+        assert!(!looks_like_hex_text(&[0x45, 0x00, 0x00, 0x1c]));
+    }
+
+    #[test]
+    fn ethernet_stdin_guard_flags_raw_ip_frames_and_allows_ethernet() {
+        let registry = core::protocol::builtin::registry();
+        let builder = core::build::Builder::new(Arc::clone(&registry));
+        let dissector = core::decode::Dissector::new(Arc::clone(&registry));
+
+        let build_raw = |packet| {
+            builder
+                .build(packet, Default::default(), Default::default())
+                .unwrap()
+                .bytes
+        };
+        let decode_eth = |bytes| {
+            dissector
+                .decode(
+                    Frame::new(None, core::frame::LinkType::ETHERNET, bytes).unwrap(),
+                    Default::default(),
+                )
+                .unwrap()
+        };
+
+        let mut ipv4_default = core::packet::Packet::default();
+        ipv4_default.push(core::protocol::network::Ipv4::default());
+        ipv4_default.push(core::protocol::network::Icmpv4::default());
+        let error = guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ipv4_default)))
+            .unwrap_err();
+        assert_eq!(error.classification.kind, Kind::Usage);
+        assert!(error.message.contains("--link-type ipv4"));
+
+        let mut ipv4_malformed_eth = core::packet::Packet::default();
+        ipv4_malformed_eth.push(core::protocol::network::Ipv4 {
+            source: std::net::Ipv4Addr::new(1, 2, 3, 4),
+            ..Default::default()
+        });
+        ipv4_malformed_eth.push(core::protocol::network::Icmpv4::default());
+        let error =
+            guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ipv4_malformed_eth)))
+                .unwrap_err();
+        assert_eq!(error.classification.kind, Kind::Usage);
+        assert!(error.message.contains("--link-type ipv4"));
+
+        let mut ipv6_default = core::packet::Packet::default();
+        ipv6_default.push(core::protocol::network::Ipv6::default());
+        ipv6_default.push(core::protocol::network::Icmpv6::default());
+        let error = guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ipv6_default)))
+            .unwrap_err();
+        assert_eq!(error.classification.kind, Kind::Usage);
+        assert!(error.message.contains("--link-type ipv6"));
+
+        let mut ethernet = core::packet::Packet::default();
+        ethernet.push(core::protocol::link::Ethernet::default());
+        ethernet.push(core::protocol::network::Ipv4::default());
+        ethernet.push(core::protocol::network::Icmpv4::default());
+        guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ethernet))).unwrap();
     }
 }

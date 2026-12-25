@@ -50,14 +50,13 @@ pub(crate) struct Args {
         long,
         value_name = "NAME|NUMBER",
         value_parser = link_type::parse,
-        default_value_t = LinkType::ETHERNET,
         help = format!(
             "Link type of the input frame, {}. Defaults to Ethernet ({}).",
             link_type::names_help(),
             LinkType::ETHERNET
         ),
     )]
-    pub(crate) link_type: LinkType,
+    pub(crate) link_type: Option<LinkType>,
     /// Filter the decoded frame before rendering or projecting it.
     #[arg(long, value_name = "EXPR")]
     pub(crate) filter: Option<String>,

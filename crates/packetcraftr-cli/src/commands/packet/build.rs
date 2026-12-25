@@ -68,7 +68,7 @@ pub(super) fn run(
 ) -> Result<(), CliError> {
     let format = invocation.format;
     let stream = &invocation.output;
-    let capture = arguments.capture.resolve(format)?;
+    let capture = arguments.capture.prepare(format)?;
     let maximum = arguments.template.max_template_packets;
     let axes = arguments.template.parse()?;
     let registry = arguments.decode.registry()?;
@@ -88,9 +88,9 @@ pub(super) fn run(
     // Recipe byte limits bound parsing; the builder owns the requested layer budget.
     let mut packet = read_recipe(&invocation.control, arguments.recipe, &registry, usize::MAX)?;
     apply_overrides(&mut packet, &registry, &arguments.set)?;
-    if let Some(capture) = &capture {
-        capture.validate_root(&packet)?;
-    }
+    let capture = capture
+        .map(|capture| capture.resolve(&packet))
+        .transpose()?;
     // Keep OS signal termination while recipe input can block waiting for EOF.
     crate::cancellation::install()?;
     let builder = core::build::Builder::new(Arc::clone(&registry));

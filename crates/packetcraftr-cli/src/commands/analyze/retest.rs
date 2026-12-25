@@ -277,6 +277,11 @@ where
             &record,
             Vec::new(),
         );
+        let envelope = if sequence == 0 {
+            invocation.decorate(envelope)
+        } else {
+            envelope
+        };
         let len = crate::publication::bounded_json_len(
             &envelope,
             remaining,

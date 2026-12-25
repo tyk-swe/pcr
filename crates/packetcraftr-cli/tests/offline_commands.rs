@@ -9980,52 +9980,69 @@ fn capture_fidelity_json_preserves_skew_above_u64_max() {
 #[test]
 fn retest_plan_ndjson_counts_full_stream_against_max_result_bytes() {
     let journal = repo_path("examples/documents/journal.json");
-    let base_args = [
-        "--output",
-        "ndjson",
-        "analyze",
-        "retest-plan",
-        "--journal",
-        journal.to_str().unwrap(),
-    ];
-    let baseline = assert_success(&run(&base_args), &base_args);
-    let lines: Vec<&str> = baseline.lines().collect();
-    assert_eq!(lines.len(), 3, "{baseline}");
-    let full_bytes = baseline.len();
-    let complete: Value = serde_json::from_str(lines[2]).unwrap();
-    let report_compact_bytes = serde_json::to_vec(&complete["result"]).unwrap().len();
-    assert!(
-        full_bytes > report_compact_bytes + 100,
-        "stream ({full_bytes}) should significantly exceed single report ({report_compact_bytes})"
-    );
+    let journal_arg = journal.to_str().unwrap();
+    for base_args in [
+        vec![
+            "--output",
+            "ndjson",
+            "analyze",
+            "retest-plan",
+            "--journal",
+            journal_arg,
+        ],
+        vec![
+            "--output",
+            "ndjson",
+            "--resource-diagnostics",
+            "analyze",
+            "retest-plan",
+            "--journal",
+            journal_arg,
+        ],
+    ] {
+        let probe_args = [&base_args[..], &["--max-result-bytes", "99999"]].concat();
+        let probe = assert_success(&run(&probe_args), &probe_args);
+        let baseline_limit = probe.len().to_string();
+        let baseline_args = [&base_args[..], &["--max-result-bytes", &baseline_limit]].concat();
+        let baseline = assert_success(&run(&baseline_args), &baseline_args);
+        let lines: Vec<&str> = baseline.lines().collect();
+        assert_eq!(lines.len(), 3, "{baseline}");
+        let full_bytes = baseline.len();
+        let complete: Value = serde_json::from_str(lines[2]).unwrap();
+        let report_compact_bytes = serde_json::to_vec(&complete["result"]).unwrap().len();
+        assert!(
+            full_bytes > report_compact_bytes + 100,
+            "stream ({full_bytes}) should significantly exceed single report ({report_compact_bytes})"
+        );
 
-    let exact = full_bytes.to_string();
-    let exact_args = [&base_args[..], &["--max-result-bytes", &exact]].concat();
-    let accepted = assert_success(&run(&exact_args), &exact_args);
-    assert_eq!(accepted.len(), full_bytes);
+        let exact = full_bytes.to_string();
+        let exact_args = [&base_args[..], &["--max-result-bytes", &exact]].concat();
+        let accepted = assert_success(&run(&exact_args), &exact_args);
+        assert_eq!(accepted.len(), full_bytes);
 
-    let short = (full_bytes - 1).to_string();
-    let short_args = [&base_args[..], &["--max-result-bytes", &short]].concat();
-    let rejected = run(&short_args);
-    assert_eq!(rejected.status.code(), Some(6), "{}", stdout(&rejected));
-    let out = stdout(&rejected);
-    let err_lines: Vec<&str> = out.lines().collect();
-    assert_eq!(
-        err_lines.len(),
-        1,
-        "must not emit step records before failing: {out}"
-    );
-    let err: Value = serde_json::from_str(err_lines[0]).unwrap();
-    assert_eq!(err["event"], "error");
-    assert_eq!(err["seq"], 0);
-    assert_eq!(err["status"], "error");
-    assert_eq!(err["error"]["code"], "policy.security_limit");
-    assert!(
-        err["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("max_result_bytes")),
-        "{err}"
-    );
+        let short = (full_bytes - 1).to_string();
+        let short_args = [&base_args[..], &["--max-result-bytes", &short]].concat();
+        let rejected = run(&short_args);
+        assert_eq!(rejected.status.code(), Some(6), "{}", stdout(&rejected));
+        let out = stdout(&rejected);
+        let err_lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            err_lines.len(),
+            1,
+            "must not emit step records before failing: {out}"
+        );
+        let err: Value = serde_json::from_str(err_lines[0]).unwrap();
+        assert_eq!(err["event"], "error");
+        assert_eq!(err["seq"], 0);
+        assert_eq!(err["status"], "error");
+        assert_eq!(err["error"]["code"], "policy.security_limit");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("max_result_bytes")),
+            "{err}"
+        );
+    }
 }
 
 #[test]

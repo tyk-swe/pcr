@@ -3,11 +3,13 @@
 
 use std::{
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use packetcraftr_core::error::Source;
 
+use super::session::{Context, Reuse};
 use crate::Error;
 use crate::workers::ExecutionContext as NamespaceIdentity;
 
@@ -58,45 +60,80 @@ const CREDENTIAL_FIELDS: [&str; 11] = [
 ];
 
 struct Snapshot {
-    root: PathBuf,
+    network_namespace_path: PathBuf,
+    user_namespace_path: PathBuf,
+    status_path: PathBuf,
+    security_label_path: PathBuf,
     network_namespace: Namespace,
     user_namespace: Namespace,
     credentials: String,
     security_label: Vec<u8>,
+    status_buf: Vec<u8>,
+    credentials_buf: String,
+    security_label_buf: Vec<u8>,
 }
 
 impl Snapshot {
     fn capture(root: &Path) -> Result<Self, Error> {
+        let network_namespace_path = root.join(NETWORK_NAMESPACE);
+        let user_namespace_path = root.join(USER_NAMESPACE);
+        let status_path = root.join(STATUS);
+        let security_label_path = root.join(SECURITY_LABEL);
+
+        let network_namespace = Namespace::capture(&network_namespace_path)?;
+        let user_namespace = Namespace::capture(&user_namespace_path)?;
+
+        let mut status_buf = Vec::new();
+        read_into(&status_path, &mut status_buf).map_err(credential_error)?;
+        let status = std::str::from_utf8(&status_buf).map_err(|error| {
+            credential_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+        let mut credentials = String::new();
+        parse_credentials_into(status, &mut credentials)
+            .ok_or_else(unverifiable_credentials_error)?;
+        status_buf.reserve(256);
+
+        let mut security_label = Vec::new();
+        read_into(&security_label_path, &mut security_label).map_err(credential_error)?;
+
+        let credentials_buf = String::with_capacity(credentials.len());
+        let security_label_buf = Vec::with_capacity(security_label.len() + 64);
+
         Ok(Self {
-            root: root.to_owned(),
-            network_namespace: Namespace::capture(&root.join(NETWORK_NAMESPACE))?,
-            user_namespace: Namespace::capture(&root.join(USER_NAMESPACE))?,
-            credentials: credentials(root)?,
-            security_label: std::fs::read(root.join(SECURITY_LABEL)).map_err(credential_error)?,
+            network_namespace_path,
+            user_namespace_path,
+            status_path,
+            security_label_path,
+            network_namespace,
+            user_namespace,
+            credentials,
+            security_label,
+            status_buf,
+            credentials_buf,
+            security_label_buf,
         })
     }
 
-    fn verify(&self) -> Result<(), Error> {
-        let root = &self.root;
+    fn verify(&mut self) -> Result<(), Error> {
         self.network_namespace
-            .verify(&root.join(NETWORK_NAMESPACE))?;
-        self.user_namespace.verify(&root.join(USER_NAMESPACE))?;
-        if credentials(root)? != self.credentials
-            || std::fs::read(root.join(SECURITY_LABEL)).map_err(credential_error)?
-                != self.security_label
-        {
-            return Err(Error::Privilege {
-                message: "transmission session credentials changed".to_owned(),
-                source: None,
-            });
+            .verify(&self.network_namespace_path)?;
+        self.user_namespace.verify(&self.user_namespace_path)?;
+        read_into(&self.status_path, &mut self.status_buf).map_err(credential_error)?;
+        let status = std::str::from_utf8(&self.status_buf).map_err(|error| {
+            credential_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+        parse_credentials_into(status, &mut self.credentials_buf)
+            .ok_or_else(unverifiable_credentials_error)?;
+        if self.credentials_buf != self.credentials {
+            return Err(credentials_changed_error());
+        }
+        read_into(&self.security_label_path, &mut self.security_label_buf)
+            .map_err(credential_error)?;
+        if self.security_label_buf != self.security_label {
+            return Err(credentials_changed_error());
         }
         Ok(())
     }
-}
-
-pub(super) enum Reuse {
-    Verified,
-    Unavailable,
 }
 
 /// A session may retain a handle only while it holds a matching snapshot of the
@@ -113,45 +150,62 @@ impl ExecutionContext {
         Self(Snapshot::capture(root).ok())
     }
 
-    pub(super) fn verify(&self) -> Result<Reuse, Error> {
-        let Some(snapshot) = &self.0 else {
+    pub(super) fn verify(&mut self) -> Result<Reuse, Error> {
+        let Some(snapshot) = &mut self.0 else {
             return Ok(Reuse::Unavailable);
         };
         snapshot.verify().map(|()| Reuse::Verified)
     }
 }
 
-fn credentials(root: &Path) -> Result<String, Error> {
-    let status = std::fs::read_to_string(root.join(STATUS)).map_err(credential_error)?;
-    parse_credentials(&status).ok_or_else(|| Error::Privilege {
-        message: "cannot verify the transmission session credentials".to_owned(),
-        source: None,
-    })
+impl Context for ExecutionContext {
+    fn verify(&mut self) -> Result<Reuse, Error> {
+        Self::verify(self)
+    }
 }
 
-fn parse_credentials(status: &str) -> Option<String> {
-    let (seen, values) = status
+fn read_into(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    let mut file = File::open(path)?;
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(read) => buf.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn parse_credentials_into(status: &str, values: &mut String) -> Option<()> {
+    values.clear();
+    let seen = status
         .lines()
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
             let index = CREDENTIAL_FIELDS.iter().position(|field| *field == name)?;
             Some((index, value.trim()))
         })
-        .try_fold(
-            (0_u16, String::new()),
-            |(seen, mut values), (index, value)| {
-                let bit = 1 << index;
-                if seen & bit != 0 {
-                    return None;
-                }
-                values.push_str(CREDENTIAL_FIELDS[index]);
-                values.push(':');
-                values.push_str(value);
-                values.push('\n');
-                Some((seen | bit, values))
-            },
-        )?;
-    (seen == (1 << CREDENTIAL_FIELDS.len()) - 1).then_some(values)
+        .try_fold(0_u16, |seen, (index, value)| {
+            let bit = 1 << index;
+            if seen & bit != 0 {
+                return None;
+            }
+            values.push_str(CREDENTIAL_FIELDS[index]);
+            values.push(':');
+            values.push_str(value);
+            values.push('\n');
+            Some(seen | bit)
+        })?;
+    (seen == (1 << CREDENTIAL_FIELDS.len()) - 1).then_some(())
+}
+
+#[cfg(test)]
+fn parse_credentials(status: &str) -> Option<String> {
+    let mut values = String::new();
+    parse_credentials_into(status, &mut values)?;
+    Some(values)
 }
 
 fn namespace_error(source: std::io::Error) -> Error {
@@ -165,6 +219,20 @@ fn credential_error(source: std::io::Error) -> Error {
     Error::Privilege {
         message: "cannot verify the transmission session credentials".to_owned(),
         source: Some(Source::new(source)),
+    }
+}
+
+fn unverifiable_credentials_error() -> Error {
+    Error::Privilege {
+        message: "cannot verify the transmission session credentials".to_owned(),
+        source: None,
+    }
+}
+
+fn credentials_changed_error() -> Error {
+    Error::Privilege {
+        message: "transmission session credentials changed".to_owned(),
+        source: None,
     }
 }
 
@@ -200,6 +268,32 @@ pub(in crate::platform::transmit) mod tests {
     }
 
     #[test]
+    fn repeated_verify_reuses_buffers_without_reallocating() {
+        let root = thread_root();
+        let mut context = ExecutionContext::capture_at(root.path());
+        assert!(matches!(context.verify(), Ok(Reuse::Verified)));
+        let snapshot = context.0.as_ref().unwrap();
+        let status_ptr = snapshot.status_buf.as_ptr();
+        let status_cap = snapshot.status_buf.capacity();
+        let creds_ptr = snapshot.credentials_buf.as_ptr();
+        let creds_cap = snapshot.credentials_buf.capacity();
+        let label_ptr = snapshot.security_label_buf.as_ptr();
+        let label_cap = snapshot.security_label_buf.capacity();
+
+        for _ in 0..8 {
+            assert!(matches!(context.verify(), Ok(Reuse::Verified)));
+        }
+
+        let snapshot = context.0.as_ref().unwrap();
+        assert_eq!(snapshot.status_buf.as_ptr(), status_ptr);
+        assert_eq!(snapshot.status_buf.capacity(), status_cap);
+        assert_eq!(snapshot.credentials_buf.as_ptr(), creds_ptr);
+        assert_eq!(snapshot.credentials_buf.capacity(), creds_cap);
+        assert_eq!(snapshot.security_label_buf.as_ptr(), label_ptr);
+        assert_eq!(snapshot.security_label_buf.capacity(), label_cap);
+    }
+
+    #[test]
     fn missing_metadata_disables_reuse_instead_of_failing() {
         let without_seccomp_filters = thread_root();
         std::fs::write(
@@ -229,14 +323,14 @@ pub(in crate::platform::transmit) mod tests {
         ];
         for (file, contents) in credential_changes {
             let root = thread_root();
-            let context = ExecutionContext::capture_at(root.path());
+            let mut context = ExecutionContext::capture_at(root.path());
             std::fs::write(root.path().join(file), contents).unwrap();
             assert!(matches!(context.verify(), Err(Error::Privilege { .. })));
         }
 
         for namespace in [NETWORK_NAMESPACE, USER_NAMESPACE] {
             let root = thread_root();
-            let context = ExecutionContext::capture_at(root.path());
+            let mut context = ExecutionContext::capture_at(root.path());
             let path = root.path().join(namespace);
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, "").unwrap();
@@ -244,7 +338,7 @@ pub(in crate::platform::transmit) mod tests {
         }
 
         let root = thread_root();
-        let context = ExecutionContext::capture_at(root.path());
+        let mut context = ExecutionContext::capture_at(root.path());
         std::fs::remove_file(root.path().join(STATUS)).unwrap();
         assert!(matches!(context.verify(), Err(Error::Privilege { .. })));
     }

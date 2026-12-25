@@ -10,7 +10,7 @@ use std::sync::{
 use bytes::Bytes;
 use packetcraftr_core::frame::LinkType;
 
-use super::{Backend, Bounded, Preparation};
+use super::{Context, DisabledSlot, Preparation, Reuse, SlotBackend, Unified};
 use crate::{
     Error,
     interface::Id as InterfaceId,
@@ -47,15 +47,48 @@ fn route<'a>(decision: &'a Decision, mode: Mode) -> Route<'a> {
 
 #[derive(Default)]
 struct Counts {
+    verifies: AtomicUsize,
+    interface_checks: AtomicUsize,
     opens: AtomicUsize,
     sends: AtomicUsize,
     fallbacks: AtomicUsize,
     drops: AtomicUsize,
     namespace: AtomicUsize,
     generation: AtomicUsize,
+    unavailable: AtomicBool,
     fail_open: AtomicBool,
+    bad_interface: AtomicBool,
+    change_interface_on_open: AtomicBool,
     partial_send: AtomicBool,
     pause: Option<Arc<(Barrier, Barrier)>>,
+}
+
+struct TestContext {
+    counts: Arc<Counts>,
+    namespace: usize,
+}
+
+impl TestContext {
+    fn new(counts: Arc<Counts>) -> Self {
+        let namespace = counts.namespace.load(SeqCst);
+        Self { counts, namespace }
+    }
+}
+
+impl Context for TestContext {
+    fn verify(&mut self) -> Result<Reuse, Error> {
+        self.counts.verifies.fetch_add(1, SeqCst);
+        if self.counts.unavailable.load(SeqCst) {
+            return Ok(Reuse::Unavailable);
+        }
+        if self.counts.namespace.load(SeqCst) != self.namespace {
+            return Err(Error::Send {
+                message: "network namespace changed".to_owned(),
+                source: None,
+            });
+        }
+        Ok(Reuse::Verified)
+    }
 }
 
 struct TestResource {
@@ -69,17 +102,19 @@ impl Drop for TestResource {
     }
 }
 
-struct TestBackend(Arc<Counts>, usize);
+struct TestBackend {
+    counts: Arc<Counts>,
+    mode: Mode,
+}
 
 impl TestBackend {
-    fn new(counts: Arc<Counts>) -> Self {
-        let namespace = counts.namespace.load(SeqCst);
-        Self(counts, namespace)
+    fn new(counts: Arc<Counts>, mode: Mode) -> Self {
+        Self { counts, mode }
     }
 }
 
-impl Backend for TestBackend {
-    type Key = (InterfaceId, usize, Option<IpAddr>);
+impl SlotBackend for TestBackend {
+    type Key = (InterfaceId, Option<IpAddr>);
     type Packet<'a> = Outbound<'a>;
     type Resource = TestResource;
 
@@ -87,53 +122,62 @@ impl Backend for TestBackend {
         &self,
         outbound: Outbound<'a>,
     ) -> Result<Preparation<Self::Key, Outbound<'a>>, Error> {
-        if self.0.namespace.load(SeqCst) != self.1 {
-            return Err(Error::Send {
-                message: "network namespace changed".to_owned(),
-                source: None,
-            });
-        }
-        if matches!(outbound, Outbound::Layer3(_)) {
+        let matches_mode = match (self.mode, outbound) {
+            (Mode::Layer2, Outbound::Layer2(_)) => true,
+            (Mode::Layer3, Outbound::Layer3(frame)) => frame.route().decision.interface.index == 1,
+            _ => false,
+        };
+        if !matches_mode {
             return Ok(Preparation::Fallback);
         }
         let route = outbound.route();
         Ok(Preparation::Reusable {
-            key: (
-                route.decision.interface.clone(),
-                self.0.namespace.load(SeqCst),
-                route.lookup_destination,
-            ),
+            key: (route.decision.interface.clone(), route.lookup_destination),
             packet: outbound,
         })
     }
 
+    fn verify_interface(&self, _key: &Self::Key) -> Result<(), Error> {
+        self.counts.interface_checks.fetch_add(1, SeqCst);
+        if self.counts.bad_interface.load(SeqCst) {
+            return Err(Error::Send {
+                message: "interface identity changed".to_owned(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
     fn open(&self, _: &Outbound<'_>) -> Result<Option<Self::Resource>, Error> {
-        self.0.opens.fetch_add(1, SeqCst);
-        if self.0.fail_open.load(SeqCst) {
+        self.counts.opens.fetch_add(1, SeqCst);
+        if self.counts.fail_open.load(SeqCst) {
             return Err(Error::Send {
                 message: "open failed".to_owned(),
                 source: None,
             });
         }
+        if self.counts.change_interface_on_open.load(SeqCst) {
+            self.counts.bad_interface.store(true, SeqCst);
+        }
         Ok(Some(TestResource {
-            counts: self.0.clone(),
-            generation: self.0.generation.load(SeqCst),
+            counts: self.counts.clone(),
+            generation: self.counts.generation.load(SeqCst),
         }))
     }
 
     fn send(&self, resource: &mut Self::Resource, outbound: Outbound<'_>) -> Result<Report, Error> {
-        self.0.sends.fetch_add(1, SeqCst);
-        if let Some(pause) = &self.0.pause {
+        self.counts.sends.fetch_add(1, SeqCst);
+        if let Some(pause) = &self.counts.pause {
             pause.0.wait();
             pause.1.wait();
         }
-        if resource.generation != self.0.generation.load(SeqCst) {
+        if resource.generation != self.counts.generation.load(SeqCst) {
             return Err(Error::Send {
                 message: "device removed".to_owned(),
                 source: None,
             });
         }
-        if self.0.partial_send.load(SeqCst) {
+        if self.counts.partial_send.load(SeqCst) {
             return Err(Error::PartialSend {
                 expected: outbound.bytes().len(),
                 actual: 2,
@@ -144,8 +188,12 @@ impl Backend for TestBackend {
             outbound.bytes().clone(),
         ))
     }
+}
 
-    fn fallback(&self, outbound: Outbound<'_>) -> Result<Report, Error> {
+struct TestFallback(Arc<Counts>);
+
+impl Provider for TestFallback {
+    fn send(&self, outbound: Outbound<'_>) -> Result<Report, Error> {
         self.0.fallbacks.fetch_add(1, SeqCst);
         Ok(Report::committed(
             outbound.bytes().len(),
@@ -154,10 +202,19 @@ impl Backend for TestBackend {
     }
 }
 
+fn layer2_session(counts: &Arc<Counts>) -> impl Provider {
+    Unified::new(
+        TestContext::new(counts.clone()),
+        TestBackend::new(counts.clone(), Mode::Layer2),
+        DisabledSlot,
+        TestFallback(counts.clone()),
+    )
+}
+
 #[test]
 fn session_reuses_resource_until_device_loss() {
     let counts = Arc::new(Counts::default());
-    let session = Bounded::new(TestBackend::new(counts.clone()));
+    let session = layer2_session(&counts);
     let decision = decision();
     let bytes = Bytes::from_static(b"packet bytes");
     let original = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
@@ -170,6 +227,7 @@ fn session_reuses_resource_until_device_loss() {
     }
     assert_eq!(counts.opens.load(SeqCst), 1);
     assert_eq!(counts.sends.load(SeqCst), 8);
+    assert_eq!(counts.interface_checks.load(SeqCst), 2);
 
     let mut other = decision.clone();
     other.interface.index += 1;
@@ -179,6 +237,7 @@ fn session_reuses_resource_until_device_loss() {
         .unwrap()
         .validate_exact(&bytes)
         .unwrap();
+    assert_eq!(counts.interface_checks.load(SeqCst), 3);
     counts.namespace.store(1, SeqCst);
     assert!(session.send(original).is_err());
     let layer3 = Outbound::try_new(&bytes, route(&decision, Mode::Layer3)).unwrap();
@@ -225,7 +284,7 @@ fn session_reuses_resource_until_device_loss() {
 fn failed_initialization_releases_resource() {
     let counts = Arc::new(Counts::default());
     counts.fail_open.store(true, SeqCst);
-    let session = Bounded::new(TestBackend::new(counts.clone()));
+    let session = layer2_session(&counts);
     let decision = decision();
     let bytes = Bytes::from_static(b"packet");
     let outbound = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
@@ -243,7 +302,7 @@ fn partial_send_preserves_evidence_without_retry() {
     use packetcraftr_core::error::Classified;
     let counts = Arc::new(Counts::default());
     counts.partial_send.store(true, SeqCst);
-    let session = Bounded::new(TestBackend::new(counts.clone()));
+    let session = layer2_session(&counts);
     let decision = decision();
     let bytes = Bytes::from_static(b"packet");
     let outbound = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
@@ -269,7 +328,7 @@ fn concurrent_sends_cannot_open_another_resource() {
         pause: Some(barriers.clone()),
         ..Counts::default()
     });
-    let session = Bounded::new(TestBackend::new(counts.clone()));
+    let session = layer2_session(&counts);
     let decision = decision();
     let bytes = Bytes::from_static(b"packet");
     let outbound = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
@@ -282,4 +341,116 @@ fn concurrent_sends_cannot_open_another_resource() {
     });
     assert_eq!(counts.opens.load(SeqCst), 1);
     assert_eq!(counts.sends.load(SeqCst), 1);
+}
+
+#[test]
+fn unified_session_verifies_context_once_per_send_and_isolates_slots() {
+    let context_counts = Arc::new(Counts::default());
+    let l2_counts = Arc::new(Counts::default());
+    let l3_counts = Arc::new(Counts::default());
+    let fallback_counts = Arc::new(Counts::default());
+
+    let session = Unified::new(
+        TestContext::new(context_counts.clone()),
+        TestBackend::new(l2_counts.clone(), Mode::Layer2),
+        TestBackend::new(l3_counts.clone(), Mode::Layer3),
+        TestFallback(fallback_counts.clone()),
+    );
+
+    let loopback = decision();
+    let mut non_loopback = decision();
+    non_loopback.interface.index = 2;
+    let bytes = Bytes::from_static(b"packet");
+
+    let l2 = Outbound::try_new(&bytes, route(&loopback, Mode::Layer2)).unwrap();
+    let l3_loopback = Outbound::try_new(&bytes, route(&loopback, Mode::Layer3)).unwrap();
+    let l3_other = Outbound::try_new(&bytes, route(&non_loopback, Mode::Layer3)).unwrap();
+
+    // First L2 send: exactly 1 context verify, opens L2 slot (2 interface checks).
+    session.send(l2).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 1);
+    assert_eq!(l2_counts.opens.load(SeqCst), 1);
+    assert_eq!(l2_counts.interface_checks.load(SeqCst), 2);
+
+    // Steady-state L2 send: exactly 1 context verify, 0 extra interface checks.
+    session.send(l2).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 2);
+    assert_eq!(l2_counts.opens.load(SeqCst), 1);
+    assert_eq!(l2_counts.sends.load(SeqCst), 2);
+    assert_eq!(l2_counts.interface_checks.load(SeqCst), 2);
+
+    // Non-loopback L3 fallback: exactly 1 context verify, routed to fallback.
+    session.send(l3_other).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 3);
+    assert_eq!(fallback_counts.fallbacks.load(SeqCst), 1);
+    assert_eq!(l3_counts.opens.load(SeqCst), 0);
+
+    // Loopback L3 send: exactly 1 context verify, opens independent L3 slot.
+    session.send(l3_loopback).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 4);
+    assert_eq!(l3_counts.opens.load(SeqCst), 1);
+    assert_eq!(l3_counts.interface_checks.load(SeqCst), 2);
+
+    // Steady-state L3 send: exactly 1 context verify, 0 extra interface checks.
+    session.send(l3_loopback).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 5);
+    assert_eq!(l3_counts.sends.load(SeqCst), 2);
+    assert_eq!(l3_counts.interface_checks.load(SeqCst), 2);
+
+    // Invalidating L2 slot does not disturb L3 slot.
+    l2_counts.generation.store(1, SeqCst);
+    assert!(session.send(l2).is_err());
+    assert_eq!(context_counts.verifies.load(SeqCst), 6);
+    assert_eq!(l2_counts.drops.load(SeqCst), 1);
+    assert_eq!(l3_counts.drops.load(SeqCst), 0);
+
+    session.send(l3_loopback).unwrap();
+    assert_eq!(context_counts.verifies.load(SeqCst), 7);
+    assert_eq!(l3_counts.sends.load(SeqCst), 3);
+
+    drop(session);
+    assert_eq!(l2_counts.drops.load(SeqCst), 1);
+    assert_eq!(l3_counts.drops.load(SeqCst), 1);
+}
+
+#[test]
+fn post_open_interface_change_drops_resource_without_transmitting() {
+    let counts = Arc::new(Counts::default());
+    counts.change_interface_on_open.store(true, SeqCst);
+    let session = layer2_session(&counts);
+    let decision = decision();
+    let bytes = Bytes::from_static(b"packet");
+    let outbound = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
+
+    assert!(session.send(outbound).is_err());
+    assert_eq!(counts.opens.load(SeqCst), 1);
+    assert_eq!(counts.drops.load(SeqCst), 1);
+    assert_eq!(counts.sends.load(SeqCst), 0);
+
+    counts.change_interface_on_open.store(false, SeqCst);
+    counts.bad_interface.store(false, SeqCst);
+    session.send(outbound).unwrap();
+    assert_eq!(counts.opens.load(SeqCst), 2);
+    assert_eq!(counts.sends.load(SeqCst), 1);
+    drop(session);
+    assert_eq!(counts.drops.load(SeqCst), 2);
+}
+
+#[test]
+fn unavailable_context_dispatches_one_shot_fallback() {
+    let counts = Arc::new(Counts::default());
+    counts.unavailable.store(true, SeqCst);
+    let session = layer2_session(&counts);
+    let decision = decision();
+    let bytes = Bytes::from_static(b"packet");
+    let l2 = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
+    let l3 = Outbound::try_new(&bytes, route(&decision, Mode::Layer3)).unwrap();
+
+    session.send(l2).unwrap().validate_exact(&bytes).unwrap();
+    session.send(l3).unwrap().validate_exact(&bytes).unwrap();
+
+    assert_eq!(counts.verifies.load(SeqCst), 2);
+    assert_eq!(counts.fallbacks.load(SeqCst), 2);
+    assert_eq!(counts.opens.load(SeqCst), 0);
+    assert_eq!(counts.interface_checks.load(SeqCst), 0);
 }

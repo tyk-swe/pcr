@@ -18,7 +18,6 @@ use crate::Error;
 use crate::transmit::Layer2Frame;
 #[cfg(not(native_layer3))]
 use crate::transmit::Layer3Frame;
-#[cfg(not(all(target_os = "linux", pcap_backend)))]
 use crate::transmit::SystemProvider;
 use crate::transmit::{Outbound, Provider, Report};
 #[cfg(any(not(native_layer2), not(native_layer3)))]
@@ -47,18 +46,28 @@ pub(crate) fn send(outbound: Outbound<'_>) -> Result<Report, Error> {
 }
 
 pub(crate) fn session() -> Box<dyn Provider> {
-    #[cfg(all(target_os = "linux", pcap_backend))]
-    let fallback = libpcap::session();
-    #[cfg(not(all(target_os = "linux", pcap_backend)))]
-    let fallback = SystemProvider;
+    #[cfg(all(target_os = "linux", native_send))]
+    {
+        #[cfg(pcap_backend)]
+        let layer2 = libpcap::session_backend();
+        #[cfg(not(pcap_backend))]
+        let layer2 = session::DisabledSlot;
 
-    #[cfg(all(target_os = "linux", native_layer3))]
-    {
-        raw_ip::session::wrap(fallback)
+        #[cfg(native_layer3)]
+        let layer3 = raw_ip::session::backend();
+        #[cfg(not(native_layer3))]
+        let layer3 = session::DisabledSlot;
+
+        Box::new(session::Unified::new(
+            namespace::ExecutionContext::capture(),
+            layer2,
+            layer3,
+            SystemProvider,
+        ))
     }
-    #[cfg(not(all(target_os = "linux", native_layer3)))]
+    #[cfg(not(all(target_os = "linux", native_send)))]
     {
-        Box::new(fallback)
+        Box::new(SystemProvider)
     }
 }
 

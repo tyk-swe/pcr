@@ -82,7 +82,7 @@ pub(crate) struct ExecutedNeighborDiscoveryBatch {
 
 pub(crate) enum NextHopBatchOutcome {
     Resolved,
-    Silent(BoundaryError),
+    Silent(crate::neighbor::Error),
     HostExpired,
 }
 
@@ -268,10 +268,10 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                     cache_hit,
                     observed_at,
                 } => {
-                    if attempts > 0
-                        && let Some(first) = entry.members.first()
-                    {
-                        self.requested.insert(first.target.key());
+                    if attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
                     }
                     let observed_at = if cache_hit {
                         Some(services.wall_now())
@@ -477,10 +477,10 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
         for (entry, outcome) in batch.entries.into_iter().zip(resolution.outcomes) {
             match outcome {
                 BatchOutcome::Resolved { attempts, .. } => {
-                    if attempts > 0
-                        && let Some(first) = entry.members.first()
-                    {
-                        self.requested.insert(first.target.key());
+                    if attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
                     }
                     for member in entry.members {
                         let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
@@ -505,15 +505,15 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         target: entry.request.target,
                         attempts,
                         request_bytes,
-                        captured: Vec::new(),
-                        evidence_truncated: false,
-                        capture_statistics: Default::default(),
+                        captured: resolution.captured.clone(),
+                        evidence_truncated: resolution.evidence_truncated,
+                        capture_statistics: resolution.stats.capture,
                     };
                     for member in entry.members {
                         let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
                             NextHopBatchOutcome::HostExpired
                         } else {
-                            NextHopBatchOutcome::Silent(BoundaryError::from_error(error.clone()))
+                            NextHopBatchOutcome::Silent(error.clone())
                         };
                         outcomes.push((member.index, outcome));
                     }

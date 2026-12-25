@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use packetcraftr_core::budget::Deadline;
+use packetcraftr_core::frame::Frame;
 use packetcraftr_core::packet::MacAddress;
 use packetcraftr_netio::{
     capture::{self, Session},
@@ -17,9 +18,7 @@ use packetcraftr_netio::{
 use super::discovery_decision;
 use crate::clock::Clock;
 use crate::neighbor::cache::NeighborCacheKey;
-use crate::neighbor::error::{
-    FailureEvidence, invalid_options, invalid_request, map_io_error, spent_io_error,
-};
+use crate::neighbor::error::{invalid_options, invalid_request, map_io_error, spent_io_error};
 use crate::neighbor::evidence::{
     EvidenceBuffer, validate_captured_frame, validate_neighbor_send, validate_request,
 };
@@ -65,6 +64,8 @@ pub(crate) struct BatchResolution {
     pub(crate) outcomes: Vec<BatchOutcome>,
     pub(crate) stats: crate::Stats,
     pub(crate) last_sent_at: Option<Instant>,
+    pub(crate) captured: Vec<Frame>,
+    pub(crate) evidence_truncated: bool,
 }
 
 struct PendingSlot {
@@ -98,6 +99,8 @@ struct BatchExchangeOutcome {
     total_sent: u64,
     total_sent_bytes: u64,
     last_sent_at: Option<Instant>,
+    captured: Vec<Frame>,
+    evidence_truncated: bool,
 }
 
 impl<T, C, K> Active<'_, T, C, K>
@@ -117,6 +120,8 @@ where
                 outcomes: Vec::new(),
                 stats: crate::Stats::default(),
                 last_sent_at: None,
+                captured: Vec::new(),
+                evidence_truncated: false,
             });
         }
         if options.max_attempts == 0 {
@@ -182,6 +187,8 @@ where
                     .collect(),
                 stats: crate::Stats::default(),
                 last_sent_at: None,
+                captured: Vec::new(),
+                evidence_truncated: false,
             });
         }
 
@@ -278,6 +285,8 @@ where
                 .collect(),
             stats,
             last_sent_at: exchange.last_sent_at,
+            captured: exchange.captured,
+            evidence_truncated: exchange.evidence_truncated,
         })
     }
 
@@ -296,13 +305,15 @@ where
                 total_sent: 0,
                 total_sent_bytes: 0,
                 last_sent_at: None,
+                captured: Vec::new(),
+                evidence_truncated: false,
             });
         };
         capture
             .wait_ready(&ready)
             .map_err(|error| map_io_error(anchor, "waiting for capture readiness", error))?;
-        let mut drain_evidence = EvidenceBuffer::new(&self.state.options);
-        self.drain_pre_request(anchor, capture, &mut drain_evidence, &cancellation)?;
+        let mut evidence = EvidenceBuffer::new(&self.state.options);
+        self.drain_pre_request(anchor, capture, &mut evidence, &cancellation)?;
 
         let mut total_sent = 0_u64;
         let mut total_sent_bytes = 0_u64;
@@ -341,7 +352,7 @@ where
                         anchor,
                         "waiting for discovery response",
                         cancelled.into(),
-                        batch_failure_evidence(total_sent),
+                        evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
                     ));
                 }
                 if deadline.live_remaining().is_err() {
@@ -465,6 +476,7 @@ where
                             &mut in_flight_deadlines,
                             &mut active_index,
                             capture,
+                            &mut evidence,
                             &queued,
                             total_sent,
                         )? {
@@ -496,6 +508,7 @@ where
                         &mut in_flight_deadlines,
                         &mut active_index,
                         capture,
+                        &mut evidence,
                         &Deadline::immediate(cancellation.clone()),
                         total_sent,
                     )?
@@ -511,6 +524,7 @@ where
                         &mut in_flight_deadlines,
                         &mut active_index,
                         capture,
+                        &mut evidence,
                         &wait,
                         total_sent,
                     )?
@@ -522,7 +536,7 @@ where
                             anchor,
                             "waiting for discovery response",
                             cancelled.into(),
-                            batch_failure_evidence(total_sent),
+                            evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
                         ));
                     }
                     if deadline.live_remaining().is_err() {
@@ -541,7 +555,8 @@ where
                                         anchor,
                                         "pacing discovery requests",
                                         cancelled.into(),
-                                        batch_failure_evidence(total_sent),
+                                        evidence
+                                            .spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
                                     ));
                                 }
                                 if deadline.live_remaining().is_err() {
@@ -576,14 +591,17 @@ where
                 anchor,
                 "waiting for discovery response",
                 cancelled.into(),
-                batch_failure_evidence(total_sent),
+                evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
             ));
         }
 
+        let (captured, evidence_truncated) = evidence.into_evidence();
         Ok(BatchExchangeOutcome {
             total_sent,
             total_sent_bytes,
             last_sent_at,
+            captured,
+            evidence_truncated,
         })
     }
 
@@ -599,6 +617,7 @@ where
         in_flight_deadlines: &mut BTreeSet<(Instant, usize)>,
         active_index: &mut HashMap<ReplyIndexKey, Vec<usize>>,
         capture: &mut S,
+        evidence: &mut EvidenceBuffer,
         wait: &Deadline,
         total_sent: u64,
     ) -> Result<bool, Error> {
@@ -609,7 +628,7 @@ where
                     anchor,
                     "receiving discovery response",
                     source,
-                    batch_failure_evidence(total_sent),
+                    evidence.take_spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
                 ));
             }
         };
@@ -621,14 +640,18 @@ where
         } = captured_frame;
         validate_captured_frame(anchor, &frame, self.state.options.snap_length)?;
         let Some(received_at) = received_at else {
+            evidence.retain(frame);
             return Ok(true);
         };
         let Some(reply_key) = extract_reply_index_key(&frame, anchor.interface.index) else {
+            evidence.retain(frame);
             return Ok(true);
         };
         let Some(candidates) = active_index.get(&reply_key).cloned() else {
+            evidence.retain(frame);
             return Ok(true);
         };
+        let mut matched = false;
         for slot_idx in candidates {
             let Some(&entry) = in_flight.get(&slot_idx) else {
                 continue;
@@ -640,6 +663,7 @@ where
             else {
                 continue;
             };
+            matched = true;
             self.state.remember_with_clock(
                 mac_address,
                 slots[slot_idx].cache_key.clone(),
@@ -657,6 +681,11 @@ where
                 in_flight_deadlines,
                 active_index,
             );
+        }
+        if matched {
+            evidence.retain_matching(frame);
+        } else {
+            evidence.retain(frame);
         }
         Ok(true)
     }
@@ -711,13 +740,5 @@ fn remove_from_reply_index(
         if entries.is_empty() {
             active_index.remove(reply_key);
         }
-    }
-}
-
-fn batch_failure_evidence(total_sent: u64) -> FailureEvidence {
-    FailureEvidence {
-        attempts: u32::try_from(total_sent).unwrap_or(u32::MAX),
-        captured: Box::new([]),
-        evidence_truncated: false,
     }
 }

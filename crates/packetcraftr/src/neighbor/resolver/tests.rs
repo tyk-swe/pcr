@@ -1736,3 +1736,131 @@ fn batched_resolution_drains_prompt_replies_before_the_next_burst() {
             .all(|outcome| matches!(outcome, BatchOutcome::Resolved { attempts: 1, .. }))
     );
 }
+
+#[test]
+fn batched_resolution_retains_unrelated_frames_as_evidence() {
+    struct EvidenceSession {
+        metadata: capture::Metadata,
+        frames: std::collections::VecDeque<capture::Captured>,
+        received: u64,
+    }
+
+    impl capture::Session for EvidenceSession {
+        fn metadata(&self) -> &capture::Metadata {
+            &self.metadata
+        }
+        fn wait_ready(&mut self, _: &Deadline) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn next_captured_frame(
+            &mut self,
+            _: &Deadline,
+        ) -> Result<Option<capture::Captured>, packetcraftr_netio::Error> {
+            let next = self.frames.pop_front();
+            if next.is_some() {
+                self.received += 1;
+            }
+            Ok(next)
+        }
+        fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> capture::Stats {
+            capture::Stats {
+                received_frames: self.received,
+                ..capture::Stats::default()
+            }
+        }
+    }
+
+    struct EvidenceCapture {
+        frames: Vec<capture::Captured>,
+    }
+
+    impl capture::Provider for EvidenceCapture {
+        type Capture = EvidenceSession;
+        fn arm_capture(
+            &self,
+            request: &capture::Request,
+            _: &Deadline,
+        ) -> Result<Self::Capture, packetcraftr_netio::Error> {
+            Ok(EvidenceSession {
+                metadata: capture::Metadata {
+                    interface: request.interface.clone(),
+                    link_type: packetcraftr_core::frame::LinkType::ETHERNET,
+                    snap_length: request.settings.limits.snap_length,
+                    native: Default::default(),
+                },
+                frames: self.frames.clone().into(),
+                received: 0,
+            })
+        }
+    }
+
+    let req = neighbor(1);
+    let malformed = Frame::new(
+        None,
+        packetcraftr_core::frame::LinkType::ETHERNET,
+        Bytes::from_static(&[0xff; 14]),
+    )
+    .unwrap();
+    let other_reply = arp_reply_frame(&neighbor(99), MacAddress([2, 0, 0, 0, 0, 0x99]));
+    let frames = vec![
+        capture::Captured::new(malformed.clone(), Some(Instant::now())),
+        capture::Captured::new(other_reply.clone(), Some(Instant::now())),
+    ];
+    let items = vec![BatchItem {
+        request: req,
+        host_deadline: None,
+    }];
+
+    let transmitter = Transmitter(AtomicUsize::new(0));
+    let resolution = State::default()
+        .over(
+            &transmitter,
+            &EvidenceCapture {
+                frames: frames.clone(),
+            },
+        )
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 1,
+                max_in_flight: 1,
+                probes_per_second: None,
+            },
+            &Deadline::new(Duration::from_secs(1)),
+        )
+        .unwrap();
+
+    assert!(matches!(
+        resolution.outcomes[0],
+        BatchOutcome::Silent { attempts: 1, .. }
+    ));
+    assert_eq!(resolution.captured.len(), 2);
+    assert_eq!(resolution.captured[0].bytes(), malformed.bytes());
+    assert_eq!(resolution.captured[1].bytes(), other_reply.bytes());
+    assert!(!resolution.evidence_truncated);
+    assert_eq!(resolution.stats.capture.received_frames, 2);
+
+    let truncated_state = State::try_new(Options {
+        max_capture_queue_frames: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let truncated = truncated_state
+        .over(&transmitter, &EvidenceCapture { frames })
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 1,
+                max_in_flight: 1,
+                probes_per_second: None,
+            },
+            &Deadline::new(Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert_eq!(truncated.captured.len(), 1);
+    assert!(truncated.evidence_truncated);
+    assert_eq!(truncated.stats.capture.received_frames, 2);
+}

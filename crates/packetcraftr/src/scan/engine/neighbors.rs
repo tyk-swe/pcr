@@ -188,7 +188,9 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
             scheduler.host_started(hosts[index], now);
             outcomes[index] = Some(match outcome {
                 NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
-                NextHopBatchOutcome::Silent(source) => ReachOutcome::Silent(source),
+                NextHopBatchOutcome::Silent(source) => {
+                    ReachOutcome::Silent(BoundaryError::from_error(source))
+                }
                 NextHopBatchOutcome::HostExpired => {
                     let _ = scheduler.host_expired(hosts[index], now);
                     ReachOutcome::HostExpired
@@ -216,7 +218,9 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
             for (index, outcome) in executed.outcomes {
                 outcomes[index] = Some(match outcome {
                     NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
-                    NextHopBatchOutcome::Silent(source) => ReachOutcome::Silent(source),
+                    NextHopBatchOutcome::Silent(source) => {
+                        ReachOutcome::Silent(BoundaryError::from_error(source))
+                    }
                     NextHopBatchOutcome::HostExpired => {
                         let _ = scheduler.host_expired(hosts[index], now);
                         ReachOutcome::HostExpired

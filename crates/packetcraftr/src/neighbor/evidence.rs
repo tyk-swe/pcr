@@ -147,6 +147,17 @@ impl EvidenceBuffer {
         }
     }
 
+    pub(super) fn take_spent(&mut self, attempts: u32) -> FailureEvidence {
+        let truncated = self.truncated;
+        self.bytes = 0;
+        self.truncated = false;
+        FailureEvidence {
+            attempts,
+            evidence_truncated: truncated,
+            captured: Vec::from(std::mem::take(&mut self.frames)).into_boxed_slice(),
+        }
+    }
+
     fn over_budget(&self, frame_length: usize) -> bool {
         self.frames.len() >= self.max_frames
             || self

@@ -1,3 +1,4 @@
 # Keep reviewed document digests stable across supported checkout platforms.
 /crates/packetcraftr/data/service-* text eol=lf
 /examples/documents/*.json text eol=lf
+.agents/skills/** linguist-vendored=true

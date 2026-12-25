@@ -20,5 +20,10 @@ secrets.*
 __pycache__/
 *.py[cod]
 
+# Local agent state
+/.codex/runtime/
+/.claude/settings.local.json
+/.claude/worktrees/
+
 !crates/packetcraftr/src/audit/test-*.pem
 !crates/packetcraftr-netio/src/tls/test-ca.pem

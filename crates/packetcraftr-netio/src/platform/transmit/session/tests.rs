@@ -227,7 +227,7 @@ fn session_reuses_resource_until_device_loss() {
     }
     assert_eq!(counts.opens.load(SeqCst), 1);
     assert_eq!(counts.sends.load(SeqCst), 8);
-    assert_eq!(counts.interface_checks.load(SeqCst), 2);
+    assert_eq!(counts.interface_checks.load(SeqCst), 9);
 
     let mut other = decision.clone();
     other.interface.index += 1;
@@ -237,7 +237,7 @@ fn session_reuses_resource_until_device_loss() {
         .unwrap()
         .validate_exact(&bytes)
         .unwrap();
-    assert_eq!(counts.interface_checks.load(SeqCst), 3);
+    assert_eq!(counts.interface_checks.load(SeqCst), 10);
     counts.namespace.store(1, SeqCst);
     assert!(session.send(original).is_err());
     let layer3 = Outbound::try_new(&bytes, route(&decision, Mode::Layer3)).unwrap();
@@ -366,36 +366,31 @@ fn unified_session_verifies_context_once_per_send_and_isolates_slots() {
     let l3_loopback = Outbound::try_new(&bytes, route(&loopback, Mode::Layer3)).unwrap();
     let l3_other = Outbound::try_new(&bytes, route(&non_loopback, Mode::Layer3)).unwrap();
 
-    // First L2 send: exactly 1 context verify, opens L2 slot (2 interface checks).
     session.send(l2).unwrap();
     assert_eq!(context_counts.verifies.load(SeqCst), 1);
     assert_eq!(l2_counts.opens.load(SeqCst), 1);
     assert_eq!(l2_counts.interface_checks.load(SeqCst), 2);
 
-    // Steady-state L2 send: exactly 1 context verify, 0 extra interface checks.
     session.send(l2).unwrap();
     assert_eq!(context_counts.verifies.load(SeqCst), 2);
     assert_eq!(l2_counts.opens.load(SeqCst), 1);
     assert_eq!(l2_counts.sends.load(SeqCst), 2);
-    assert_eq!(l2_counts.interface_checks.load(SeqCst), 2);
+    assert_eq!(l2_counts.interface_checks.load(SeqCst), 3);
 
-    // Non-loopback L3 fallback: exactly 1 context verify, routed to fallback.
     session.send(l3_other).unwrap();
     assert_eq!(context_counts.verifies.load(SeqCst), 3);
     assert_eq!(fallback_counts.fallbacks.load(SeqCst), 1);
     assert_eq!(l3_counts.opens.load(SeqCst), 0);
 
-    // Loopback L3 send: exactly 1 context verify, opens independent L3 slot.
     session.send(l3_loopback).unwrap();
     assert_eq!(context_counts.verifies.load(SeqCst), 4);
     assert_eq!(l3_counts.opens.load(SeqCst), 1);
     assert_eq!(l3_counts.interface_checks.load(SeqCst), 2);
 
-    // Steady-state L3 send: exactly 1 context verify, 0 extra interface checks.
     session.send(l3_loopback).unwrap();
     assert_eq!(context_counts.verifies.load(SeqCst), 5);
     assert_eq!(l3_counts.sends.load(SeqCst), 2);
-    assert_eq!(l3_counts.interface_checks.load(SeqCst), 2);
+    assert_eq!(l3_counts.interface_checks.load(SeqCst), 3);
 
     // Invalidating L2 slot does not disturb L3 slot.
     l2_counts.generation.store(1, SeqCst);
@@ -434,6 +429,31 @@ fn post_open_interface_change_drops_resource_without_transmitting() {
     assert_eq!(counts.sends.load(SeqCst), 1);
     drop(session);
     assert_eq!(counts.drops.load(SeqCst), 2);
+}
+
+#[test]
+fn cached_handle_revalidates_interface_identity_before_sending() {
+    let counts = Arc::new(Counts::default());
+    let session = layer2_session(&counts);
+    let decision = decision();
+    let bytes = Bytes::from_static(b"packet");
+    let outbound = Outbound::try_new(&bytes, route(&decision, Mode::Layer2)).unwrap();
+
+    session
+        .send(outbound)
+        .unwrap()
+        .validate_exact(&bytes)
+        .unwrap();
+    assert_eq!(counts.opens.load(SeqCst), 1);
+    assert_eq!(counts.sends.load(SeqCst), 1);
+    assert_eq!(counts.interface_checks.load(SeqCst), 2);
+
+    counts.bad_interface.store(true, SeqCst);
+    assert!(session.send(outbound).is_err());
+    assert_eq!(counts.opens.load(SeqCst), 1);
+    assert_eq!(counts.sends.load(SeqCst), 1);
+    assert_eq!(counts.fallbacks.load(SeqCst), 0);
+    assert_eq!(counts.interface_checks.load(SeqCst), 3);
 }
 
 #[test]

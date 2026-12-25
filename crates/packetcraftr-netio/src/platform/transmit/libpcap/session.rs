@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_state_sends_skip_interface_verification_while_open_and_mismatch_verify() {
+    fn steady_state_sends_revalidate_interface_identity_before_sending() {
         let counts = Arc::new(Counts::default());
         let root = thread_root();
         let session = Unified::new(
@@ -301,7 +301,7 @@ mod tests {
         }
         assert_eq!(counts.opens.load(SeqCst), 1);
         assert_eq!(counts.sends.load(SeqCst), 8);
-        assert_eq!(counts.interface_checks.load(SeqCst), 2);
+        assert_eq!(counts.interface_checks.load(SeqCst), 9);
 
         session
             .send(outbound(&bytes, &other))
@@ -309,12 +309,17 @@ mod tests {
             .validate_exact(&bytes)
             .unwrap();
         assert_eq!(counts.fallbacks.load(SeqCst), 1);
-        assert_eq!(counts.interface_checks.load(SeqCst), 3);
+        assert_eq!(counts.interface_checks.load(SeqCst), 10);
 
         counts.bad_interface.store(true, SeqCst);
+        assert!(session.send(outbound(&bytes, &first)).is_err());
+        assert_eq!(counts.sends.load(SeqCst), 8);
+        assert_eq!(counts.fallbacks.load(SeqCst), 1);
+        assert_eq!(counts.interface_checks.load(SeqCst), 11);
+
         assert!(session.send(outbound(&bytes, &other)).is_err());
         assert_eq!(counts.fallbacks.load(SeqCst), 1);
-        assert_eq!(counts.interface_checks.load(SeqCst), 4);
+        assert_eq!(counts.interface_checks.load(SeqCst), 12);
     }
 
     #[test]

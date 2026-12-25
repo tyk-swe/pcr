@@ -333,7 +333,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
-        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 9);
         let frames = counts.frames.lock().unwrap().clone();
         assert_eq!(frames.len(), 8);
         assert!(frames.iter().all(|frame| frame == &bytes));
@@ -347,7 +347,7 @@ mod tests {
             .validate_exact(&changed)
             .unwrap();
         assert_eq!(counts.frames.lock().unwrap().last(), Some(&changed));
-        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 10);
 
         let other_destination = IpAddr::V6("::2".parse().unwrap());
         assert!(matches!(
@@ -356,14 +356,14 @@ mod tests {
         ));
         session.send(outbound(&bytes, &route, destination)).unwrap();
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
-        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 11);
 
         let (v4_bytes, v4_destination) = ipv4();
         let v4_route = decision(LOOPBACK_IFINDEX, v4_destination);
         session
             .send(outbound(&v4_bytes, &v4_route, v4_destination))
             .unwrap();
-        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 3);
+        assert_eq!(counts.interface_checks.load(Ordering::SeqCst), 12);
         let other_route = decision(LOOPBACK_IFINDEX + 1, destination);
         session
             .send(outbound(&bytes, &other_route, destination))
@@ -401,6 +401,7 @@ mod tests {
         ));
         counts.bad_credentials.store(false, Ordering::SeqCst);
         counts.bad_interface.store(true, Ordering::SeqCst);
+        assert!(session.send(outbound(&bytes, &route, destination)).is_err());
         let (v6_bytes, v6_destination) = ipv6();
         let v6_route = decision(LOOPBACK_IFINDEX, v6_destination);
         assert!(

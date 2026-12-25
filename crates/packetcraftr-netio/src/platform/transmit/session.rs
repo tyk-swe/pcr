@@ -98,14 +98,13 @@ impl<K: Eq, R> Slot<K, R> {
         let Preparation::Reusable { key, packet } = backend.prepare(outbound)? else {
             return fallback.send(outbound);
         };
+        backend.verify_interface(&key)?;
         let cached = match &mut self.cached {
             Some(cached) if cached.key != key => {
-                backend.verify_interface(&key)?;
                 return fallback.send(outbound);
             }
             Some(cached) => cached,
             empty @ None => {
-                backend.verify_interface(&key)?;
                 let Some(resource) = backend.open(&packet)? else {
                     return fallback.send(outbound);
                 };

@@ -41,6 +41,14 @@ impl Collector {
             }
         }
     }
+    fn remove_reset_candidate(&mut self, id: u64) -> Option<Candidate> {
+        let candidate = self.reset_candidates.remove(&id)?;
+        self.reset_candidate_expiry
+            .remove(&(candidate.timestamp, id));
+        self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
+        self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
+        Some(candidate)
+    }
     pub(super) fn queue_reset(&mut self, input: &Datagram<'_>, bytes: &[u8], counted: bool) {
         let Some((prefix, token)) = bytes.split_last_chunk::<16>() else {
             return;
@@ -83,6 +91,7 @@ impl Collector {
                 counted,
             },
         );
+        self.reset_candidate_expiry.insert((input.timestamp, id));
         self.reset_candidate_tokens
             .entry((scope_id, *token))
             .or_default()
@@ -90,27 +99,32 @@ impl Collector {
         self.reset_memory = self.reset_memory.saturating_add(size);
     }
     pub(super) fn drop_reset(&mut self) -> bool {
-        let Some((id, candidate)) = self.reset_candidates.pop_first() else {
+        let Some(&id) = self.reset_candidates.keys().next() else {
             return false;
         };
-        self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
-        self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
+        self.remove_reset_candidate(id);
         self.summary.buffer_limit_hits += 1;
         true
     }
     pub(super) fn expire_resets(&mut self, now: SystemTime) {
-        while let Some((_, candidate)) = self.reset_candidates.first_key_value() {
+        while let Some(&(timestamp, id)) = self.reset_candidate_expiry.first() {
             if now
-                .duration_since(candidate.timestamp)
+                .duration_since(timestamp)
                 .is_ok_and(|age| age >= self.limits.idle_expiry)
             {
-                if let Some((id, candidate)) = self.reset_candidates.pop_first() {
-                    self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
-                    self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
-                }
+                self.remove_reset_candidate(id);
             } else {
                 break;
             }
+        }
+    }
+    pub(super) fn replay_cleared_resets(&mut self, owners: BTreeSet<u64>) {
+        for owner in owners {
+            let Some(mut state) = self.states.remove(&owner) else {
+                continue;
+            };
+            self.replay_resets(&mut state);
+            self.store(owner, state);
         }
     }
     pub(super) fn replay_resets(&mut self, state: &mut State) {
@@ -138,11 +152,9 @@ impl Collector {
             }
         }
         for id in matched_ids {
-            let Some(candidate) = self.reset_candidates.remove(&id) else {
+            let Some(candidate) = self.remove_reset_candidate(id) else {
                 continue;
             };
-            self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
-            self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
             state.record_sources(&candidate.input(), &self.limits);
             state.report.metrics.packets += 1;
             state.report.stateless_reset = true;

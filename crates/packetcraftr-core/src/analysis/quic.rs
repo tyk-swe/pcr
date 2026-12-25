@@ -115,6 +115,7 @@ pub struct Collector {
     memory: usize,
     next_reset_id: u64,
     reset_candidates: BTreeMap<u64, reset::Candidate>,
+    reset_candidate_expiry: BTreeSet<(SystemTime, u64)>,
     reset_candidate_tokens: ResetIndex,
     reset_memory: usize,
     next_connection: u64,
@@ -144,6 +145,7 @@ impl Collector {
             memory: 0,
             next_reset_id: 0,
             reset_candidates: BTreeMap::new(),
+            reset_candidate_expiry: BTreeSet::new(),
             reset_candidate_tokens: BTreeMap::new(),
             reset_memory: 0,
             next_connection: 0,
@@ -597,6 +599,7 @@ impl Collector {
             }
             state.indexed_paths = state.report.paths.len();
         }
+        let mut cleared = BTreeSet::new();
         if state.reset_index_dirty {
             let tokens: BTreeSet<_> = state
                 .cids
@@ -605,7 +608,9 @@ impl Collector {
                 .filter_map(|cid| cid.token)
                 .collect();
             for token in state.indexed_tokens.difference(&tokens) {
-                self.unindex_reset(scope, *token, index);
+                if let Some(owner) = self.unindex_reset(scope, *token, index) {
+                    cleared.insert(owner);
+                }
             }
             for token in tokens.difference(&state.indexed_tokens) {
                 self.resets
@@ -630,16 +635,23 @@ impl Collector {
             .saturating_add(charge);
         state.charged_memory = charge;
         self.states.insert(index, state);
+        self.replay_cleared_resets(cleared);
     }
 
-    fn unindex_reset(&mut self, scope: u32, token: [u8; 16], index: u64) {
+    fn unindex_reset(&mut self, scope: u32, token: [u8; 16], index: u64) -> Option<u64> {
         let key = (scope, token);
-        if let Some(entries) = self.resets.get_mut(&key) {
-            entries.remove(&index);
-            if entries.is_empty() {
-                self.resets.remove(&key);
-            }
+        let entries = self.resets.get_mut(&key)?;
+        if !entries.remove(&index) {
+            return None;
         }
+        if entries.is_empty() {
+            self.resets.remove(&key);
+            return None;
+        }
+        if entries.len() == 1 && self.reset_candidate_tokens.contains_key(&key) {
+            return entries.first().copied();
+        }
+        None
     }
 
     fn take(&mut self, index: u64) -> Option<State> {
@@ -666,11 +678,15 @@ impl Collector {
                 }
             }
         }
+        let mut cleared = BTreeSet::new();
         for &token in &state.indexed_tokens {
-            self.unindex_reset(scope, token, index);
+            if let Some(owner) = self.unindex_reset(scope, token, index) {
+                cleared.insert(owner);
+            }
         }
         self.lru.remove(&(state.last_time, index));
         self.memory = self.memory.saturating_sub(state.charged_memory);
+        self.replay_cleared_resets(cleared);
         Some(state)
     }
     fn expire_without_datagram(&mut self, now: SystemTime) -> Vec<Event> {

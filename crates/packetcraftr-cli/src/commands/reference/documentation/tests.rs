@@ -5,7 +5,6 @@ use clap::CommandFactory;
 
 use super::*;
 use crate::app::cli::Cli;
-use crate::commands::Generate;
 use crate::output::contract::{Command, Format};
 use crate::output::stream::StreamEncoder;
 use packetcraftr_core::budget::Cancellation;
@@ -35,6 +34,8 @@ fn files(directory: &Path) -> Result<Rendered, CliError> {
 #[test]
 fn new_documentation_uses_normal_creation_permissions() {
     use std::os::unix::fs::PermissionsExt;
+
+    use crate::commands::Generate;
 
     let temporary = tempfile::tempdir().unwrap();
     let reference = temporary.path().join("ordinary-file");

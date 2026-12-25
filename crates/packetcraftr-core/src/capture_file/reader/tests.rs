@@ -1070,3 +1070,27 @@ fn next_record_flooring_floors_subnanosecond_timestamps_and_preserves_options() 
     );
     assert!(flooring.next_record_flooring().unwrap().is_none());
 }
+
+#[test]
+fn next_initial_metadata_record_rejects_section_header_before_finite_boundary() {
+    let shb = |section_len: i64| {
+        let mut block = Vec::with_capacity(28);
+        block.extend_from_slice(&0x0a0d_0d0a_u32.to_le_bytes());
+        block.extend_from_slice(&28_u32.to_le_bytes());
+        block.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        block.extend_from_slice(&1_u16.to_le_bytes());
+        block.extend_from_slice(&0_u16.to_le_bytes());
+        block.extend_from_slice(&section_len.to_le_bytes());
+        block.extend_from_slice(&28_u32.to_le_bytes());
+        block
+    };
+
+    let mut bytes = shb(64);
+    bytes.extend_from_slice(&shb(-1));
+
+    let mut reader = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::SectionHeaderBeforeBoundary { remaining: 64 })
+    ));
+}

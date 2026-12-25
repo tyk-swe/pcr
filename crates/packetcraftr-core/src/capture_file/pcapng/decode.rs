@@ -209,6 +209,9 @@ pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>
         return Ok(None);
     };
     if raw_header[..4] == PCAPNG_SECTION_HEADER {
+        if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
+            return Err(Error::SectionHeaderBeforeBoundary { remaining });
+        }
         return Ok(None);
     }
     let block_type = crate::capture_file::wire::decode_u32(state.endianness, &raw_header[..4])?;

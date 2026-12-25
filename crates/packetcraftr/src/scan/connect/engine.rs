@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use packetcraftr_core::budget::Deadline;
+use packetcraftr_core::budget::{Deadline, POLL_INTERVAL};
 use packetcraftr_netio::tcp::{self, Provider};
 
 use super::super::adaptive::Ceilings;
@@ -194,6 +194,7 @@ where
     let mut next = 0usize;
     while next < stage.count || !active.is_empty() {
         enforce_deadline::<Error>(connector.deadline)?;
+        let observed = connector.budget.epoch();
         let mut admission_held = false;
         while next < stage.count && active.len() < effective && clock.now() >= progress.next_start {
             let Some(admitted) = connector.admit_next(stage, next)? else {
@@ -220,19 +221,42 @@ where
             emit(probe, connector.deadline)?;
         }
         if next < stage.count || !active.is_empty() {
-            let mut wait = Duration::from_millis(1);
+            let now = clock.now();
+            let sequence = stage.first_sequence + next as u64;
+            let remaining = connector
+                .deadline
+                .remaining()
+                .map_err(|error| duration_limit(sequence, error))?;
+            let mut wait = remaining;
             if next < stage.count && active.len() < effective && !admission_held {
-                wait = wait.min(progress.next_start.saturating_duration_since(clock.now()));
+                wait = wait.min(progress.next_start.saturating_duration_since(now));
             }
-            if !wait.is_zero() {
-                connector.deadline.start_accounting(Duration::ZERO)?;
-                clock
-                    .sleep(wait, connector.deadline)
-                    .map_err(|source| Error::Clock {
-                        sequence: stage.first_sequence + next as u64,
-                        source: Box::new(source),
-                    })?;
+            for entry in &active {
+                wait = wait.min((entry.started + entry.timeout).saturating_duration_since(now));
             }
+            if admission_held {
+                wait = wait.min(POLL_INTERVAL);
+            }
+            if wait.is_zero() && remaining.is_zero() {
+                connector
+                    .deadline
+                    .bounded_timeout(Duration::MAX)
+                    .map_err(|error| duration_limit(sequence, error))?;
+            }
+            let mode = wait_mode(
+                !active.is_empty(),
+                admission_held,
+                connector.budget,
+                observed,
+            );
+            wait_for_progress(
+                connector.budget,
+                clock,
+                connector.deadline,
+                wait,
+                mode,
+                sequence,
+            )?;
         }
     }
     Ok(())
@@ -271,6 +295,7 @@ where
     let mut active: Vec<Active<Q::Stream>> = Vec::new();
     loop {
         enforce_deadline::<Error>(deadline)?;
+        let observed = budget.epoch();
         let mut index = 0;
         let mut settled = Vec::new();
         while index < active.len() {
@@ -310,7 +335,7 @@ where
             .saturating_sub(active.len());
         let wave = controller.select(&mut work, now, operation_end, capacity);
         let mut admission_held = false;
-        let mut paced_out = false;
+        let mut paced_until: Option<Instant> = None;
         for mut selection in wave.selections {
             if clock.now() >= selection.host_deadline {
                 controller.mark_incomplete(selection.host);
@@ -323,7 +348,7 @@ where
                 continue;
             }
             if clock.now() < progress.next_start {
-                paced_out = true;
+                paced_until = Some(progress.next_start);
                 break;
             }
             let (endpoint, scope) =
@@ -345,8 +370,8 @@ where
                 );
                 continue;
             }
-            if !controller.host_gap_ready(selection.host, now) {
-                paced_out = true;
+            if let Some(ready_at) = controller.host_gap_ready_at(selection.host, now) {
+                paced_until = Some(ready_at);
                 break;
             }
             let timeout = deadline
@@ -391,25 +416,90 @@ where
         if work.done() && active.is_empty() {
             return Ok(());
         }
-        let mut wait = Duration::from_millis(1);
+        let now = clock.now();
+        let remaining = deadline
+            .remaining()
+            .map_err(|error| duration_limit(stage.first_sequence, error))?;
+        let mut wait = remaining;
         if let Some(ready) = wave.next_ready {
-            wait = wait.min(ready.saturating_duration_since(clock.now()));
+            wait = wait.min(ready.saturating_duration_since(now));
         }
-        if paced_out {
-            wait = wait.min(progress.next_start.saturating_duration_since(clock.now()));
+        if let Some(ready) = paced_until {
+            wait = wait.min(ready.saturating_duration_since(now));
         }
         for entry in &active {
-            wait = wait.min((entry.started + entry.timeout).saturating_duration_since(clock.now()));
+            wait = wait.min((entry.started + entry.timeout).saturating_duration_since(now));
         }
-        if admission_held && active.is_empty() && !wave.done {
-            wait = wait.max(Duration::from_millis(1));
+        if admission_held && !wave.done {
+            wait = if wait.is_zero() {
+                remaining.min(POLL_INTERVAL)
+            } else {
+                wait.min(POLL_INTERVAL)
+            };
         }
-        if !wait.is_zero() {
-            deadline.start_accounting(Duration::ZERO)?;
-            clock.sleep(wait, deadline).map_err(|source| Error::Clock {
-                sequence: stage.first_sequence,
-                source: Box::new(source),
-            })?;
+        if wait.is_zero() && remaining.is_zero() {
+            deadline
+                .bounded_timeout(Duration::MAX)
+                .map_err(|error| duration_limit(stage.first_sequence, error))?;
         }
+        let mode = wait_mode(!active.is_empty(), admission_held, budget, observed);
+        wait_for_progress(budget, clock, deadline, wait, mode, stage.first_sequence)?;
     }
 }
+
+#[derive(Clone, Copy)]
+enum WaitMode {
+    Budget(u64),
+    Contended,
+    Pacing,
+}
+
+fn wait_mode(
+    has_active: bool,
+    admission_held: bool,
+    budget: &tcp::ConnectBudget,
+    observed: u64,
+) -> WaitMode {
+    if admission_held && budget.has_capacity() {
+        WaitMode::Contended
+    } else if has_active || admission_held {
+        WaitMode::Budget(observed)
+    } else {
+        WaitMode::Pacing
+    }
+}
+
+fn wait_for_progress<C: Clock>(
+    budget: &tcp::ConnectBudget,
+    clock: &C,
+    deadline: &mut Deadline,
+    wait: Duration,
+    mode: WaitMode,
+    sequence: u64,
+) -> Result<(), Error> {
+    if wait.is_zero() {
+        return Ok(());
+    }
+    deadline.start_accounting(Duration::ZERO)?;
+    match (clock.is_realtime(), mode) {
+        (true, WaitMode::Budget(observed)) => {
+            budget.wait_change(observed, wait, deadline);
+            Ok(())
+        }
+        (true, WaitMode::Contended | WaitMode::Pacing) | (false, WaitMode::Pacing) => {
+            clock.sleep(wait, deadline).map_err(|source| Error::Clock {
+                sequence,
+                source: Box::new(source),
+            })
+        }
+        (false, WaitMode::Budget(_) | WaitMode::Contended) => clock
+            .sleep(wait.min(Duration::from_millis(1)), deadline)
+            .map_err(|source| Error::Clock {
+                sequence,
+                source: Box::new(source),
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests;

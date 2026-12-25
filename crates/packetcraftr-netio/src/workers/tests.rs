@@ -396,3 +396,140 @@ fn cancelled_lookup_panic_cleanup_retains_allocation() {
         std::thread::yield_now();
     }
 }
+
+struct DummyStream(std::net::SocketAddr);
+impl std::io::Read for DummyStream {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+impl std::io::Write for DummyStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl crate::tcp::Stream for DummyStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok(self.0)
+    }
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok("127.0.0.1:40000".parse().unwrap())
+    }
+    fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn set_write_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct GatedConnect {
+    entered: mpsc::Sender<()>,
+    release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl crate::tcp::Provider for GatedConnect {
+    type Stream = DummyStream;
+
+    fn connect(
+        &self,
+        endpoint: std::net::SocketAddr,
+        _: &Deadline,
+    ) -> Result<Self::Stream, crate::tcp::Error> {
+        let _ = self.entered.send(());
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        Ok(DummyStream(endpoint))
+    }
+}
+
+#[test]
+fn connect_budget_wait_change_wakes_on_publish_and_lease_drop() {
+    let pool = Arc::new(Pool::new(2));
+    let budget = Arc::new(crate::tcp::ConnectBudget::new(1));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let provider = Arc::new(GatedConnect {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let deadline = Deadline::new(Duration::from_secs(5));
+    let observed = budget.epoch();
+    let mut pending = budget
+        .start_on(&pool, provider, "127.0.0.1:80".parse().unwrap(), &deadline)
+        .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let waiter_budget = Arc::clone(&budget);
+    let waiter_deadline = deadline.clone();
+    let waiter = std::thread::spawn(move || {
+        waiter_budget.wait_change(observed, Duration::from_secs(5), &waiter_deadline)
+    });
+    std::thread::sleep(Duration::from_millis(10));
+    let release_at = std::time::Instant::now();
+    release_tx.send(()).unwrap();
+    assert!(waiter.join().unwrap());
+    assert!(release_at.elapsed() < Duration::from_millis(500));
+
+    let outcome = pending
+        .poll()
+        .unwrap()
+        .expect("outcome visible after notify");
+    let stream = outcome.result.unwrap();
+    assert_eq!(budget.active(), 1);
+    let after_publish = budget.epoch();
+    drop(stream);
+    assert_eq!(budget.active(), 0);
+    assert!(budget.wait_change(after_publish, Duration::ZERO, &deadline));
+}
+
+#[test]
+fn connect_budget_wait_change_interrupts_on_cancellation_and_expiry() {
+    let budget = Arc::new(crate::tcp::ConnectBudget::new(1));
+    let observed = budget.epoch();
+    let cancellation = packetcraftr_core::budget::Cancellation::default();
+    let deadline =
+        Deadline::new(Duration::from_secs(30)).with_cancellation(Some(cancellation.clone()));
+    let waiter_budget = Arc::clone(&budget);
+    let waiter_deadline = deadline.clone();
+    let started = std::time::Instant::now();
+    let waiter = std::thread::spawn(move || {
+        waiter_budget.wait_change(observed, Duration::from_secs(30), &waiter_deadline)
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    cancellation.cancel();
+    assert!(!waiter.join().unwrap());
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    let short_deadline = Deadline::new(Duration::from_millis(30));
+    let expiry_start = std::time::Instant::now();
+    assert!(!budget.wait_change(observed, Duration::from_secs(5), &short_deadline));
+    assert!(expiry_start.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn connect_budget_rollback_notifies_waiters_when_pool_rejects_admission() {
+    let pool = Arc::new(Pool::new(2));
+    let budget = Arc::new(crate::tcp::ConnectBudget::new(1));
+    let deadline = Deadline::new(Duration::from_secs(5));
+    let held = pool.admit_connect().unwrap();
+    let observed = budget.epoch();
+    let result = budget.start_on(
+        &pool,
+        Arc::new(NeverConnect),
+        "127.0.0.1:80".parse().unwrap(),
+        &deadline,
+    );
+    assert!(matches!(result, Err(crate::tcp::Error::Capacity { .. })));
+    assert_eq!(budget.active(), 0);
+    assert!(budget.has_capacity());
+    assert!(
+        budget.wait_change(observed, Duration::ZERO, &deadline),
+        "rolling back a budget lease after pool rejection must advance the epoch"
+    );
+    drop(held);
+}

@@ -10,9 +10,10 @@ use packetcraftr_core::clock::{Clock, SystemClock};
 use std::{
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -84,6 +85,17 @@ pub struct ConnectBudget {
 struct BudgetState {
     capacity: usize,
     active: AtomicUsize,
+    epoch: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl BudgetState {
+    fn notify(&self) {
+        let mut epoch = workers::lock(&self.epoch);
+        *epoch = epoch.wrapping_add(1);
+        drop(epoch);
+        self.changed.notify_all();
+    }
 }
 
 pub(crate) struct Lease {
@@ -93,6 +105,7 @@ pub(crate) struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         self.state.active.fetch_sub(1, Ordering::AcqRel);
+        self.state.notify();
     }
 }
 
@@ -102,12 +115,56 @@ impl ConnectBudget {
             state: Arc::new(BudgetState {
                 capacity,
                 active: AtomicUsize::new(0),
+                epoch: Mutex::new(0),
+                changed: Condvar::new(),
             }),
         }
     }
 
     pub fn capacity(&self) -> usize {
         self.state.capacity
+    }
+
+    pub fn has_capacity(&self) -> bool {
+        self.state.active.load(Ordering::Acquire) < self.state.capacity
+    }
+
+    pub fn epoch(&self) -> u64 {
+        *workers::lock(&self.state.epoch)
+    }
+
+    /// Blocks until the budget epoch advances past `observed`, `max_wait` elapses,
+    /// or `deadline` expires or is cancelled. Returns `true` if the epoch changed.
+    pub fn wait_change(&self, observed: u64, max_wait: Duration, deadline: &Deadline) -> bool {
+        let mut epoch = workers::lock(&self.state.epoch);
+        if *epoch != observed {
+            return true;
+        }
+        if max_wait.is_zero() {
+            return false;
+        }
+        let started = SystemClock.now();
+        loop {
+            if *epoch != observed {
+                return true;
+            }
+            let Ok(deadline_remaining) = deadline.live_remaining() else {
+                return false;
+            };
+            let wait_remaining = max_wait.saturating_sub(started.elapsed());
+            if wait_remaining.is_zero() {
+                return false;
+            }
+            let slice = wait_remaining
+                .min(deadline_remaining)
+                .min(crate::deadline::POLL_INTERVAL);
+            let (guard, _) = self
+                .state
+                .changed
+                .wait_timeout(epoch, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            epoch = guard;
+        }
     }
 
     #[cfg(test)]
@@ -190,11 +247,15 @@ where
     let permit = pool.admit_connect().map_err(|exhausted| Error::Capacity {
         limit: exhausted.capacity,
     })?;
+    let on_publish: Option<Box<dyn Fn() + Send + Sync>> = lease.as_ref().map(|lease| {
+        let state = Arc::clone(&lease.state);
+        Box::new(move || state.notify()) as Box<dyn Fn() + Send + Sync>
+    });
     let cancel = Arc::new(Mutex::new(CancelState::default()));
     let cancelled = Arc::clone(&cancel);
     let dispatch_control = deadline.clone();
     let task = permit
-        .spawn_with_control(&dispatch_control, move |slot| {
+        .spawn_with_control_and_notify(&dispatch_control, on_publish, move |slot| {
             let lease_guard = lease.map(Arc::new);
             let connection_lease = lease_guard.clone();
             let outcome = workers::unwind_after_cleanup(|| {

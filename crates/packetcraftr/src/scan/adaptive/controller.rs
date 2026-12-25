@@ -509,11 +509,14 @@ impl Controller {
         self.peak_window = self.peak_window.max(active);
     }
 
+    #[cfg(test)]
     pub(in crate::scan) fn host_gap_ready(&self, host: usize, now: Instant) -> bool {
-        match self.hosts[host].last_send {
-            Some(last) => last + self.hosts[host].min_gap <= now,
-            None => true,
-        }
+        self.host_gap_ready_at(host, now).is_none()
+    }
+
+    pub(in crate::scan) fn host_gap_ready_at(&self, host: usize, now: Instant) -> Option<Instant> {
+        let ready = self.hosts[host].last_send? + self.hosts[host].min_gap;
+        (ready > now).then_some(ready)
     }
 
     pub(in crate::scan) fn finish(self, ceilings: Ceilings) -> Scheduling {

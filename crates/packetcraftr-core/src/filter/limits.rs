@@ -13,10 +13,11 @@ pub const MAX_REGEX_NESTING: u32 = 64;
 /// Ceilings on one display filter, applied while compiling it.
 ///
 /// Every value is honored as given. `max_regex_size` is the compiled heap
-/// budget shared by every regex in the filter. `max_nesting`, `max_terms`,
-/// `max_set_members`, `max_regex_size`, and `max_regex_nesting` also have
-/// stable maxima, which [`validate`](Self::validate) enforces; `max_bytes`
-/// has none.
+/// budget shared by every regex in the filter, and each thread that evaluates
+/// the filter also keeps a regex search cache that grows with that compiled
+/// size. `max_nesting`, `max_terms`, `max_set_members`, `max_regex_size`, and
+/// `max_regex_nesting` also have stable maxima, which
+/// [`validate`](Self::validate) enforces; `max_bytes` has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_bytes: usize,

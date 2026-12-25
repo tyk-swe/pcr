@@ -100,21 +100,12 @@ impl BudgetState {
 
 pub(crate) struct Lease {
     state: Arc<BudgetState>,
-    notify_on_drop: bool,
-}
-
-impl Lease {
-    fn rollback(mut self) {
-        self.notify_on_drop = false;
-    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         self.state.active.fetch_sub(1, Ordering::AcqRel);
-        if self.notify_on_drop {
-            self.state.notify();
-        }
+        self.state.notify();
     }
 }
 
@@ -132,6 +123,10 @@ impl ConnectBudget {
 
     pub fn capacity(&self) -> usize {
         self.state.capacity
+    }
+
+    pub fn has_capacity(&self) -> bool {
+        self.state.active.load(Ordering::Acquire) < self.state.capacity
     }
 
     pub fn epoch(&self) -> u64 {
@@ -188,7 +183,6 @@ impl ConnectBudget {
             })?;
         Ok(Lease {
             state: Arc::clone(&self.state),
-            notify_on_drop: true,
         })
     }
 
@@ -244,34 +238,15 @@ where
     P: Provider + 'static,
     P::Stream: 'static,
 {
-    let deadline = match caller.detach() {
-        Ok(deadline) => deadline,
-        Err(interrupted) => {
-            if let Some(lease) = lease {
-                lease.rollback();
-            }
-            return Err(Error::interrupted(interrupted));
-        }
-    };
+    let deadline = caller.detach().map_err(Error::interrupted)?;
     if deadline.limit() > crate::deadline::MAX_WAIT {
-        if let Some(lease) = lease {
-            lease.rollback();
-        }
         return Err(Error::Timeout);
     }
     let started = SystemClock.now();
     let started_at = SystemClock.wall_now();
-    let permit = match pool.admit_connect() {
-        Ok(permit) => permit,
-        Err(exhausted) => {
-            if let Some(lease) = lease {
-                lease.rollback();
-            }
-            return Err(Error::Capacity {
-                limit: exhausted.capacity,
-            });
-        }
-    };
+    let permit = pool.admit_connect().map_err(|exhausted| Error::Capacity {
+        limit: exhausted.capacity,
+    })?;
     let on_publish: Option<Box<dyn Fn() + Send + Sync>> = lease.as_ref().map(|lease| {
         let state = Arc::clone(&lease.state);
         Box::new(move || state.notify()) as Box<dyn Fn() + Send + Sync>

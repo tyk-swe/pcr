@@ -234,7 +234,7 @@ where
             for entry in &active {
                 wait = wait.min((entry.started + entry.timeout).saturating_duration_since(now));
             }
-            if admission_held && active.is_empty() {
+            if admission_held {
                 wait = wait.min(POLL_INTERVAL);
             }
             if wait.is_zero() && remaining.is_zero() {
@@ -243,13 +243,18 @@ where
                     .bounded_timeout(Duration::MAX)
                     .map_err(|error| duration_limit(sequence, error))?;
             }
+            let mode = wait_mode(
+                !active.is_empty(),
+                admission_held,
+                connector.budget,
+                observed,
+            );
             wait_for_progress(
                 connector.budget,
                 clock,
                 connector.deadline,
-                observed,
                 wait,
-                !active.is_empty() || admission_held,
+                mode,
                 sequence,
             )?;
         }
@@ -425,7 +430,7 @@ where
         for entry in &active {
             wait = wait.min((entry.started + entry.timeout).saturating_duration_since(now));
         }
-        if admission_held && active.is_empty() && !wave.done {
+        if admission_held && !wave.done {
             wait = if wait.is_zero() {
                 remaining.min(POLL_INTERVAL)
             } else {
@@ -437,15 +442,30 @@ where
                 .bounded_timeout(Duration::MAX)
                 .map_err(|error| duration_limit(stage.first_sequence, error))?;
         }
-        wait_for_progress(
-            budget,
-            clock,
-            deadline,
-            observed,
-            wait,
-            !active.is_empty() || admission_held,
-            stage.first_sequence,
-        )?;
+        let mode = wait_mode(!active.is_empty(), admission_held, budget, observed);
+        wait_for_progress(budget, clock, deadline, wait, mode, stage.first_sequence)?;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WaitMode {
+    Budget(u64),
+    Contended,
+    Pacing,
+}
+
+fn wait_mode(
+    has_active: bool,
+    admission_held: bool,
+    budget: &tcp::ConnectBudget,
+    observed: u64,
+) -> WaitMode {
+    if admission_held && budget.has_capacity() {
+        WaitMode::Contended
+    } else if has_active || admission_held {
+        WaitMode::Budget(observed)
+    } else {
+        WaitMode::Pacing
     }
 }
 
@@ -453,30 +473,32 @@ fn wait_for_progress<C: Clock>(
     budget: &tcp::ConnectBudget,
     clock: &C,
     deadline: &mut Deadline,
-    observed: u64,
     wait: Duration,
-    wait_on_budget: bool,
+    mode: WaitMode,
     sequence: u64,
 ) -> Result<(), Error> {
     if wait.is_zero() {
         return Ok(());
     }
     deadline.start_accounting(Duration::ZERO)?;
-    if wait_on_budget && clock.is_realtime() {
-        budget.wait_change(observed, wait, deadline);
-        return Ok(());
+    match (clock.is_realtime(), mode) {
+        (true, WaitMode::Budget(observed)) => {
+            budget.wait_change(observed, wait, deadline);
+            Ok(())
+        }
+        (true, WaitMode::Contended | WaitMode::Pacing) | (false, WaitMode::Pacing) => {
+            clock.sleep(wait, deadline).map_err(|source| Error::Clock {
+                sequence,
+                source: Box::new(source),
+            })
+        }
+        (false, WaitMode::Budget(_) | WaitMode::Contended) => clock
+            .sleep(wait.min(Duration::from_millis(1)), deadline)
+            .map_err(|source| Error::Clock {
+                sequence,
+                source: Box::new(source),
+            }),
     }
-    let sleep_for = if wait_on_budget {
-        wait.min(Duration::from_millis(1))
-    } else {
-        wait
-    };
-    clock
-        .sleep(sleep_for, deadline)
-        .map_err(|source| Error::Clock {
-            sequence,
-            source: Box::new(source),
-        })
 }
 
 #[cfg(test)]

@@ -510,3 +510,26 @@ fn connect_budget_wait_change_interrupts_on_cancellation_and_expiry() {
     assert!(!budget.wait_change(observed, Duration::from_secs(5), &short_deadline));
     assert!(expiry_start.elapsed() < Duration::from_millis(500));
 }
+
+#[test]
+fn connect_budget_rollback_notifies_waiters_when_pool_rejects_admission() {
+    let pool = Arc::new(Pool::new(2));
+    let budget = Arc::new(crate::tcp::ConnectBudget::new(1));
+    let deadline = Deadline::new(Duration::from_secs(5));
+    let held = pool.admit_connect().unwrap();
+    let observed = budget.epoch();
+    let result = budget.start_on(
+        &pool,
+        Arc::new(NeverConnect),
+        "127.0.0.1:80".parse().unwrap(),
+        &deadline,
+    );
+    assert!(matches!(result, Err(crate::tcp::Error::Capacity { .. })));
+    assert_eq!(budget.active(), 0);
+    assert!(budget.has_capacity());
+    assert!(
+        budget.wait_change(observed, Duration::ZERO, &deadline),
+        "rolling back a budget lease after pool rejection must advance the epoch"
+    );
+    drop(held);
+}

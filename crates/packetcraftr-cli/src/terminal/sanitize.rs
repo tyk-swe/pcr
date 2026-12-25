@@ -11,11 +11,23 @@ pub(crate) fn escaped(value: &str) -> String {
 }
 
 pub(crate) fn terminal_safe(value: &str) -> String {
-    sanitized(value, Newlines::Escaped)
+    let mut safe = String::with_capacity(value.len());
+    push_terminal_safe(&mut safe, value);
+    safe
+}
+
+pub(crate) fn push_terminal_safe(out: &mut String, value: &str) {
+    if value.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+        out.push_str(value);
+        return;
+    }
+    push_sanitized(out, value, Newlines::Escaped);
 }
 
 fn terminal_safe_document(value: &str) -> String {
-    sanitized(value, Newlines::Kept)
+    let mut safe = String::with_capacity(value.len());
+    push_sanitized(&mut safe, value, Newlines::Kept);
+    safe
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,9 +36,8 @@ enum Newlines {
     Kept,
 }
 
-fn sanitized(value: &str, newlines: Newlines) -> String {
+fn push_sanitized(safe: &mut String, value: &str, newlines: Newlines) {
     let preserve_newlines = newlines == Newlines::Kept;
-    let mut safe = String::with_capacity(value.len());
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
@@ -55,7 +66,6 @@ fn sanitized(value: &str, newlines: Newlines) -> String {
             character => safe.push(character),
         }
     }
-    safe
 }
 
 #[cfg(test)]

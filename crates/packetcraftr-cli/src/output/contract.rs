@@ -106,6 +106,12 @@ macro_rules! published_commands {
                 }
             }
 
+            pub const fn payload_schema(self) -> &'static str {
+                match self {
+                    $( $( Self::$variant => concat!("packetcraftr.output.", $name, "/v1"), )? )*
+                }
+            }
+
             pub const fn formats(self) -> &'static [Format] {
                 match self {
                     $( $( Self::$variant => &[$(Format::$format),+], )? )*

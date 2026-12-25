@@ -202,7 +202,7 @@ enum OutputPayload<T> {
 pub struct Envelope<T> {
     schema: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    payload_schema: Option<String>,
+    payload_schema: Option<&'static str>,
     command: Option<Command>,
     mode: Mode,
     #[serde(rename = "seq", skip_serializing_if = "Option::is_none")]
@@ -227,7 +227,7 @@ impl<T> Envelope<T> {
         } = published;
         Self {
             schema: OUTPUT_SCHEMA,
-            payload_schema: Some(super::contract::payload_schema(command.as_str())),
+            payload_schema: Some(command.payload_schema()),
             command: Some(command),
             mode: Mode::Aggregate,
             sequence: None,
@@ -248,7 +248,7 @@ impl<T> Envelope<T> {
     ) -> Self {
         Self {
             schema: OUTPUT_SCHEMA,
-            payload_schema: Some(super::contract::payload_schema(command.as_str())),
+            payload_schema: Some(command.payload_schema()),
             command: Some(command),
             mode: Mode::Stream,
             sequence: Some(sequence),

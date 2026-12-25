@@ -538,3 +538,111 @@ fn stalled_consumer_still_fails_within_the_write_timeout_when_batching() {
     *release.0.lock().unwrap() = true;
     release.1.notify_all();
 }
+
+#[derive(Serialize)]
+struct SizedData {
+    payload: String,
+}
+
+impl StreamRecord for SizedData {
+    fn event_name(&self) -> &'static str {
+        "message"
+    }
+}
+
+#[test]
+fn batched_flushes_keep_pending_buffer_warm_and_cap_oversized_buffers() {
+    let runtime = Runtime::new(1).unwrap();
+    let writer = CountingWriter::default();
+    let stream = bounded_stream(&runtime, writer.clone());
+    stream.observe_input(true);
+
+    let chunk = "a".repeat(32 * 1024);
+    for _ in 0..8 {
+        stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: chunk.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    let flushes_after_warmup = writer.writes.load(Ordering::Relaxed);
+    assert!(flushes_after_warmup >= 2);
+    let warm_capacity = stream.output.lock().unwrap().pending.capacity();
+    assert!(warm_capacity >= NDJSON_BATCH_BYTES);
+    assert!(warm_capacity <= MAX_RECYCLED_BUFFER_BYTES);
+
+    for _ in 0..8 {
+        stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: chunk.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    assert!(writer.writes.load(Ordering::Relaxed) > flushes_after_warmup);
+    let retained_capacity = stream.output.lock().unwrap().pending.capacity();
+    assert!(retained_capacity >= NDJSON_BATCH_BYTES);
+    assert!(retained_capacity <= MAX_RECYCLED_BUFFER_BYTES);
+
+    stream
+        .emit_published(Published::new(
+            SizedData {
+                payload: "b".repeat(MAX_RECYCLED_BUFFER_BYTES + 64 * 1024),
+            },
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(stream.output.lock().unwrap().pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+
+    stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+}
+
+#[test]
+fn serialize_line_into_reuses_buffer_and_rolls_back_on_error() {
+    let mut buffer = Vec::with_capacity(1024);
+    let initial_ptr = buffer.as_ptr();
+    let initial_capacity = buffer.capacity();
+
+    for value in 0..5 {
+        serialize_line_into(&mut buffer, &Data { value }, value as u64, 1024, None).unwrap();
+    }
+    assert_eq!(buffer.as_ptr(), initial_ptr);
+    assert_eq!(buffer.capacity(), initial_capacity);
+
+    let accepted_len = buffer.len();
+    let accepted_snapshot = buffer.clone();
+    assert!(matches!(
+        serialize_line_into(
+            &mut buffer,
+            &SizedData {
+                payload: "x".repeat(128),
+            },
+            5,
+            32,
+            None,
+        ),
+        Err(EncodeError::RecordLimit {
+            sequence: 5,
+            limit: 32
+        })
+    ));
+    assert_eq!(buffer.len(), accepted_len);
+    assert_eq!(buffer, accepted_snapshot);
+}
+
+#[test]
+fn command_payload_schema_matches_contract_format() {
+    for &command in Command::ALL {
+        assert_eq!(
+            command.payload_schema(),
+            crate::output::contract::payload_schema(command.as_str())
+        );
+    }
+}

@@ -10,7 +10,7 @@ use packetcraftr_core::capture_file::Reader;
 use packetcraftr_core::filter::{Filter, FrameDecoder};
 use packetcraftr_core::registry::Registry;
 
-use super::rendering::render_record;
+use super::rendering::{SelectedFrame, render_record};
 use super::selection::{Decoding, Selection, account_frame, observation_options};
 use crate::command_options::OfflineCaptureLimits;
 use crate::commands::increment_counter;
@@ -19,13 +19,17 @@ use crate::filtering;
 use crate::invocation::StreamEncoder;
 use crate::output::contract::Format;
 use crate::output::envelope::Published;
-use crate::output::frame::Record;
 use crate::packet_text::FieldTree;
 
 struct StreamDecoding<'a> {
     filter: &'a Filter,
     registry: &'a Arc<Registry>,
     publish_layers: bool,
+}
+
+enum FrameSelection {
+    Skip,
+    Keep(Option<core::decode::DecodedPacket>),
 }
 
 pub(super) fn run(
@@ -69,10 +73,12 @@ pub(super) fn run(
         if !selection.keeps(source_frame, &frame) {
             continue;
         }
-        let Some(record) = convert_frame(frame, source_frame, frame_decoding)? else {
+        let FrameSelection::Keep(decoded) = select_frame(&frame, source_frame, frame_decoding)?
+        else {
             continue;
         };
-        render_record(invocation, record, format, stream, tree.as_deref_mut())?;
+        let selected = SelectedFrame::new(source_frame, frame, decoded.as_ref())?;
+        render_record(invocation, selected, format, stream, tree.as_deref_mut())?;
         frames_matched = increment_counter(frames_matched, "read matched-frame count")?;
     }
     if format == Format::Text && frames_matched == 0 {
@@ -113,20 +119,14 @@ fn run_stream(
             })? {
                 return Ok(());
             }
-            let output_record = if decoding.publish_layers {
-                Record::try_from((record.number, record.decoded.frame.clone(), record.decoded))
-            } else {
-                Record::try_from((record.number, record.decoded.frame.clone()))
-            }
-            .map_err(|error| CliError::classified(error).into_boundary_error())?;
-            render_record(
-                invocation,
-                output_record,
-                format,
-                stream,
-                tree.as_deref_mut(),
+            let selected = SelectedFrame::new(
+                record.number,
+                record.decoded.frame.clone(),
+                decoding.publish_layers.then_some(record.decoded),
             )
             .map_err(CliError::into_boundary_error)?;
+            render_record(invocation, selected, format, stream, tree.as_deref_mut())
+                .map_err(CliError::into_boundary_error)?;
             frames_matched = increment_counter(frames_matched, "read matched-frame count")
                 .map_err(CliError::into_boundary_error)?;
             Ok(())
@@ -149,30 +149,26 @@ fn run_stream(
     Ok(())
 }
 
-fn convert_frame(
-    frame: core::frame::Frame,
+fn select_frame(
+    frame: &core::frame::Frame,
     source_frame: u64,
     decoding: Option<(&FrameDecoder, bool)>,
-) -> Result<Option<Record>, CliError> {
+) -> Result<FrameSelection, CliError> {
     let Some((frames, true)) = decoding else {
         if let Some((frames, false)) = decoding
             && !frames
-                .keep(source_frame, &frame)
+                .keep(source_frame, frame)
                 .map_err(|error| filtering::frame_error(source_frame, error))?
         {
-            return Ok(None);
+            return Ok(FrameSelection::Skip);
         }
-        return Record::try_from((source_frame, frame))
-            .map(Some)
-            .map_err(CliError::classified);
+        return Ok(FrameSelection::Keep(None));
     };
     let Some(decoded) = frames
-        .decode_selected(source_frame, &frame)
+        .decode_selected(source_frame, frame)
         .map_err(|error| filtering::frame_error(source_frame, error))?
     else {
-        return Ok(None);
+        return Ok(FrameSelection::Skip);
     };
-    Record::try_from((source_frame, frame, &decoded))
-        .map(Some)
-        .map_err(CliError::classified)
+    Ok(FrameSelection::Keep(Some(decoded)))
 }

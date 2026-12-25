@@ -12,7 +12,6 @@ mod selection;
 use crate::output::contract::Format;
 
 use std::io;
-use std::sync::Arc;
 
 use packetcraftr_core::error::Classification;
 use packetcraftr_core::error::Kind;
@@ -118,9 +117,7 @@ pub(super) fn run(
         &registry,
         limits.reader_bounds().max_frame_bytes,
     )?;
-    let mut tree = tree
-        .tree
-        .then(|| FieldTree::new(Arc::clone(&registry), tree.max_tree_bytes));
+    let mut tree = tree.tree.then(|| FieldTree::new(tree.max_tree_bytes));
     let mut reader = open_capture(&invocation.control, &invocation.output, &path, limits)?;
     let selection = Selection {
         bounds,

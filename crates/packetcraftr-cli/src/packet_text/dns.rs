@@ -1,13 +1,11 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 
-use packetcraftr_core::protocol::BuiltinProtocol;
+use packetcraftr_core::field;
+use packetcraftr_core::packet::Packet;
 use packetcraftr_core::protocol::application::dns::{Dns, RecordValue};
-
-use packetcraftr_core::{document::Packet, field};
 
 use crate::errors::CliError;
 use crate::terminal::write_stdout_line;
@@ -163,66 +161,68 @@ pub(super) fn render_dns_records(
     invocation: &crate::invocation::Invocation,
     packet: &Packet,
 ) -> Result<(), CliError> {
-    for layer in &packet.layers {
-        if layer.protocol == BuiltinProtocol::Dns.as_str() {
-            render_dns_fields(invocation, &layer.fields)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn render_dns_fields(
-    invocation: &crate::invocation::Invocation,
-    fields: &BTreeMap<String, field::Value>,
-) -> Result<(), CliError> {
-    if let Some(field::Value::List(questions)) = fields.get("questions") {
-        for question in questions {
-            let field::Value::Object(parts) = question else {
-                continue;
-            };
-            if let (Some(name), Some(query_type), Some(class)) =
-                (parts.get("name"), parts.get("type"), parts.get("class"))
-            {
-                render_dns_question(invocation, name, query_type, class)?;
-            }
-        }
-    }
-    for (field, section) in [
-        ("answers", "answer"),
-        ("authorities", "authority"),
-        ("additionals", "additional"),
-    ] {
-        let Some(field::Value::List(records)) = fields.get(field) else {
-            continue;
-        };
-        for record in records {
-            let field::Value::Object(parts) = record else {
-                continue;
-            };
-            if let (Some(owner), Some(type_code), Some(class), Some(ttl), Some(data)) = (
-                parts.get("owner"),
-                parts.get("type"),
-                parts.get("class"),
-                parts.get("ttl"),
-                parts.get("value"),
-            ) {
-                render_dns_record(invocation, section, owner, type_code, class, ttl, data)?;
-            }
-        }
+    for dns in packet.iter_of::<Dns>() {
+        render_dns_message(invocation, dns)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use bytes::Bytes;
+    use packetcraftr_core::budget::Cancellation;
+    use packetcraftr_core::document::Packet as DocumentPacket;
+    use packetcraftr_core::layer::Layer;
+    use packetcraftr_core::protocol::application::dns::{Edns, EdnsOption, Name, Question, Record};
+
     use super::*;
     use crate::invocation::{Invocation, StreamEncoder};
     use crate::output::contract::Format;
-    use bytes::Bytes;
-    use packetcraftr_core::budget::Cancellation;
-    use packetcraftr_core::layer::Layer;
-    use packetcraftr_core::protocol::application::dns::{Edns, EdnsOption, Name, Question, Record};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn render_dns_fields(
+        invocation: &Invocation,
+        fields: &BTreeMap<String, field::Value>,
+    ) -> Result<(), CliError> {
+        if let Some(field::Value::List(questions)) = fields.get("questions") {
+            for question in questions {
+                let field::Value::Object(parts) = question else {
+                    continue;
+                };
+                if let (Some(name), Some(query_type), Some(class)) =
+                    (parts.get("name"), parts.get("type"), parts.get("class"))
+                {
+                    render_dns_question(invocation, name, query_type, class)?;
+                }
+            }
+        }
+        for (field, section) in [
+            ("answers", "answer"),
+            ("authorities", "authority"),
+            ("additionals", "additional"),
+        ] {
+            let Some(field::Value::List(records)) = fields.get(field) else {
+                continue;
+            };
+            for record in records {
+                let field::Value::Object(parts) = record else {
+                    continue;
+                };
+                if let (Some(owner), Some(type_code), Some(class), Some(ttl), Some(data)) = (
+                    parts.get("owner"),
+                    parts.get("type"),
+                    parts.get("class"),
+                    parts.get("ttl"),
+                    parts.get("value"),
+                ) {
+                    render_dns_record(invocation, section, owner, type_code, class, ttl, data)?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn render_with(render: impl FnOnce(&Invocation) -> Result<(), CliError>) -> String {
         let invocation = Invocation::new(
@@ -392,6 +392,9 @@ mod tests {
             }),
         ];
 
+        let mut packet = Packet::default();
+        packet.push(dns.clone());
+        let document = DocumentPacket::from_packet(&packet);
         let fields: BTreeMap<String, field::Value> = dns
             .schema()
             .fields
@@ -404,8 +407,13 @@ mod tests {
             .collect();
 
         let direct = render_with(|invocation| render_dns_message(invocation, &dns));
+        let via_packet = render_with(|invocation| render_dns_records(invocation, &packet));
         let reflective = render_with(|invocation| render_dns_fields(invocation, &fields));
+        let via_document =
+            render_with(|invocation| render_dns_fields(invocation, &document.layers[0].fields));
         assert!(!direct.is_empty());
         assert_eq!(direct, reflective);
+        assert_eq!(via_packet, direct);
+        assert_eq!(via_packet, via_document);
     }
 }

@@ -146,7 +146,7 @@ pub(super) fn run(
     let mut tree = arguments
         .tree
         .tree
-        .then(|| FieldTree::new(Arc::clone(&registry), arguments.tree.max_tree_bytes));
+        .then(|| FieldTree::new(arguments.tree.max_tree_bytes));
     let decoded = core::decode::Dissector::new(Arc::clone(&registry))
         .decode(
             Frame::new(Some(SystemClock.wall_now()), link_type, bytes)
@@ -204,26 +204,28 @@ fn render_text(
             decoded.packet.len()
         ),
     )?;
-    let packet = core::document::Packet::from_packet(&decoded.packet);
     match tree {
         Some(tree) => {
-            tree.render_layers(invocation, &packet, |index, protocol| {
+            tree.render_layers(invocation, &decoded.packet, |index, protocol| {
                 format!("{index}: {protocol}")
             })?;
         }
         None => {
-            for (index, layer) in packet.layers.iter().enumerate() {
+            for (index, layer) in decoded.packet.iter().enumerate() {
                 match summarize_layer(layer) {
                     Some(summary) => write_stdout_line(
                         invocation,
-                        format_args!("{index}: {} {summary}", layer.protocol),
+                        format_args!("{index}: {} {summary}", layer.protocol_id()),
                     )?,
                     None => {
-                        write_stdout_line(invocation, format_args!("{index}: {}", layer.protocol))?;
+                        write_stdout_line(
+                            invocation,
+                            format_args!("{index}: {}", layer.protocol_id()),
+                        )?;
                     }
                 }
             }
-            render_fields(invocation, &packet, presentation)?;
+            render_fields(invocation, &decoded.packet, presentation)?;
         }
     }
     render_diagnostics_text(invocation, &decoded.diagnostics)

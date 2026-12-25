@@ -4,10 +4,52 @@
 use std::any::Any;
 use std::borrow::Borrow;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::Serialize;
 
 use crate::field::{self, Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldSinkError;
+
+pub trait FieldValueSink {
+    fn value(&mut self, value: &field::Value) -> Result<(), FieldSinkError>;
+    fn bool(&mut self, value: bool) -> Result<(), FieldSinkError>;
+    fn unsigned(&mut self, value: u64) -> Result<(), FieldSinkError>;
+    fn signed(&mut self, value: i64) -> Result<(), FieldSinkError>;
+    fn text(&mut self, value: &str) -> Result<(), FieldSinkError>;
+    fn display_text(&mut self, value: &dyn fmt::Display) -> Result<(), FieldSinkError>;
+    fn bytes(&mut self, value: &[u8]) -> Result<(), FieldSinkError>;
+    fn ipv4(&mut self, value: Ipv4Addr) -> Result<(), FieldSinkError>;
+    fn ipv6(&mut self, value: Ipv6Addr) -> Result<(), FieldSinkError>;
+    fn mac(&mut self, value: [u8; 6]) -> Result<(), FieldSinkError>;
+    fn list(
+        &mut self,
+        len: Option<usize>,
+        items: &mut dyn FnMut(&mut dyn FieldSeqSink) -> Result<(), FieldSinkError>,
+    ) -> Result<(), FieldSinkError>;
+    fn object(
+        &mut self,
+        len: Option<usize>,
+        entries: &mut dyn FnMut(&mut dyn FieldMapSink) -> Result<(), FieldSinkError>,
+    ) -> Result<(), FieldSinkError>;
+}
+
+pub trait FieldSeqSink {
+    fn element(
+        &mut self,
+        write: &mut dyn FnMut(&mut dyn FieldValueSink) -> Result<(), FieldSinkError>,
+    ) -> Result<(), FieldSinkError>;
+}
+
+pub trait FieldMapSink {
+    fn entry(
+        &mut self,
+        key: &str,
+        write: &mut dyn FnMut(&mut dyn FieldValueSink) -> Result<(), FieldSinkError>,
+    ) -> Result<(), FieldSinkError>;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -133,6 +175,22 @@ pub trait Layer: Any + Send + Sync + fmt::Debug {
 
     fn protocol_id(&self) -> &Id {
         &self.schema().protocol
+    }
+
+    fn has_any_field(&self) -> bool {
+        (0..self.schema().fields.len()).any(|index| self.field_by_index(index).is_some())
+    }
+
+    fn serialize_field_entry(
+        &self,
+        index: usize,
+        name: &'static str,
+        map: &mut dyn FieldMapSink,
+    ) -> Result<(), FieldSinkError> {
+        if let Some(value) = self.field_by_index(index) {
+            map.entry(name, &mut |sink| sink.value(&value))?;
+        }
+        Ok(())
     }
 }
 

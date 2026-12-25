@@ -200,7 +200,6 @@ fn emit_frame<W: io::Write>(
         }
         return match format {
             Format::Text => {
-                let stack = output::frame::Stack::from(&decoded);
                 let frame =
                     output::frame::Captured::try_from(frame).map_err(CliError::classified)?;
                 let source_frame = source_frame.try_into().map_err(CliError::classified)?;
@@ -208,12 +207,12 @@ fn emit_frame<W: io::Write>(
                     invocation,
                     source_frame,
                     &frame,
-                    Some(&stack),
+                    Some(&decoded),
                     Layers::new(tree, stream.presentation()),
                 )
             }
             Format::Ndjson => {
-                crate::output::frame::Record::try_from((source_frame, frame, &decoded))
+                crate::output::frame::BorrowedRecord::try_from((source_frame, frame, &decoded))
                     .map_err(CliError::classified)
                     .and_then(|record| {
                         stream

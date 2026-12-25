@@ -4,13 +4,24 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use bytes::Bytes;
-use packetcraftr_core::document::PACKET_DOCUMENT_SCHEMA_V1;
+use packetcraftr_core::document::{
+    Layer as DocumentLayer, PACKET_DOCUMENT_SCHEMA_V1, Packet as DocumentPacket,
+};
+use packetcraftr_core::field::WireValue;
+use packetcraftr_core::packet::Packet as CorePacket;
 use packetcraftr_core::protocol::BuiltinProtocol;
+use packetcraftr_core::protocol::link::Ethernet;
+use packetcraftr_core::protocol::network::Ipv4;
+use packetcraftr_core::protocol::transport::Tcp;
 
-use super::{Fields, Layer, Packet, Value, summarize_layer, summarize_packet};
+use super::{
+    Fields, Value, summarize_document_layer as summarize_layer,
+    summarize_document_packet as summarize_packet, summarize_layer as summarize_borrowed_layer,
+    summarize_packet as summarize_borrowed_packet,
+};
 
-fn layer(protocol: BuiltinProtocol, entries: &[(&str, Value)]) -> Layer {
-    Layer {
+fn layer(protocol: BuiltinProtocol, entries: &[(&str, Value)]) -> DocumentLayer {
+    DocumentLayer {
         protocol: protocol.as_str().to_owned(),
         fields: entries
             .iter()
@@ -19,8 +30,8 @@ fn layer(protocol: BuiltinProtocol, entries: &[(&str, Value)]) -> Layer {
     }
 }
 
-fn packet(layers: Vec<Layer>) -> Packet {
-    Packet {
+fn packet(layers: Vec<DocumentLayer>) -> DocumentPacket {
+    DocumentPacket {
         schema: PACKET_DOCUMENT_SCHEMA_V1.to_owned(),
         layers,
     }
@@ -221,7 +232,7 @@ fn summarizes_application_layers_and_escapes_untrusted_text() {
 
 #[test]
 fn falls_back_for_other_protocols_and_builds_packet_summary() {
-    let unknown = Layer {
+    let unknown = DocumentLayer {
         protocol: "custom_proto".to_owned(),
         fields: Fields::new(),
     };
@@ -269,7 +280,7 @@ fn falls_back_for_other_protocols_and_builds_packet_summary() {
     );
 }
 
-fn ipv4_layer(source: [u8; 4], destination: [u8; 4]) -> Layer {
+fn ipv4_layer(source: [u8; 4], destination: [u8; 4]) -> DocumentLayer {
     layer(
         BuiltinProtocol::Ipv4,
         &[
@@ -279,8 +290,8 @@ fn ipv4_layer(source: [u8; 4], destination: [u8; 4]) -> Layer {
     )
 }
 
-fn named_layer(protocol: &str) -> Layer {
-    Layer {
+fn named_layer(protocol: &str) -> DocumentLayer {
+    DocumentLayer {
         protocol: protocol.to_owned(),
         fields: Fields::new(),
     }
@@ -454,4 +465,42 @@ fn tls_summary_labels_offered_selected_and_record_versions() {
         summarize_layer(&server_hello).as_deref(),
         Some("ServerHello TLS1.3")
     );
+}
+
+#[test]
+fn borrowed_packet_and_layer_summaries_match_document_summaries() {
+    let mut core_packet = CorePacket::default();
+    core_packet.push(Ethernet {
+        source: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        destination: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        ether_type: WireValue::Exact(0x0800),
+    });
+    core_packet.push(Ipv4 {
+        source: Ipv4Addr::new(192, 0, 2, 1),
+        destination: Ipv4Addr::new(198, 51, 100, 2),
+        ttl: 64,
+        total_length: WireValue::Exact(40),
+        ..Default::default()
+    });
+    core_packet.push(Tcp {
+        source_port: 40000,
+        destination_port: 443,
+        flags: 0x12,
+        sequence: 1000,
+        acknowledgment: 500,
+        window: 8192,
+        ..Default::default()
+    });
+
+    let doc_packet = DocumentPacket::from_packet(&core_packet);
+    assert_eq!(
+        summarize_borrowed_packet(&core_packet),
+        summarize_packet(&doc_packet)
+    );
+    for (borrowed_layer, doc_layer) in core_packet.iter().zip(&doc_packet.layers) {
+        assert_eq!(
+            summarize_borrowed_layer(borrowed_layer),
+            summarize_layer(doc_layer)
+        );
+    }
 }

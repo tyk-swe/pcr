@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 
-use super::Schema;
+use super::{FieldSinkError, FieldValueSink, Schema};
 use crate::field::{self, WireValue, parse_mac};
 
 /// Declares a layer's reflective schema, its [`Layer`](crate::layer::Layer)
@@ -36,6 +36,7 @@ macro_rules! reflective_layer {
                 }
             ),* $(,)?
         }
+        $(serialize_field $serialize_field:ident ;)?
         $(layout $vis:vis fn $layout:ident($($layout_arg:ident: $layout_ty:ty),* $(,)?) ;)?
     ) => {
         $schema_vis fn $schema() -> &'static $crate::layer::Schema {
@@ -108,6 +109,11 @@ macro_rules! reflective_layer {
                 }
             }
 
+            $crate::layer::reflective_layer!(
+                @serialize_field_impl $ty,
+                [$(($field, $(reflect $member)? $(reflect_bounded $bounded_member)? $(explicit $getter => $get)?)),*]
+                $(, custom $serialize_field)?
+            );
         }
 
         $crate::layer::reflective_layer!(@fields_layout
@@ -141,6 +147,58 @@ macro_rules! reflective_layer {
             fields
         }
     };
+    (@serialize_field_impl $ty:ty, [$($entry:tt),* $(,)?], custom $serialize_field:ident) => {
+        fn serialize_field_entry(
+            &self,
+            index: usize,
+            name: &'static str,
+            map: &mut dyn $crate::layer::FieldMapSink,
+        ) -> Result<(), $crate::layer::FieldSinkError> {
+            $serialize_field(self, index, name, map)
+        }
+    };
+    (@serialize_field_impl $ty:ty, [$(($field:literal, $($kind:tt)*)),* $(,)?]) => {
+        fn serialize_field_entry(
+            &self,
+            index: usize,
+            name: &'static str,
+            map: &mut dyn $crate::layer::FieldMapSink,
+        ) -> Result<(), $crate::layer::FieldSinkError> {
+            type Serializer = fn(
+                &$ty,
+                &'static str,
+                &mut dyn $crate::layer::FieldMapSink,
+            ) -> Result<(), $crate::layer::FieldSinkError>;
+            const SERIALIZERS: &[Serializer] = &[
+                $(
+                    |layer, name, map| $crate::layer::reflective_layer!(
+                        @serialize_one layer, name, map; $($kind)*
+                    )
+                ),*
+            ];
+            match SERIALIZERS.get(index) {
+                Some(serialize) => serialize(self, name, map),
+                None => Ok(()),
+            }
+        }
+    };
+    (@serialize_one $layer:expr, $name:expr, $map:expr; reflect $member:ident) => {
+        $map.entry($name, &mut |sink| {
+            $crate::layer::ReflectiveField::serialize_reflective_value(&$layer.$member, sink)
+        })
+    };
+    (@serialize_one $layer:expr, $name:expr, $map:expr; reflect_bounded $member:ident) => {
+        $map.entry($name, &mut |sink| {
+            $crate::layer::ReflectiveField::serialize_reflective_value(&$layer.$member, sink)
+        })
+    };
+    (@serialize_one $layer:expr, $name:expr, $map:expr; explicit $getter:ident => $get:expr_2021) => {{
+        let $getter = $layer;
+        if let Some(value) = $get {
+            $map.entry($name, &mut |sink| sink.value(&value))?;
+        }
+        Ok(())
+    }};
     (@children) => { &[] };
     (@children $children:expr) => { $children };
     (@layout $field:literal) => {
@@ -204,6 +262,12 @@ impl std::fmt::Display for Refusal {
 pub trait ReflectiveField: Sized {
     fn reflective_value(&self) -> field::Value;
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal>;
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.value(&self.reflective_value())
+    }
 }
 
 pub fn reflect_set<T: ReflectiveField>(
@@ -253,6 +317,13 @@ macro_rules! unsigned_reflective_field {
                     (*self).into()
                 }
 
+                fn serialize_reflective_value(
+                    &self,
+                    sink: &mut dyn FieldValueSink,
+                ) -> Result<(), FieldSinkError> {
+                    sink.unsigned(*self as u64)
+                }
+
                 fn set_reflective_value(
                     &mut self,
                     value: field::Value,
@@ -276,6 +347,13 @@ impl ReflectiveField for i8 {
         field::Value::Signed(i64::from(*self))
     }
 
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.signed(i64::from(*self))
+    }
+
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
         let value = match value {
             field::Value::Signed(value) => value,
@@ -291,6 +369,13 @@ impl ReflectiveField for i8 {
 impl ReflectiveField for i32 {
     fn reflective_value(&self) -> field::Value {
         field::Value::Signed(i64::from(*self))
+    }
+
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.signed(i64::from(*self))
     }
 
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
@@ -311,6 +396,13 @@ impl ReflectiveField for i64 {
         field::Value::Signed(*self)
     }
 
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.signed(*self)
+    }
+
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
         let value = match value {
             field::Value::Signed(value) => value,
@@ -329,6 +421,13 @@ impl ReflectiveField for bool {
         (*self).into()
     }
 
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.bool(*self)
+    }
+
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
         let field::Value::Bool(value) = value else {
             return Err(Refusal::WrongType("bool"));
@@ -341,6 +440,13 @@ impl ReflectiveField for bool {
 impl ReflectiveField for String {
     fn reflective_value(&self) -> field::Value {
         self.clone().into()
+    }
+
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.text(self)
     }
 
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
@@ -357,6 +463,13 @@ impl ReflectiveField for Bytes {
         self.clone().into()
     }
 
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.bytes(self)
+    }
+
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
         let field::Value::Bytes(value) = value else {
             return Err(Refusal::WrongType("bytes"));
@@ -367,10 +480,17 @@ impl ReflectiveField for Bytes {
 }
 
 macro_rules! ip_reflective_field {
-    ($ty:ty, $variant:ident, $expected:literal) => {
+    ($ty:ty, $variant:ident, $sink_method:ident, $expected:literal) => {
         impl ReflectiveField for $ty {
             fn reflective_value(&self) -> field::Value {
                 (*self).into()
+            }
+
+            fn serialize_reflective_value(
+                &self,
+                sink: &mut dyn FieldValueSink,
+            ) -> Result<(), FieldSinkError> {
+                sink.$sink_method(*self)
             }
 
             fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
@@ -387,12 +507,19 @@ macro_rules! ip_reflective_field {
     };
 }
 
-ip_reflective_field!(std::net::Ipv4Addr, Ipv4, "ipv4");
-ip_reflective_field!(std::net::Ipv6Addr, Ipv6, "ipv6");
+ip_reflective_field!(std::net::Ipv4Addr, Ipv4, ipv4, "ipv4");
+ip_reflective_field!(std::net::Ipv6Addr, Ipv6, ipv6, "ipv6");
 
 impl ReflectiveField for [u8; 6] {
     fn reflective_value(&self) -> field::Value {
         field::Value::Mac(*self)
+    }
+
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.mac(*self)
     }
 
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
@@ -411,6 +538,13 @@ impl ReflectiveField for [u8; 6] {
 impl ReflectiveField for [u8; 8] {
     fn reflective_value(&self) -> field::Value {
         field::Value::Bytes(Bytes::copy_from_slice(self))
+    }
+
+    fn serialize_reflective_value(
+        &self,
+        sink: &mut dyn FieldValueSink,
+    ) -> Result<(), FieldSinkError> {
+        sink.bytes(self)
     }
 
     fn set_reflective_value(&mut self, value: field::Value) -> Result<(), Refusal> {
@@ -433,6 +567,17 @@ macro_rules! wire_reflective_field {
                     WireValue::Auto => field::Value::Text("auto".to_owned()),
                     WireValue::Exact(value) => field::Value::Unsigned(u64::from(*value)),
                     WireValue::Raw(value) => field::Value::Bytes(value.clone()),
+                }
+            }
+
+            fn serialize_reflective_value(
+                &self,
+                sink: &mut dyn FieldValueSink,
+            ) -> Result<(), FieldSinkError> {
+                match self {
+                    WireValue::Auto => sink.text("auto"),
+                    WireValue::Exact(value) => sink.unsigned(u64::from(*value)),
+                    WireValue::Raw(value) => sink.bytes(value),
                 }
             }
 

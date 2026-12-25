@@ -1,0 +1,544 @@
+// Copyright (C) 2026 tyk-swe
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::RefCell;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
+use serde::{Serialize, Serializer};
+
+use super::types::PACKET_DOCUMENT_SCHEMA_V1;
+use crate::field;
+use crate::layer::{FieldMapSink, FieldSeqSink, FieldSinkError, FieldValueSink, Layer};
+
+const STACK_FIELD_SORT_CAP: usize = 64;
+
+type ValueWriter<'a> = &'a mut dyn FnMut(&mut dyn FieldValueSink) -> Result<(), FieldSinkError>;
+type SeqWriter<'a> = &'a mut dyn FnMut(&mut dyn FieldSeqSink) -> Result<(), FieldSinkError>;
+type MapWriter<'a> = &'a mut dyn FnMut(&mut dyn FieldMapSink) -> Result<(), FieldSinkError>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedPacket<'a>(pub &'a crate::packet::Packet);
+
+impl<'a> BorrowedPacket<'a> {
+    #[must_use]
+    pub const fn new(packet: &'a crate::packet::Packet) -> Self {
+        Self(packet)
+    }
+}
+
+impl Serialize for BorrowedPacket<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Packet", 2)?;
+        state.serialize_field("schema", PACKET_DOCUMENT_SCHEMA_V1)?;
+        state.serialize_field("layers", &BorrowedLayers(self.0))?;
+        state.end()
+    }
+}
+
+struct BorrowedLayers<'a>(&'a crate::packet::Packet);
+
+impl Serialize for BorrowedLayers<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for layer in self.0.iter() {
+            seq.serialize_element(&BorrowedLayer(layer))?;
+        }
+        seq.end()
+    }
+}
+
+struct BorrowedLayer<'a>(&'a dyn Layer);
+
+impl Serialize for BorrowedLayer<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let has_fields = !self.0.schema().fields.is_empty() && self.0.has_any_field();
+        let field_count = if has_fields { 2 } else { 1 };
+        let mut state = serializer.serialize_struct("Layer", field_count)?;
+        state.serialize_field("protocol", self.0.protocol_id().as_str())?;
+        if has_fields {
+            state.serialize_field("fields", &BorrowedLayerFields(self.0))?;
+        }
+        state.end()
+    }
+}
+
+struct BorrowedLayerFields<'a>(&'a dyn Layer);
+
+impl Serialize for BorrowedLayerFields<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self.0.schema().fields;
+        let len = fields.len();
+        let mut map = serializer.serialize_map(None)?;
+        let mut adapter = MapAdapter {
+            map: &mut map,
+            error: None,
+        };
+        if len <= STACK_FIELD_SORT_CAP {
+            let mut order = [0usize; STACK_FIELD_SORT_CAP];
+            for (slot, index) in order[..len].iter_mut().enumerate() {
+                *index = slot;
+            }
+            order[..len].sort_unstable_by_key(|&index| fields[index].name);
+            for &index in &order[..len] {
+                if self
+                    .0
+                    .serialize_field_entry(index, fields[index].name, &mut adapter)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        } else {
+            let mut order: Vec<usize> = (0..len).collect();
+            order.sort_unstable_by_key(|&index| fields[index].name);
+            for index in order {
+                if self
+                    .0
+                    .serialize_field_entry(index, fields[index].name, &mut adapter)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        if let Some(error) = adapter.error {
+            return Err(error);
+        }
+        map.end()
+    }
+}
+
+struct MapAdapter<'a, M: SerializeMap> {
+    map: &'a mut M,
+    error: Option<M::Error>,
+}
+
+impl<M: SerializeMap> FieldMapSink for MapAdapter<'_, M> {
+    fn entry(&mut self, key: &str, write: ValueWriter<'_>) -> Result<(), FieldSinkError> {
+        let proxy = ValueProxy(RefCell::new(write));
+        if let Err(error) = self.map.serialize_entry(key, &proxy) {
+            self.error = Some(error);
+            return Err(FieldSinkError);
+        }
+        Ok(())
+    }
+}
+
+struct SeqAdapter<'a, Q: SerializeSeq> {
+    seq: &'a mut Q,
+    error: Option<Q::Error>,
+}
+
+impl<Q: SerializeSeq> FieldSeqSink for SeqAdapter<'_, Q> {
+    fn element(&mut self, write: ValueWriter<'_>) -> Result<(), FieldSinkError> {
+        let proxy = ValueProxy(RefCell::new(write));
+        if let Err(error) = self.seq.serialize_element(&proxy) {
+            self.error = Some(error);
+            return Err(FieldSinkError);
+        }
+        Ok(())
+    }
+}
+
+struct ValueProxy<'a>(RefCell<ValueWriter<'a>>);
+
+impl Serialize for ValueProxy<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut adapter = ValueAdapter {
+            serializer: Some(serializer),
+            result: None,
+        };
+        let status = (self.0.borrow_mut())(&mut adapter);
+        if let Some(result) = adapter.result {
+            return result;
+        }
+        status.map_err(|_| serde::ser::Error::custom("field serialization aborted"))?;
+        Err(serde::ser::Error::custom("field value was not written"))
+    }
+}
+
+struct ListProxy<'a> {
+    len: Option<usize>,
+    items: RefCell<SeqWriter<'a>>,
+}
+
+impl Serialize for ListProxy<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(self.len)?;
+        let mut adapter = SeqAdapter {
+            seq: &mut seq,
+            error: None,
+        };
+        let status = (self.items.borrow_mut())(&mut adapter);
+        if let Some(error) = adapter.error {
+            return Err(error);
+        }
+        status.map_err(|_| serde::ser::Error::custom("list field serialization aborted"))?;
+        seq.end()
+    }
+}
+
+struct ObjectProxy<'a> {
+    len: Option<usize>,
+    entries: RefCell<MapWriter<'a>>,
+}
+
+impl Serialize for ObjectProxy<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(self.len)?;
+        let mut adapter = MapAdapter {
+            map: &mut map,
+            error: None,
+        };
+        let status = (self.entries.borrow_mut())(&mut adapter);
+        if let Some(error) = adapter.error {
+            return Err(error);
+        }
+        status.map_err(|_| serde::ser::Error::custom("object field serialization aborted"))?;
+        map.end()
+    }
+}
+
+struct DisplayText<'a>(&'a dyn fmt::Display);
+
+impl Serialize for DisplayText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self.0)
+    }
+}
+
+struct ValueAdapter<S: Serializer> {
+    serializer: Option<S>,
+    result: Option<Result<S::Ok, S::Error>>,
+}
+
+impl<S: Serializer> ValueAdapter<S> {
+    fn emit_tagged<T: Serialize + ?Sized>(
+        &mut self,
+        kind: &'static str,
+        value: &T,
+    ) -> Result<(), FieldSinkError> {
+        let Some(serializer) = self.serializer.take() else {
+            return Err(FieldSinkError);
+        };
+        let mut state = match serializer.serialize_struct("Value", 2) {
+            Ok(state) => state,
+            Err(error) => {
+                self.result = Some(Err(error));
+                return Err(FieldSinkError);
+            }
+        };
+        if let Err(error) = state.serialize_field("type", kind) {
+            self.result = Some(Err(error));
+            return Err(FieldSinkError);
+        }
+        if let Err(error) = state.serialize_field("value", value) {
+            self.result = Some(Err(error));
+            return Err(FieldSinkError);
+        }
+        match state.end() {
+            Ok(ok) => {
+                self.result = Some(Ok(ok));
+                Ok(())
+            }
+            Err(error) => {
+                self.result = Some(Err(error));
+                Err(FieldSinkError)
+            }
+        }
+    }
+}
+
+impl<S: Serializer> FieldValueSink for ValueAdapter<S> {
+    fn value(&mut self, value: &field::Value) -> Result<(), FieldSinkError> {
+        let Some(serializer) = self.serializer.take() else {
+            return Err(FieldSinkError);
+        };
+        match value.serialize(serializer) {
+            Ok(ok) => {
+                self.result = Some(Ok(ok));
+                Ok(())
+            }
+            Err(error) => {
+                self.result = Some(Err(error));
+                Err(FieldSinkError)
+            }
+        }
+    }
+
+    fn bool(&mut self, value: bool) -> Result<(), FieldSinkError> {
+        self.emit_tagged("bool", &value)
+    }
+
+    fn unsigned(&mut self, value: u64) -> Result<(), FieldSinkError> {
+        self.emit_tagged("unsigned", &value)
+    }
+
+    fn signed(&mut self, value: i64) -> Result<(), FieldSinkError> {
+        self.emit_tagged("signed", &value)
+    }
+
+    fn text(&mut self, value: &str) -> Result<(), FieldSinkError> {
+        self.emit_tagged("text", value)
+    }
+
+    fn display_text(&mut self, value: &dyn fmt::Display) -> Result<(), FieldSinkError> {
+        self.emit_tagged("text", &DisplayText(value))
+    }
+
+    fn bytes(&mut self, value: &[u8]) -> Result<(), FieldSinkError> {
+        self.emit_tagged("bytes", value)
+    }
+
+    fn ipv4(&mut self, value: Ipv4Addr) -> Result<(), FieldSinkError> {
+        self.emit_tagged("ipv4", &value)
+    }
+
+    fn ipv6(&mut self, value: Ipv6Addr) -> Result<(), FieldSinkError> {
+        self.emit_tagged("ipv6", &value)
+    }
+
+    fn mac(&mut self, value: [u8; 6]) -> Result<(), FieldSinkError> {
+        self.emit_tagged("mac", &value)
+    }
+
+    fn list(&mut self, len: Option<usize>, items: SeqWriter<'_>) -> Result<(), FieldSinkError> {
+        let proxy = ListProxy {
+            len,
+            items: RefCell::new(items),
+        };
+        self.emit_tagged("list", &proxy)
+    }
+
+    fn object(&mut self, len: Option<usize>, entries: MapWriter<'_>) -> Result<(), FieldSinkError> {
+        let proxy = ObjectProxy {
+            len,
+            entries: RefCell::new(entries),
+        };
+        self.emit_tagged("object", &proxy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use bytes::Bytes;
+
+    use super::BorrowedPacket;
+    use crate::document::Packet as DocumentPacket;
+    use crate::field;
+    use crate::layer::{Id, Layer, Schema};
+    use crate::packet::Packet;
+    use crate::protocol::application::dns::{
+        Dns, Edns, EdnsOption, Name, Question, Record, RecordValue,
+    };
+    use crate::protocol::link::Ethernet;
+    use crate::protocol::network::Ipv4;
+    use crate::protocol::transport::{Tcp, Udp};
+
+    #[derive(Clone, Debug)]
+    struct EmptyLayer;
+
+    impl Layer for EmptyLayer {
+        fn schema(&self) -> &'static Schema {
+            static SCHEMA: Schema = Schema {
+                protocol: Id::new("empty_test"),
+                name: "EmptyTest",
+                fields: &[],
+            };
+            &SCHEMA
+        }
+
+        fn clone_box(&self) -> Box<dyn Layer> {
+            Box::new(self.clone())
+        }
+
+        fn field_by_index(&self, _index: usize) -> Option<field::Value> {
+            None
+        }
+
+        fn set_field_by_index(
+            &mut self,
+            _index: usize,
+            _value: field::Value,
+        ) -> Result<(), field::Error> {
+            Ok(())
+        }
+    }
+
+    fn assert_matches_document(packet: &Packet) {
+        let owned = serde_json::to_string(&DocumentPacket::from_packet(packet)).unwrap();
+        let borrowed = serde_json::to_string(&BorrowedPacket::new(packet)).unwrap();
+        assert_eq!(borrowed, owned);
+    }
+
+    #[test]
+    fn borrowed_packet_matches_document_for_all_dns_record_variants() {
+        let mut dns = Dns::default();
+        dns.id = 0x1234;
+        dns.response = true;
+        dns.opcode = 0;
+        dns.authoritative_answer = true;
+        dns.truncated = false;
+        dns.recursion_desired = true;
+        dns.recursion_available = true;
+        dns.authenticated_data = true;
+        dns.checking_disabled = false;
+        dns.rcode = 0;
+        dns.questions = vec![
+            Question {
+                name: Name::from_labels([&b"my host"[..], &b"example"[..], &b"com"[..]]).unwrap(),
+                query_type: 1,
+                class: 1,
+            },
+            Question {
+                name: Name::root(),
+                query_type: 28,
+                class: 1,
+            },
+        ];
+        dns.answers = vec![
+            Record {
+                owner: "www.example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 300,
+                value: RecordValue::A(Ipv4Addr::new(93, 184, 216, 34)),
+            },
+            Record {
+                owner: "www.example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 300,
+                value: RecordValue::Aaaa(Ipv6Addr::LOCALHOST),
+            },
+            Record {
+                owner: "alias.example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Cname("www.example.com.".parse().unwrap()),
+            },
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 600,
+                value: RecordValue::Mx {
+                    preference: 10,
+                    exchange: "mail.example.com.".parse().unwrap(),
+                },
+            },
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 120,
+                value: RecordValue::Txt(vec![
+                    Bytes::from_static(b"v=spf1"),
+                    Bytes::from_static(b"include:example.net"),
+                ]),
+            },
+            Record {
+                owner: "_sip._tcp.example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 90,
+                value: RecordValue::Srv {
+                    priority: 10,
+                    weight: 60,
+                    port: 5060,
+                    target: "sip.example.com.".parse().unwrap(),
+                },
+            },
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 3600,
+                value: RecordValue::Caa {
+                    flags: 0,
+                    tag: Bytes::from_static(b"issue"),
+                    value: Bytes::from_static(b"letsencrypt.org"),
+                },
+            },
+            Record {
+                owner: "1.2.0.192.in-addr.arpa.".parse().unwrap(),
+                class: 1,
+                ttl: 300,
+                value: RecordValue::Ptr("host.example.com.".parse().unwrap()),
+            },
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 45,
+                value: RecordValue::Unknown {
+                    type_code: 999,
+                    rdata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                },
+            },
+        ];
+        dns.authorities = vec![
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 86400,
+                value: RecordValue::Ns("ns1.example.com.".parse().unwrap()),
+            },
+            Record {
+                owner: "example.com.".parse().unwrap(),
+                class: 1,
+                ttl: 3600,
+                value: RecordValue::Soa {
+                    primary_name_server: "ns1.example.com.".parse().unwrap(),
+                    responsible_mailbox: "hostmaster.example.com.".parse().unwrap(),
+                    serial: 2026010101,
+                    refresh: 7200,
+                    retry: 3600,
+                    expire: 1209600,
+                    minimum: 300,
+                },
+            },
+        ];
+        dns.additionals = vec![Record::opt(Edns {
+            udp_payload_size: 1232,
+            extended_response_code: 1,
+            version: 0,
+            dnssec_ok: true,
+            flags: 0x8000,
+            options: vec![
+                EdnsOption {
+                    code: 10,
+                    data: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                },
+                EdnsOption {
+                    code: 15,
+                    data: Bytes::from_static(&[0, 1]),
+                },
+            ],
+        })];
+        dns.question_count = field::WireValue::Exact(2);
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Ipv4::default());
+        packet.push(Udp {
+            source_port: 53,
+            destination_port: 54321,
+            ..Udp::default()
+        });
+        packet.push(dns);
+        assert_matches_document(&packet);
+    }
+
+    #[test]
+    fn borrowed_packet_matches_document_for_tcp_and_empty_layers() {
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Ipv4::default());
+        packet.push(Tcp {
+            source_port: 443,
+            destination_port: 51515,
+            ..Tcp::default()
+        });
+        packet.push(EmptyLayer);
+        assert_matches_document(&packet);
+        let json = serde_json::to_string(&BorrowedPacket::new(&packet)).unwrap();
+        assert!(json.contains(r#"{"protocol":"empty_test"}"#));
+    }
+}

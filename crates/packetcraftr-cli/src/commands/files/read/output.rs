@@ -24,13 +24,16 @@ impl From<(&packetcraftr_core::capture_file::Budget, u64)> for Totals {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
-pub(crate) enum Event {
-    Frame(Record),
+pub(crate) enum Event<F = Record> {
+    Frame(F),
     Complete(Totals),
 }
 
-impl From<Record> for Event {
-    fn from(frame: Record) -> Self {
+impl<F> From<F> for Event<F>
+where
+    F: crate::output::stream::StreamRecord,
+{
+    fn from(frame: F) -> Self {
         Self::Frame(frame)
     }
 }
@@ -41,7 +44,7 @@ impl From<Totals> for Event {
     }
 }
 
-impl crate::output::stream::StreamRecord for Event {
+impl<F: Serialize> crate::output::stream::StreamRecord for Event<F> {
     fn event_name(&self) -> &'static str {
         match self {
             Self::Frame(..) => "frame",

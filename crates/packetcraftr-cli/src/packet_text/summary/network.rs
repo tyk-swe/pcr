@@ -3,9 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Fields, display, pair, unsigned};
+use super::{FieldLookup, display, pair, unsigned};
 
-pub(super) fn ipv4(fields: &Fields) -> Option<String> {
+pub(super) fn ipv4(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let (source, destination) = pair(fields, "source", "destination")?;
     let mut out = format!("{source} -> {destination}");
     if let Some(ttl) = unsigned(fields, "ttl") {
@@ -17,7 +17,7 @@ pub(super) fn ipv4(fields: &Fields) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn ipv6(fields: &Fields) -> Option<String> {
+pub(super) fn ipv6(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let (source, destination) = pair(fields, "source", "destination")?;
     let mut out = format!("{source} -> {destination}");
     if let Some(hop_limit) = unsigned(fields, "hop_limit") {
@@ -29,7 +29,7 @@ pub(super) fn ipv6(fields: &Fields) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn icmpv4(fields: &Fields) -> Option<String> {
+pub(super) fn icmpv4(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let (message_type, code, mut out) = icmp_header(fields, icmpv4_type_name)?;
     if matches!(message_type, 0 | 8 | 13 | 14 | 15 | 16) {
         push_identifier_and_sequence(&mut out, fields);
@@ -45,7 +45,7 @@ pub(super) fn icmpv4(fields: &Fields) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn icmpv6(fields: &Fields) -> Option<String> {
+pub(super) fn icmpv6(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let (message_type, _, mut out) = icmp_header(fields, icmpv6_type_name)?;
     if matches!(message_type, 128 | 129) {
         push_identifier_and_sequence(&mut out, fields);
@@ -58,7 +58,7 @@ pub(super) fn icmpv6(fields: &Fields) -> Option<String> {
 }
 
 fn icmp_header(
-    fields: &Fields,
+    fields: &(impl FieldLookup + ?Sized),
     name: fn(u64) -> Option<&'static str>,
 ) -> Option<(u64, u64, String)> {
     let message_type = unsigned(fields, "type")?;
@@ -70,7 +70,7 @@ fn icmp_header(
     Some((message_type, code, out))
 }
 
-fn push_identifier_and_sequence(out: &mut String, fields: &Fields) {
+fn push_identifier_and_sequence(out: &mut String, fields: &(impl FieldLookup + ?Sized)) {
     if let Some(identifier) = unsigned(fields, "identifier") {
         let _ = write!(out, " id={identifier}");
     }

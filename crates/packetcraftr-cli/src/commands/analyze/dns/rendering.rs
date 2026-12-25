@@ -9,7 +9,7 @@ use super::output::Latency;
 
 use super::output as wire;
 use crate::errors::CliError;
-use crate::packet_text::render_dns_fields;
+use crate::packet_text::render_dns_message;
 use crate::terminal::{comma_separated, render_optional, write_stdout_line, write_summary_line};
 
 pub(super) fn render_message(
@@ -32,7 +32,7 @@ pub(super) fn render_message(
         ),
     )?;
     if let Some(fields) = &message.fields {
-        render_dns_fields(invocation, &fields.to_map())?;
+        render_dns_message(invocation, fields.dns())?;
     }
     if presentation.verbose {
         for source in &message.sources {

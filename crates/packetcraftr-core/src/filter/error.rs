@@ -38,13 +38,11 @@ pub enum Error {
     InvalidSetMemberLimit { value: usize, maximum: usize },
     #[error("display filter regex size limit {value} exceeds stable maximum {maximum}")]
     InvalidRegexSizeLimit { value: usize, maximum: usize },
-    #[error("display filter regex DFA size limit {value} exceeds stable maximum {maximum}")]
-    InvalidRegexDfaSizeLimit { value: usize, maximum: usize },
     #[error("display filter regex nesting limit {value} exceeds stable maximum {maximum}")]
     InvalidRegexNestingLimit { value: u32, maximum: u32 },
     #[error("invalid display filter regex at byte {offset}: {message}")]
     InvalidRegex { offset: usize, message: String },
-    #[error("display filter regex at byte {offset} exceeds compiled size limit {limit}")]
+    #[error("display filter regex at byte {offset} exceeds the compiled regex budget {limit}")]
     RegexSizeLimit { offset: usize, limit: usize },
     #[error("display filter regex at byte {offset} exceeds nesting limit {limit}")]
     RegexNestingLimit { offset: usize, limit: u32 },
@@ -187,7 +185,6 @@ impl Classified for Error {
             | Self::InvalidTermLimit { .. }
             | Self::InvalidSetMemberLimit { .. }
             | Self::InvalidRegexSizeLimit { .. }
-            | Self::InvalidRegexDfaSizeLimit { .. }
             | Self::InvalidRegexNestingLimit { .. } => {
                 cli_filter("simplify the filter to fit the stable bounds")
             }

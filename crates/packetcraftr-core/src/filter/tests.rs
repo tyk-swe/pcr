@@ -6,8 +6,7 @@ use std::net::Ipv6Addr;
 use bytes::Bytes;
 
 use super::{
-    Context, Error, Filter, FrameDecoder, Limits, MAX_REGEX_DFA_SIZE, MAX_REGEX_NESTING,
-    MAX_REGEX_SIZE, Projection,
+    Context, Error, Filter, FrameDecoder, Limits, MAX_REGEX_NESTING, MAX_REGEX_SIZE, Projection,
 };
 use crate::{
     codec::Addresses,
@@ -549,11 +548,12 @@ fn regex_reports_invalid_syntax_and_unsupported_pcre_constructs_with_offset() {
         (r#"raw.bytes matches "(a)\\1""#, 18),
     ] {
         let error = Filter::compile(source, &registry, Limits::default()).unwrap_err();
-        assert!(
-            matches!(error, Error::InvalidRegex { offset, .. } if offset == expected_offset),
-            "{source}: {error:?}"
-        );
         assert_eq!(error.classification().code, Code::CliFilter, "{source}");
+        let Error::InvalidRegex { offset, message } = error else {
+            panic!("{source}: {error:?}");
+        };
+        assert_eq!(offset, expected_offset, "{source}");
+        assert!(!message.contains('\n'), "{source}: {message}");
     }
 }
 
@@ -642,15 +642,6 @@ fn regex_enforces_compile_time_size_and_nesting_limits() {
         Error::InvalidRegexSizeLimit { .. }
     ));
 
-    let bad_dfa = Limits {
-        max_regex_dfa_size: MAX_REGEX_DFA_SIZE + 1,
-        ..Limits::default()
-    };
-    assert!(matches!(
-        bad_dfa.validate().unwrap_err(),
-        Error::InvalidRegexDfaSizeLimit { .. }
-    ));
-
     let bad_nest = Limits {
         max_regex_nesting: MAX_REGEX_NESTING + 1,
         ..Limits::default()
@@ -659,6 +650,23 @@ fn regex_enforces_compile_time_size_and_nesting_limits() {
         bad_nest.validate().unwrap_err(),
         Error::InvalidRegexNestingLimit { .. }
     ));
+}
+
+#[test]
+fn regex_terms_share_one_compiled_size_budget() {
+    let registry = builtin::registry();
+    let term = r#"raw.bytes ~ "[a-z]{500}""#;
+    Filter::compile(term, &registry, Limits::default()).unwrap();
+
+    let source = vec![term; 64].join(" || ");
+    let error = Filter::compile(&source, &registry, Limits::default()).unwrap_err();
+    let Error::RegexSizeLimit { offset, limit } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(limit, MAX_REGEX_SIZE);
+    let first_pattern = term.find('"').unwrap();
+    assert!(offset > first_pattern, "{offset}");
+    assert_eq!(&source[offset..offset + 13], r#""[a-z]{500}" "#);
 }
 
 #[test]

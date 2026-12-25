@@ -51,7 +51,7 @@ pub(super) enum Predicate {
     /// `matches` / `~`, backed by a bounded linear-time byte regex.
     Regex {
         field: FieldRef,
-        pattern: Arc<regex::bytes::Regex>,
+        pattern: Arc<regex_automata::meta::Regex>,
     },
     /// `len(field)` or `count(field)` compared to an unsigned `value`.
     Measure {

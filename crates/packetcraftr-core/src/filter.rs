@@ -62,7 +62,7 @@ pub use eval::{Context, DerivedPacket};
 pub use frames::{FrameDecoder, FrameEvaluation, FrameSelector};
 pub use limits::{
     DEFAULT_MAX_FILTER_BYTES, Limits, MAX_FILTER_NESTING, MAX_FILTER_SET_MEMBERS, MAX_FILTER_TERMS,
-    MAX_REGEX_DFA_SIZE, MAX_REGEX_NESTING, MAX_REGEX_SIZE,
+    MAX_REGEX_NESTING, MAX_REGEX_SIZE,
 };
 pub use model::Filter;
 pub use requirements::Requirements;

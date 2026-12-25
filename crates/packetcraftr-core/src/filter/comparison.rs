@@ -214,7 +214,7 @@ pub(super) fn contains(value: &field::Value, needle: &Needle) -> bool {
     haystack_bytes(value).is_some_and(|haystack| needle.find(haystack))
 }
 
-pub(super) fn regex_match(value: &field::Value, pattern: &regex::bytes::Regex) -> bool {
+pub(super) fn regex_match(value: &field::Value, pattern: &regex_automata::meta::Regex) -> bool {
     if let field::Value::List(values) = value {
         return values.iter().any(|element| regex_match(element, pattern));
     }

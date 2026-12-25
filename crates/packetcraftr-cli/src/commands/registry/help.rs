@@ -5,52 +5,30 @@
 
 use super::{Command, Entry};
 
-const COMMON: &[&str] = &[
-    "packet",
-    "packet_file",
-    "hex",
-    "file",
-    "input",
-    "directory",
-    "name",
-    "path",
-    "targets",
-    "targets_file",
-    "interface",
-    "server",
-    "query",
-    "ports",
-    "table",
-    "filter",
-    "decode_as",
-    "tree",
-    "dissect",
-    "field",
-    "fields",
-    "hex_file",
-    "stream",
-    "transport",
-    "method",
-    "connect",
-    "list",
-    "count",
-    "timeout_ms",
-    "max_frames",
-    "max_duration_ms",
-    "identity",
-    "output_file",
-    "output",
-    "color",
-    "verbose",
+const SHORT_HELP_HIDDEN: &[&str] = &[
+    "tls-port",
+    "ip-idle-expiry-ms",
+    "tcp-idle-expiry-ms",
+    "quic-idle-expiry-ms",
+    "ip-overlap",
+    "snap-length",
+    "capture-buffer-bytes",
+    "traceroute-strategy",
+    "traceroute-port",
+    "traceroute-first-hop",
+    "traceroute-attempts",
 ];
 
-fn heading(id: &str) -> &'static str {
-    if matches!(id, "allow" | "dry_run") || id.starts_with("allow_") || id.contains("policy") {
+const SHORT_HELP_BOUNDS: &[&str] = &["max-frames", "timeout-ms", "max-duration-ms", "rate"];
+
+fn heading(name: &str) -> &'static str {
+    if matches!(name, "allow" | "dry-run") || name.starts_with("allow-") || name.contains("policy")
+    {
         "Policy"
     } else if matches!(
-        id,
+        name,
         "packet"
-            | "packet_file"
+            | "packet-file"
             | "hex"
             | "file"
             | "input"
@@ -58,55 +36,76 @@ fn heading(id: &str) -> &'static str {
             | "directory"
             | "name"
             | "targets"
-            | "targets_file"
+            | "targets-file"
             | "server"
             | "query"
             | "interface"
     ) {
         "Input"
-    } else if id.starts_with("discovery") || id == "unresponsive_hosts" {
+    } else if name.starts_with("discovery") || name == "unresponsive-hosts" {
         "Discovery"
-    } else if id.starts_with("identify") || id.starts_with("reverse_dns") {
+    } else if name.starts_with("identify") || name.starts_with("reverse-dns") {
         "Identification"
-    } else if id.contains("window")
-        || id.contains("backoff")
+    } else if name.contains("window")
+        || name.contains("backoff")
         || matches!(
-            id,
+            name,
             "adaptive"
-                | "host_timeout_ms"
-                | "min_timeout_ms"
-                | "max_timeout_ms"
+                | "host-timeout-ms"
+                | "min-timeout-ms"
+                | "max-timeout-ms"
                 | "rate"
-                | "max_in_flight"
+                | "max-in-flight"
         )
     {
         "Scheduling"
     } else if matches!(
-        id,
+        name,
         "filter"
-            | "decode_as"
+            | "decode-as"
+            | "tls-port"
             | "field"
             | "stream"
             | "table"
             | "frames"
             | "frame"
             | "every"
-            | "link_type"
+            | "link-type"
             | "family"
-    ) || id.starts_with("exclude")
+    ) || name.starts_with("exclude")
     {
         "Selection and decoding"
-    } else if id.starts_with("max_") || id.ends_with("timeout_ms") || id == "count" {
+    } else if name.starts_with("max-")
+        || name.contains("-max-")
+        || name.ends_with("timeout-ms")
+        || name == "count"
+    {
         "Limits"
     } else if matches!(
-        id,
-        "tree" | "dissect" | "output_file" | "write" | "compression"
-    ) || id.starts_with("output_")
+        name,
+        "tree" | "dissect" | "output-file" | "write" | "compression"
+    ) || name.starts_with("output-")
     {
         "Output"
     } else {
         "Operation"
     }
+}
+
+fn show_in_short_help(arg: &clap::Arg, name: &str, section: &str) -> bool {
+    if arg.is_positional() || arg.is_required_set() {
+        return true;
+    }
+    if SHORT_HELP_HIDDEN.contains(&name) {
+        return false;
+    }
+    if SHORT_HELP_BOUNDS.contains(&name) {
+        return true;
+    }
+    matches!(
+        section,
+        "Input" | "Selection and decoding" | "Operation" | "Output" | "Policy"
+    )
 }
 
 pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
@@ -141,11 +140,11 @@ pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
     let mut order = 0;
     command
         .mut_args(|arg| {
-            let id = arg.get_id().as_str();
             if arg.is_global_set() {
                 return arg;
             }
-            let section = heading(id);
+            let name = arg.get_long().unwrap_or_else(|| arg.get_id().as_str());
+            let section = heading(name);
             let section_order = match section {
                 "Input" => 1,
                 "Selection and decoding" => 2,
@@ -159,13 +158,10 @@ pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
                 _ => 10,
             };
             order += 1;
-            let common = arg.is_positional()
-                || arg.is_required_set()
-                || COMMON.contains(&id)
-                || section == "Policy";
+            let visible = show_in_short_help(&arg, name, section);
             arg.help_heading(section)
                 .display_order(section_order * 1000 + order)
-                .hide_short_help(!common)
+                .hide_short_help(!visible)
         })
         .after_help(short)
         .after_long_help(full)
@@ -176,10 +172,11 @@ fn short_examples(help: &str) -> Option<String> {
         .split_once("Examples:")
         .or_else(|| help.split_once("Example:"))?;
     let examples = examples
-        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['\r', '\n'])
         .lines()
         .take_while(|line| !line.trim().is_empty())
         .take(3)
+        .map(|line| format!("  {}", line.trim_start()))
         .collect::<Vec<_>>()
         .join("\n");
     (!examples.is_empty()).then_some(examples)
@@ -187,24 +184,88 @@ fn short_examples(help: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use clap::CommandFactory;
+
     use super::*;
+
+    fn rendered_short_option_flags(rendered: &str) -> BTreeSet<String> {
+        let options = rendered
+            .split_once("Examples:\n")
+            .or_else(|| rendered.split_once("Example:\n"))
+            .map_or(rendered, |(head, _)| head);
+        options
+            .lines()
+            .filter(|line| line.starts_with(' '))
+            .filter_map(|line| {
+                let trimmed = line.trim_start();
+                let after_short = trimmed
+                    .strip_prefix('-')
+                    .and_then(|rest| rest.get(1..))
+                    .and_then(|rest| rest.strip_prefix(", "))
+                    .unwrap_or(trimmed);
+                let name: String = after_short
+                    .strip_prefix("--")?
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                    .collect();
+                (!name.is_empty()).then(|| format!("--{name}"))
+            })
+            .collect()
+    }
+
+    fn rendered_example_lines(rendered: &str) -> Vec<&str> {
+        rendered
+            .split_once("Examples:\n")
+            .or_else(|| rendered.split_once("Example:\n"))
+            .map(|(_, tail)| {
+                tail.lines()
+                    .take_while(|line| !line.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn example_long_flags(lines: &[&str]) -> BTreeSet<String> {
+        lines
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .filter_map(|token| {
+                let rest = token
+                    .trim_matches(|ch| matches!(ch, '\'' | '"' | ',' | '.'))
+                    .strip_prefix("--")?;
+                let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+                (!name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'))
+                .then(|| format!("--{name}"))
+            })
+            .collect()
+    }
+
+    fn section<'a>(rendered: &'a str, heading: &str) -> &'a str {
+        rendered
+            .split_once(&format!("{heading}:\n"))
+            .and_then(|(_, tail)| tail.split_once("\n\n"))
+            .map_or("", |(section, _)| section)
+    }
 
     #[test]
     fn short_help_preserves_examples() {
         assert_eq!(
             short_examples("About.\n\nExample: packetcraftr packet build --help").as_deref(),
-            Some("packetcraftr packet build --help")
+            Some("  packetcraftr packet build --help")
         );
         assert_eq!(
             short_examples("Examples:\n  one\n  two\n\nDetails").as_deref(),
-            Some("one\n  two")
+            Some("  one\n  two")
         );
     }
 
     #[test]
     fn read_help_groups_frame_selection_options() {
-        use clap::CommandFactory;
-
         let mut command = crate::app::cli::Cli::command();
         command.build();
         let mut read = command
@@ -222,5 +283,110 @@ mod tests {
             .expect("read help renders a selection section before the global options");
         assert!(section.contains("--frames <RANGES>"));
         assert!(section.contains("--every <N>"));
+    }
+
+    #[test]
+    fn short_help_surfaces_all_example_flags_and_preserves_indentation() {
+        let mut root = crate::app::cli::Cli::command();
+        root.build();
+
+        let leaves: Vec<(String, clap::Command)> = root
+            .get_subcommands()
+            .filter(|group| group.get_name() != "help")
+            .flat_map(|group| {
+                group
+                    .get_subcommands()
+                    .filter(|leaf| leaf.get_name() != "help")
+                    .map(move |leaf| {
+                        (
+                            format!("{} {}", group.get_name(), leaf.get_name()),
+                            leaf.clone(),
+                        )
+                    })
+            })
+            .collect();
+        assert_eq!(leaves.len(), super::super::INVENTORY.len());
+
+        let decode_as_commands = leaves
+            .into_iter()
+            .filter(|(path, leaf)| {
+                let rendered =
+                    anstream::adapter::strip_str(&leaf.clone().render_help().to_string())
+                        .to_string();
+                let short_flags = rendered_short_option_flags(&rendered);
+                let example_lines = rendered_example_lines(&rendered);
+
+                assert!(
+                    !example_lines.is_empty(),
+                    "{path} short help rendered no example lines"
+                );
+                for line in &example_lines {
+                    assert!(
+                        line.starts_with("  "),
+                        "{path} short help example line is missing two-space indentation: {line:?}"
+                    );
+                }
+
+                let missing: Vec<String> = example_long_flags(&example_lines)
+                    .into_iter()
+                    .filter(|flag| flag != "--help" && !short_flags.contains(flag))
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "{path} short help Examples reference hidden flags: {missing:?}"
+                );
+                assert!(
+                    !short_flags.contains("--tls-port"),
+                    "{path} short help should hide --tls-port"
+                );
+
+                let has_decode_as = leaf
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some("decode-as"));
+                if has_decode_as {
+                    assert!(
+                        section(&rendered, "Selection and decoding").contains("--decode-as"),
+                        "{path} short help should show --decode-as under Selection and decoding"
+                    );
+                }
+                has_decode_as
+            })
+            .count();
+        assert!(decode_as_commands > 0);
+    }
+
+    #[test]
+    fn short_help_surfaces_core_options_for_quic_and_scan() {
+        let mut root = crate::app::cli::Cli::command();
+        root.build();
+
+        let mut quic = root
+            .find_subcommand("analyze")
+            .and_then(|group| group.find_subcommand("quic"))
+            .expect("analyze quic is registered")
+            .clone();
+        let quic_short = anstream::adapter::strip_str(&quic.render_help().to_string()).to_string();
+        let quic_flags = rendered_short_option_flags(&quic_short);
+        for flag in ["--keylog", "--include-data", "--write", "--decode-as"] {
+            assert!(
+                quic_flags.contains(flag),
+                "analyze quic -h should show {flag}"
+            );
+        }
+        assert!(!quic_flags.contains("--tls-port"));
+        assert!(section(&quic_short, "Output").contains("--write"));
+
+        let mut scan = root
+            .find_subcommand("network")
+            .and_then(|group| group.find_subcommand("scan"))
+            .expect("network scan is registered")
+            .clone();
+        let scan_short = anstream::adapter::strip_str(&scan.render_help().to_string()).to_string();
+        let scan_flags = rendered_short_option_flags(&scan_short);
+        assert!(scan_flags.contains("--ports"));
+        assert!(!scan_flags.contains("--max-manifest-bytes"));
+        assert!(!scan_flags.contains("--discovery"));
+        assert!(!scan_flags.contains("--reverse-dns"));
+        assert!(!scan_flags.contains("--adaptive"));
     }
 }

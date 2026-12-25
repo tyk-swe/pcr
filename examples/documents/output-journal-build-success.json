@@ -1,0 +1,14 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.journal-build/v1",
+  "command": "journal-build",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "label": "lab-segment",
+    "records": 2,
+    "head": "ff39bb0c5df80da08ae374d4fff66d840143777c7eba01c81758dee30c25c783",
+    "file": "examples/documents/journal.json"
+  },
+  "diagnostics": []
+}

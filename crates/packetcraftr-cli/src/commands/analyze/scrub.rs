@@ -19,9 +19,26 @@ use packetcraftr_core::protocol::network::ip_protocol;
 use packetcraftr_core::transform::{self, HeaderRewrite, RewriteLimits};
 
 use crate::command_options::{DecodeArgs, OfflineCaptureLimitsArgs};
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
+
+pub(in crate::commands) mod output {
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct Report {
+        pub(crate) frames: u64,
+        pub(crate) mapped_ips: usize,
+        pub(crate) mapped_macs: usize,
+        pub(crate) payloads: &'static str,
+        pub(crate) truncate_bytes: Option<u64>,
+        pub(crate) output: String,
+    }
+}
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. Other Linux cooked hardware addresses and address padding are cleared. PCAPNG interface option metadata is dropped. Scrub refuses 802.3 LLC framing and outer IP headers with unsupported embedded addresses. Protocol payloads, including IP addresses inside PPPoE and MPLS, are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
 
@@ -97,12 +114,21 @@ impl Pseudonyms {
     }
 }
 
-impl Generate for Scrub {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+impl Spec for Scrub {
+    const PUBLISHED: &'static [PublishedType] = &[PublishedType {
+        definition: "scrubSuccess",
+        command: "scrub",
+        rust_types: &["crate::commands::analyze::scrub::output::Report"],
+        events: &[],
+        example: "examples/documents/output-scrub-success.json",
+    }];
+    const OFFLINE: bool = true;
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.limits.resources(settings);
+    }
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         if self.path == self.write {
             return Err(CliError::new(
                 Kind::Usage,
@@ -166,21 +192,48 @@ impl Generate for Scrub {
             .map_err(|error| CliError::caused(Kind::Io, &error))?;
         staged.sync()?;
         staged.persist()?;
-        emit_stdout_document(
-            invocation,
-            &format!(
-                "frames={} mapped_ips={} mapped_macs={} payloads={} output={}\n",
-                report.frames_read,
-                pseudonyms.ipv4.len() + pseudonyms.ipv6.len(),
-                pseudonyms.macs.len(),
-                match self.truncate {
-                    Some(limit) => format!("truncated_to={limit}"),
-                    None => "retained".to_owned(),
-                },
-                self.write.display(),
-            ),
-        )?;
-        crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
+        let truncation = reader.truncation_notice();
+        let mapped_ips = pseudonyms.ipv4.len() + pseudonyms.ipv6.len();
+        let mapped_macs = pseudonyms.macs.len();
+        match invocation.format {
+            Format::Text => {
+                emit_stdout_document(
+                    invocation,
+                    &format!(
+                        "frames={} mapped_ips={} mapped_macs={} payloads={} output={}\n",
+                        report.frames_read,
+                        mapped_ips,
+                        mapped_macs,
+                        match self.truncate {
+                            Some(limit) => format!("truncated_to={limit}"),
+                            None => "retained".to_owned(),
+                        },
+                        self.write.display(),
+                    ),
+                )?;
+                crate::input::emit_truncation_warning_stderr(truncation)?;
+            }
+            Format::Json => {
+                let payload = output::Report {
+                    frames: report.frames_read,
+                    mapped_ips,
+                    mapped_macs,
+                    payloads: if self.truncate.is_some() {
+                        "truncated"
+                    } else {
+                        "retained"
+                    },
+                    truncate_bytes: self.truncate,
+                    output: self.write.display().to_string(),
+                };
+                emit_published(
+                    invocation,
+                    Command::Scrub,
+                    Published::new(payload, crate::input::truncation_diagnostics(truncation)),
+                )?;
+            }
+            other => other.unreachable(),
+        }
         Ok(CommandExit::SUCCESS)
     }
 }

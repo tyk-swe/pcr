@@ -1,0 +1,19 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.first-hop/v1",
+  "command": "first-hop",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "frames_read": 1,
+    "identities_truncated": false,
+    "multiple_dhcp": false,
+    "multiple_dhcpv6": false,
+    "multiple_routers": false,
+    "arp_conflicts": [],
+    "dhcp_servers": [],
+    "dhcpv6_servers": [],
+    "router_advertisers": []
+  },
+  "diagnostics": []
+}

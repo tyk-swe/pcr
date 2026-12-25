@@ -1,0 +1,60 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.findings-diff/v1",
+  "command": "findings-diff",
+  "mode": "stream",
+  "seq": 2,
+  "event": "complete",
+  "status": "success",
+  "result": {
+    "before_kind": "hunt",
+    "after_kind": "hunt",
+    "new_count": 0,
+    "still_present_count": 2,
+    "fixed_count": 0,
+    "severity_changed_count": 0,
+    "changes": [
+      {
+        "status": "still_present",
+        "rule_id": "ioc.match",
+        "subject": "192.0.2.1",
+        "before": 8,
+        "after": 8,
+        "before_severities": [
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high"
+        ],
+        "after_severities": [
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high",
+          "high"
+        ]
+      },
+      {
+        "status": "still_present",
+        "rule_id": "ioc.match",
+        "subject": "api.example.test",
+        "before": 1,
+        "after": 1,
+        "before_severities": [
+          "high"
+        ],
+        "after_severities": [
+          "high"
+        ]
+      }
+    ]
+  },
+  "diagnostics": []
+}

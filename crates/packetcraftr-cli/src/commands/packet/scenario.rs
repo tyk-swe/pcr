@@ -19,9 +19,24 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::command_options::{link_type, parse_timestamp};
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
+
+pub(crate) mod output {
+    use super::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct Report {
+        pub(crate) label: String,
+        pub(crate) frames: u64,
+        pub(crate) capture: String,
+        pub(crate) labels: String,
+    }
+}
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Generate a deterministic labelled synthetic capture from a packetcraftr.scenario/v1 document. Each step names one packet expression or packet document, a ground-truth label, its delay before each generated frame, and a repeat count. Frames are built offline with default addresses and checksums, never sent, and the side labels file records every frame index, timestamp offset, step, tags, and exact byte digest. Both destinations must be new files.
 
@@ -95,12 +110,17 @@ fn validate_root(packet: &BuiltPacket, link_type: LinkType) -> Result<(), CliErr
     Ok(())
 }
 
-impl Generate for ScenarioBuild {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+impl Spec for ScenarioBuild {
+    const PUBLISHED: &'static [PublishedType] = &[PublishedType {
+        definition: "scenarioBuildSuccess",
+        command: "scenario-build",
+        rust_types: &["crate::commands::packet::scenario::output::Report"],
+        events: &[],
+        example: "examples/documents/output-scenario-build-success.json",
+    }];
+    const OFFLINE: bool = true;
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         let same_destination = crate::staged_output::same_destination;
         if same_destination(&self.write, &self.labels)
             || same_destination(&self.path, &self.write)
@@ -235,16 +255,34 @@ impl Generate for ScenarioBuild {
                 error
             },
         )?;
-        emit_stdout_document(
-            invocation,
-            &format!(
-                "scenario label={} frames={} capture={} labels={}\n",
-                scenario.label,
-                frame_number,
-                self.write.display(),
-                self.labels.display(),
-            ),
-        )?;
+        match invocation.format {
+            Format::Text => {
+                emit_stdout_document(
+                    invocation,
+                    &format!(
+                        "scenario label={} frames={} capture={} labels={}\n",
+                        scenario.label,
+                        frame_number,
+                        self.write.display(),
+                        self.labels.display(),
+                    ),
+                )?;
+            }
+            Format::Json => {
+                let payload = output::Report {
+                    label: scenario.label,
+                    frames: frame_number,
+                    capture: self.write.display().to_string(),
+                    labels: self.labels.display().to_string(),
+                };
+                emit_published(
+                    invocation,
+                    Command::ScenarioBuild,
+                    Published::new(payload, Vec::new()),
+                )?;
+            }
+            other => other.unreachable(),
+        }
         Ok(CommandExit::SUCCESS)
     }
 }

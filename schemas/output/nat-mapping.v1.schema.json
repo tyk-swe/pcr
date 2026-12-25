@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:nat-mapping:v1",
+  "title": "PacketcraftR nat-mapping output payload v1",
+  "description": "Success payload contract for the nat-mapping command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "nat-mapping"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.nat-mapping/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/natMappingSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/natMappingStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "natMappingSourceRecord": {
+      "type": "object",
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "natMappingResult": {
+      "type": "object",
+      "required": [
+        "records",
+        "behavior",
+        "sources"
+      ],
+      "properties": {
+        "records": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "behavior": {
+          "type": "string",
+          "enum": [
+            "no_receptions",
+            "preserved",
+            "stable_tuple",
+            "stable_address_varying_port",
+            "varying_address"
+          ]
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "natMappingSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "nat-mapping"
+        },
+        "result": {
+          "$ref": "#/$defs/natMappingResult"
+        }
+      }
+    },
+    "natMappingStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "nat-mapping"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "source"
+            },
+            "result": {
+              "$ref": "#/$defs/natMappingSourceRecord"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/natMappingResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

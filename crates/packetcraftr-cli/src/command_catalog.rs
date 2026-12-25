@@ -21,7 +21,7 @@ macro_rules! command_catalog {
             Fuzz(packet::fuzz::arguments::Args) = "fuzz" [Text, Json, Ndjson] => ("packet", "fuzz"),
             /// Write a synthetic capture with a ground-truth label for each frame.
             #[command(after_long_help = packet::scenario::AFTER_LONG_HELP)]
-            ScenarioBuild(packet::scenario::ScenarioBuild) [Text] => ("packet", "scenario-build"),
+            ScenarioBuild(packet::scenario::ScenarioBuild) = "scenario-build" [Text, Json] => ("packet", "scenario-build"),
             /// Stream frames from a classic PCAP or PCAPNG file.
             #[command(after_long_help = files::read::arguments::AFTER_LONG_HELP)]
             Read(files::read::arguments::Args) = "read" [Text, Json, Csv, Ndjson, Hex, Pcap, PcapNg] => ("files", "read"),
@@ -36,7 +36,7 @@ macro_rules! command_catalog {
             Rewrite(files::rewrite::arguments::Args) = "rewrite" [Text, Json, Ndjson] => ("files", "rewrite"),
             /// Write a pseudonymized PCAPNG copy of a capture for sharing.
             #[command(after_long_help = analyze::scrub::AFTER_LONG_HELP)]
-            Scrub(analyze::scrub::Scrub) [Text] => ("files", "scrub"),
+            Scrub(analyze::scrub::Scrub) = "scrub" [Text, Json] => ("files", "scrub"),
             /// Export streams and reassembled IP datagrams with their physical dependencies.
             #[command(after_long_help = files::export::arguments::AFTER_LONG_HELP)]
             Export(files::export::arguments::Args) = "export" [Text, Json, Ndjson] => ("files", "export"),
@@ -60,16 +60,16 @@ macro_rules! command_catalog {
             Follow(analyze::follow::arguments::Args) = "follow" [Text, Json, Ndjson, Hex, Raw] => ("analyze", "follow", AnalyzeOverview),
             /// Compare passive inventories from baseline and later captures.
             #[command(after_long_help = analyze::capture_diff::AFTER_LONG_HELP)]
-            CaptureDiff(analyze::capture_diff::CaptureDiff) [Text] => ("analyze", "capture-diff", AnalyzeOverview),
+            CaptureDiff(analyze::capture_diff::CaptureDiff) = "capture-diff" [Text, Json, Ndjson] => ("analyze", "capture-diff", AnalyzeOverview),
             /// Measure how much of an operator capture a sensor capture can see.
             #[command(after_long_help = analyze::capture_fidelity::AFTER_LONG_HELP)]
-            CaptureFidelity(analyze::capture_fidelity::CaptureFidelity) [Text] => ("analyze", "capture-fidelity", AnalyzeOverview),
+            CaptureFidelity(analyze::capture_fidelity::CaptureFidelity) = "capture-fidelity" [Text, Json] => ("analyze", "capture-fidelity", AnalyzeOverview),
             /// Compare ingress and egress captures under explicit identity rules.
             #[command(after_long_help = analyze::verify_forwarding::arguments::AFTER_LONG_HELP)]
             VerifyForwarding(analyze::verify_forwarding::arguments::Args) = "verify-forwarding" [Text, Json, Ndjson] => ("analyze", "verify-forwarding", AnalyzeOverview),
             /// Classify planned SYN observations in a recorded capture.
             #[command(after_long_help = analyze::tcp_vantage::AFTER_LONG_HELP)]
-            TcpVantage(analyze::tcp_vantage::TcpVantage) [Text] => ("analyze", "tcp-vantage", AnalyzeOverview),
+            TcpVantage(analyze::tcp_vantage::TcpVantage) = "tcp-vantage" [Text, Json, Ndjson] => ("analyze", "tcp-vantage", AnalyzeOverview),
             /// Inspect captured UDP/TCP DNS messages and transaction evidence.
             #[command(after_long_help = analyze::dns::arguments::AFTER_LONG_HELP)]
             DnsRead(analyze::dns::arguments::Args) = "dns-read" [Text, Json, Ndjson] => ("analyze", "dns", AnalyzeProtocol),
@@ -102,34 +102,34 @@ macro_rules! command_catalog {
             DnsAnomalies(analyze::security::Dns) = "dns-anomalies" [Text, Json, Ndjson] => ("analyze", "dns-anomalies", AnalyzeSecurity),
             /// Report ARP, DHCP and router-advertisement identity conflicts.
             #[command(after_long_help = analyze::first_hop::AFTER_LONG_HELP)]
-            FirstHop(analyze::first_hop::FirstHop) [Text] => ("analyze", "first-hop", AnalyzeSecurity),
+            FirstHop(analyze::first_hop::FirstHop) = "first-hop" [Text, Json, Ndjson] => ("analyze", "first-hop", AnalyzeSecurity),
             /// Show TLS metadata available to a defender without key logs.
             #[command(after_long_help = analyze::defender_view::AFTER_LONG_HELP)]
-            DefenderView(analyze::defender_view::DefenderView) [Text] => ("analyze", "defender-view", AnalyzeSecurity),
+            DefenderView(analyze::defender_view::DefenderView) = "defender-view" [Text, Json, Ndjson] => ("analyze", "defender-view", AnalyzeSecurity),
             /// Combine security results into a standalone local HTML assessment.
             #[command(after_long_help = "Accepts aggregate JSON from the security analysis and audit commands plus scan, differential, fuzz, exchange, and traceroute results, which are summarized as observations. Escapes captured content, records source-file hashes, and refuses existing HTML and Evidence bundle destinations.\n\nExample: packetcraftr analyze report hunt.json scan.json --html assessment.html --bundle bundle.json --scope-file scope.json")]
             Assessment(analyze::report::Assessment) = "report" [Text, Json] => ("analyze", "report", AnalyzeGovernance),
             /// Build a hash-chained engagement journal from aggregate JSON results.
             #[command(after_long_help = analyze::journal::BUILD_AFTER_LONG_HELP)]
-            JournalBuild(analyze::journal::Build) [Text] => ("analyze", "journal-build", AnalyzeGovernance),
+            JournalBuild(analyze::journal::Build) = "journal-build" [Text, Json] => ("analyze", "journal-build", AnalyzeGovernance),
             /// Verify an engagement journal and its supplied result files.
             #[command(after_long_help = analyze::journal::VERIFY_AFTER_LONG_HELP)]
-            JournalVerify(analyze::journal::Verify) [Text] => ("analyze", "journal-verify", AnalyzeGovernance),
+            JournalVerify(analyze::journal::Verify) = "journal-verify" [Text, Json] => ("analyze", "journal-verify", AnalyzeGovernance),
             /// Validate an Evidence bundle and any supplied source files.
             #[command(after_long_help = analyze::retest::BUNDLE_AFTER_LONG_HELP)]
-            BundleVerify(analyze::retest::BundleVerify) [Text] => ("analyze", "bundle-verify", AnalyzeGovernance),
+            BundleVerify(analyze::retest::BundleVerify) = "bundle-verify" [Text, Json] => ("analyze", "bundle-verify", AnalyzeGovernance),
             /// Build a retest checklist from an engagement journal and an optional evidence bundle.
             #[command(after_long_help = analyze::retest::PLAN_AFTER_LONG_HELP)]
-            RetestPlan(analyze::retest::RetestPlan) [Text] => ("analyze", "retest-plan", AnalyzeGovernance),
+            RetestPlan(analyze::retest::RetestPlan) = "retest-plan" [Text, Json, Ndjson] => ("analyze", "retest-plan", AnalyzeGovernance),
             /// Compare findings between two aggregate JSON results for retest.
             #[command(after_long_help = analyze::retest::FINDINGS_AFTER_LONG_HELP)]
-            FindingsDiff(analyze::retest::FindingsDiff) [Text] => ("analyze", "findings-diff", AnalyzeGovernance),
+            FindingsDiff(analyze::retest::FindingsDiff) = "findings-diff" [Text, Json, Ndjson] => ("analyze", "findings-diff", AnalyzeGovernance),
             /// Compare scoped endpoint states and scan coverage from native aggregate JSON.
             #[command(after_long_help = "Requires successful aggregate JSON from matching native scan methods. Missing endpoints are coverage changes, never presumed closed.\n\nExample: packetcraftr analyze scan-diff before.json after.json")]
             ScanDiff(analyze::scan_diff::ScanDiff) = "scan-diff" [Text, Json, Ndjson] => ("analyze", "scan-diff", AnalyzeGovernance),
             /// Passively report build, interface, and engagement scope readiness.
             #[command(after_long_help = network::preflight::AFTER_LONG_HELP)]
-            Preflight(network::preflight::Args) [Text] => ("network", "preflight", NetworkPassive),
+            Preflight(network::preflight::Args) = "preflight" [Text, Json] => ("network", "preflight", NetworkPassive),
             /// Enumerate local interfaces.
             #[command(after_long_help = network::interfaces::AFTER_LONG_HELP)]
             Interfaces(network::interfaces::Args) = "interfaces" [Text, Json] => ("network", "interfaces", NetworkPassive),
@@ -189,7 +189,7 @@ macro_rules! command_catalog {
             DifferentialJoin(network::differential::join::Args) = "differential-join" [Text, Json] => ("network", "differential-join", NetworkDifferential),
             /// Classify source address and port stability from recorded receptions.
             #[command(after_long_help = network::nat_mapping::AFTER_LONG_HELP)]
-            NatMapping(network::nat_mapping::NatMapping) [Text] => ("network", "nat-mapping", NetworkDifferential),
+            NatMapping(network::nat_mapping::NatMapping) = "nat-mapping" [Text, Json, Ndjson] => ("network", "nat-mapping", NetworkDifferential),
             /// List built-in protocols or describe one protocol.
             #[command(after_long_help = reference::protocols::AFTER_LONG_HELP)]
             Protocols(reference::protocols::Args) = "protocols" [Text, Json] => ("reference", "protocols"),

@@ -1,0 +1,269 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:defender-view:v1",
+  "title": "PacketcraftR defender-view output payload v1",
+  "description": "Success payload contract for the defender-view command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "defender-view"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.defender-view/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/defenderViewSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/defenderViewStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "codePointCount": {
+      "type": "object",
+      "required": [
+        "code",
+        "count"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "count": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defenderViewIndicator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "sni",
+                "alpn",
+                "ja3",
+                "ja4",
+                "ja3s"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "code",
+            "count"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "selected_version",
+                "cipher_suite"
+              ]
+            },
+            "code": {
+              "type": "string"
+            },
+            "count": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "defenderViewResult": {
+      "type": "object",
+      "required": [
+        "frames_read",
+        "frames_matched",
+        "tcp_streams",
+        "sessions",
+        "with_client",
+        "with_server",
+        "with_sni",
+        "without_sni",
+        "outer_sni",
+        "ech",
+        "sni",
+        "alpn",
+        "ja3",
+        "ja4",
+        "ja3s",
+        "selected_versions",
+        "cipher_suites"
+      ],
+      "properties": {
+        "frames_read": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "frames_matched": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "tcp_streams": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sessions": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "with_client": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "with_server": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "with_sni": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "without_sni": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "outer_sni": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "ech": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sni": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "alpn": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ja3": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ja4": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ja3s": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selected_versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/codePointCount"
+          }
+        },
+        "cipher_suites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/codePointCount"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "defenderViewSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "defender-view"
+        },
+        "result": {
+          "$ref": "#/$defs/defenderViewResult"
+        }
+      }
+    },
+    "defenderViewStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "defender-view"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "indicator"
+            },
+            "result": {
+              "$ref": "#/$defs/defenderViewIndicator"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/defenderViewResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

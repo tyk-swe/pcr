@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use packetcraftr_core::diagnostic::Diagnostic;
 use packetcraftr_core::error::{Classification, Kind};
 use packetcraftr_core::frame::Frame;
 
@@ -14,7 +15,7 @@ pub(crate) fn read_frames(
     path: &Path,
     arguments: OfflineCaptureLimitsArgs,
     label: Option<&str>,
-) -> Result<Vec<Frame>, CliError> {
+) -> Result<(Vec<Frame>, Vec<Diagnostic>), CliError> {
     let max_frames = arguments.max_frames;
     let max_bytes = arguments.max_bytes;
     let limits = arguments.limits()?;
@@ -42,13 +43,13 @@ pub(crate) fn read_frames(
             ));
         }
     }
-    if let Some(notice) = reader.truncation_notice() {
-        match label {
-            Some(label) => crate::terminal::render_diagnostics_stderr(&[
-                crate::input::labeled_truncation_diagnostic(label, notice),
-            ])?,
-            None => crate::input::emit_truncation_warning_stderr(Some(notice))?,
-        }
-    }
-    Ok(frames)
+    let diagnostics = match label {
+        Some(label) => reader
+            .truncation_notice()
+            .map(|notice| crate::input::labeled_truncation_diagnostic(label, notice))
+            .into_iter()
+            .collect(),
+        None => crate::input::truncation_diagnostics(reader.truncation_notice()),
+    };
+    Ok((frames, diagnostics))
 }

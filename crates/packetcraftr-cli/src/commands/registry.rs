@@ -407,4 +407,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn only_reference_documentation_and_topics_use_generate() {
+        let published: BTreeSet<&str> = Command::ALL
+            .iter()
+            .map(|command| command.as_str())
+            .collect();
+        let unpublished: BTreeSet<(&str, &str)> = INVENTORY
+            .iter()
+            .filter(|entry| !published.contains(entry.identifier))
+            .map(|entry| (entry.group, entry.name))
+            .collect();
+        let expected = BTreeSet::from([("reference", "topics"), ("reference", "documentation")]);
+        assert_eq!(
+            unpublished, expected,
+            "every non-reference operational command must implement Spec and declare output formats"
+        );
+    }
 }

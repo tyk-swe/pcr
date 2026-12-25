@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:journal-build:v1",
+  "title": "PacketcraftR journal-build output payload v1",
+  "description": "Success payload contract for the journal-build command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "journal-build"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.journal-build/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/journalBuildSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "journalBuildResult": {
+      "type": "object",
+      "required": [
+        "label",
+        "records",
+        "head",
+        "file"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "records": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "head": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "journalBuildSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "journal-build"
+        },
+        "result": {
+          "$ref": "#/$defs/journalBuildResult"
+        }
+      }
+    }
+  }
+}

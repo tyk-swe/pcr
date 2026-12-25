@@ -10,10 +10,61 @@ use packetcraftr_core::error::Kind;
 
 use crate::command_options::{DecodeArgs, OfflineLimitsArgs};
 use crate::commands::offline_analysis::prepare;
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
-use crate::output::contract::Format;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
+
+pub(in crate::commands) mod output {
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct CodePointCount {
+        pub(crate) code: String,
+        pub(crate) count: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct Report {
+        pub(crate) frames_read: u64,
+        pub(crate) frames_matched: u64,
+        pub(crate) tcp_streams: u64,
+        pub(crate) sessions: u64,
+        pub(crate) with_client: u64,
+        pub(crate) with_server: u64,
+        pub(crate) with_sni: u64,
+        pub(crate) without_sni: u64,
+        pub(crate) outer_sni: u64,
+        pub(crate) ech: u64,
+        pub(crate) sni: Vec<String>,
+        pub(crate) alpn: Vec<String>,
+        pub(crate) ja3: Vec<String>,
+        pub(crate) ja4: Vec<String>,
+        pub(crate) ja3s: Vec<String>,
+        pub(crate) selected_versions: Vec<CodePointCount>,
+        pub(crate) cipher_suites: Vec<CodePointCount>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub(crate) enum IndicatorRecord {
+        Sni { value: String },
+        Alpn { value: String },
+        Ja3 { value: String },
+        Ja4 { value: String },
+        Ja3s { value: String },
+        SelectedVersion { code: String, count: u64 },
+        CipherSuite { code: String, count: u64 },
+    }
+
+    impl crate::output::stream::StreamRecord for IndicatorRecord {
+        fn event_name(&self) -> &'static str {
+            "indicator"
+        }
+    }
+}
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Show the TCP TLS detection surface available without key logs. Sessions are assembled exactly as analyze tls assembles them, then reduced to the metadata a defender can still use: SNI presence and Encrypted ClientHello outer-name status, offered and selected ALPN, versions, cipher suites, and JA3, JA3S and JA4 fingerprints. No key log is accepted, no application data is decrypted, and QUIC stays with analyze quic and analyze http3.
 
@@ -139,7 +190,26 @@ impl Aggregate {
     }
 }
 
-impl Generate for DefenderView {
+impl Spec for DefenderView {
+    const PUBLISHED: &'static [PublishedType] = &[
+        PublishedType {
+            definition: "defenderViewSuccess",
+            command: "defender-view",
+            rust_types: &["crate::commands::analyze::defender_view::output::Report"],
+            events: &[],
+            example: "examples/documents/output-defender-view-success.json",
+        },
+        PublishedType {
+            definition: "defenderViewStreamSuccess",
+            command: "defender-view",
+            rust_types: &[
+                "crate::commands::analyze::defender_view::output::IndicatorRecord",
+                "crate::commands::analyze::defender_view::output::Report",
+            ],
+            events: &["complete", "indicator"],
+            example: "examples/documents/output-defender-view-complete.json",
+        },
+    ];
     const OFFLINE: bool = true;
 
     fn run_time(&self) -> Option<&dyn crate::command_options::Bounded> {
@@ -158,11 +228,7 @@ impl Generate for DefenderView {
         );
     }
 
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         if self.max_tls_buffer_bytes < analysis::tls::MAX_DIRECTION_BUFFER {
             return Err(CliError::classified(analysis::Error::InvalidLimit {
                 field: "--max-tls-buffer-bytes",
@@ -194,47 +260,158 @@ impl Generate for DefenderView {
             )
             .map_err(CliError::classified)?;
 
-        let mut text = format!(
-            "frames_read={} frames_matched={} tcp_streams={} sessions={} with_client={} with_server={} with_sni={} without_sni={} outer_sni={} ech={} distinct_ja3={} distinct_ja4={} distinct_ja3s={} distinct_sni={} distinct_alpn={}\n",
-            outcome.run.frames_read,
-            outcome.run.frames_matched,
-            outcome.summary.tcp_streams,
-            aggregate.sessions,
-            aggregate.with_client,
-            aggregate.with_server,
-            aggregate.with_sni,
-            aggregate.without_sni,
-            aggregate.outer_sni,
-            aggregate.ech,
-            aggregate.ja3.len(),
-            aggregate.ja4.len(),
-            aggregate.ja3s.len(),
-            aggregate.sni.len(),
-            aggregate.alpn.len(),
-        );
-        for value in &aggregate.sni {
-            text.push_str(&format!("sni {}\n", crate::terminal::escaped(value)));
+        let truncation = reader.truncation_notice();
+        match invocation.format {
+            Format::Text => {
+                let mut text = format!(
+                    "frames_read={} frames_matched={} tcp_streams={} sessions={} with_client={} with_server={} with_sni={} without_sni={} outer_sni={} ech={} distinct_ja3={} distinct_ja4={} distinct_ja3s={} distinct_sni={} distinct_alpn={}\n",
+                    outcome.run.frames_read,
+                    outcome.run.frames_matched,
+                    outcome.summary.tcp_streams,
+                    aggregate.sessions,
+                    aggregate.with_client,
+                    aggregate.with_server,
+                    aggregate.with_sni,
+                    aggregate.without_sni,
+                    aggregate.outer_sni,
+                    aggregate.ech,
+                    aggregate.ja3.len(),
+                    aggregate.ja4.len(),
+                    aggregate.ja3s.len(),
+                    aggregate.sni.len(),
+                    aggregate.alpn.len(),
+                );
+                for value in &aggregate.sni {
+                    text.push_str(&format!("sni {}\n", crate::terminal::escaped(value)));
+                }
+                for value in &aggregate.alpn {
+                    text.push_str(&format!("alpn {}\n", crate::terminal::escaped(value)));
+                }
+                for value in &aggregate.ja3 {
+                    text.push_str(&format!("ja3 {}\n", crate::terminal::escaped(value)));
+                }
+                for value in &aggregate.ja4 {
+                    text.push_str(&format!("ja4 {}\n", crate::terminal::escaped(value)));
+                }
+                for value in &aggregate.ja3s {
+                    text.push_str(&format!("ja3s {}\n", crate::terminal::escaped(value)));
+                }
+                for (version, count) in &aggregate.selected_versions {
+                    text.push_str(&format!("selected_version 0x{version:04x} count={count}\n"));
+                }
+                for (cipher, count) in &aggregate.cipher_suites {
+                    text.push_str(&format!("cipher_suite 0x{cipher:04x} count={count}\n"));
+                }
+                emit_stdout_document(invocation, &text)?;
+                crate::input::emit_truncation_warning_stderr(truncation)?;
+            }
+            Format::Json | Format::Ndjson => {
+                let diagnostics = crate::input::truncation_diagnostics(truncation);
+                let report = output::Report {
+                    frames_read: outcome.run.frames_read,
+                    frames_matched: outcome.run.frames_matched,
+                    tcp_streams: outcome.summary.tcp_streams,
+                    sessions: aggregate.sessions,
+                    with_client: aggregate.with_client,
+                    with_server: aggregate.with_server,
+                    with_sni: aggregate.with_sni,
+                    without_sni: aggregate.without_sni,
+                    outer_sni: aggregate.outer_sni,
+                    ech: aggregate.ech,
+                    sni: aggregate.sni.into_iter().collect(),
+                    alpn: aggregate.alpn.into_iter().collect(),
+                    ja3: aggregate.ja3.into_iter().collect(),
+                    ja4: aggregate.ja4.into_iter().collect(),
+                    ja3s: aggregate.ja3s.into_iter().collect(),
+                    selected_versions: aggregate
+                        .selected_versions
+                        .into_iter()
+                        .map(|(version, count)| output::CodePointCount {
+                            code: format!("0x{version:04x}"),
+                            count,
+                        })
+                        .collect(),
+                    cipher_suites: aggregate
+                        .cipher_suites
+                        .into_iter()
+                        .map(|(cipher, count)| output::CodePointCount {
+                            code: format!("0x{cipher:04x}"),
+                            count,
+                        })
+                        .collect(),
+                };
+                if invocation.format == Format::Json {
+                    emit_published(
+                        invocation,
+                        Command::DefenderView,
+                        Published::new(report, diagnostics),
+                    )?;
+                } else {
+                    for value in &report.sni {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::Sni {
+                                value: value.clone(),
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for value in &report.alpn {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::Alpn {
+                                value: value.clone(),
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for value in &report.ja3 {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::Ja3 {
+                                value: value.clone(),
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for value in &report.ja4 {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::Ja4 {
+                                value: value.clone(),
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for value in &report.ja3s {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::Ja3s {
+                                value: value.clone(),
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for entry in &report.selected_versions {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::SelectedVersion {
+                                code: entry.code.clone(),
+                                count: entry.count,
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    for entry in &report.cipher_suites {
+                        invocation.output.emit_published(Published::new(
+                            output::IndicatorRecord::CipherSuite {
+                                code: entry.code.clone(),
+                                count: entry.count,
+                            },
+                            Vec::new(),
+                        ))?;
+                    }
+                    invocation
+                        .output
+                        .complete_published(Published::new(report, diagnostics))?;
+                }
+            }
+            other => other.unreachable(),
         }
-        for value in &aggregate.alpn {
-            text.push_str(&format!("alpn {}\n", crate::terminal::escaped(value)));
-        }
-        for value in &aggregate.ja3 {
-            text.push_str(&format!("ja3 {}\n", crate::terminal::escaped(value)));
-        }
-        for value in &aggregate.ja4 {
-            text.push_str(&format!("ja4 {}\n", crate::terminal::escaped(value)));
-        }
-        for value in &aggregate.ja3s {
-            text.push_str(&format!("ja3s {}\n", crate::terminal::escaped(value)));
-        }
-        for (version, count) in &aggregate.selected_versions {
-            text.push_str(&format!("selected_version 0x{version:04x} count={count}\n"));
-        }
-        for (cipher, count) in &aggregate.cipher_suites {
-            text.push_str(&format!("cipher_suite 0x{cipher:04x} count={count}\n"));
-        }
-        emit_stdout_document(invocation, &text)?;
-        crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
         Ok(CommandExit::SUCCESS)
     }
 }

@@ -1,0 +1,20 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.capture-fidelity/v1",
+  "command": "capture-fidelity",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "operator_frames": 1,
+    "sensor_frames": 1,
+    "exact_matches": 1,
+    "truncated_matches": 0,
+    "operator_only": 0,
+    "sensor_only": 0,
+    "visibility_percent": 100.0,
+    "link_type_mismatches": 0,
+    "max_abs_skew_ms": 0,
+    "median_abs_skew_ms": 0
+  },
+  "diagnostics": []
+}

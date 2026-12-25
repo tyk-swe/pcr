@@ -1,0 +1,16 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.tcp-vantage/v1",
+  "command": "tcp-vantage",
+  "mode": "stream",
+  "seq": 0,
+  "event": "complete",
+  "status": "success",
+  "result": {
+    "frames_read": 7,
+    "syn_observations": 0,
+    "variants_seen": 0,
+    "variants": []
+  },
+  "diagnostics": []
+}

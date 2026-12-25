@@ -1,5 +1,5 @@
 {
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "payload_schema": "packetcraftr.output.stats/v1",
   "command": "stats",
   "mode": "aggregate",

@@ -5953,6 +5953,747 @@ fn retest_plan_verifies_an_anchored_bundle_and_orders_steps() {
     assert!(!stdout(&output).contains("retest_plan"));
 }
 
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn repo_path(relative: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    assert!(path.is_file(), "repo fixture missing: {}", path.display());
+    path
+}
+
+#[test]
+fn published_v24_json_envelopes_cover_all_fourteen_commands() {
+    let dir = TempDir::new().unwrap();
+    let scenario_cap = dir.path().join("scenario.pcapng");
+    let scenario_labels = dir.path().join("scenario-labels.json");
+    let journal_out = dir.path().join("journal.json");
+    let scrubbed_out = dir.path().join("scrubbed.pcapng");
+    let empty_log = dir.path().join("receptions.ndjson");
+    std::fs::write(&empty_log, b"").unwrap();
+
+    let scope = repo_path("examples/documents/scope.json");
+    let scope_v2 = repo_path("examples/documents/scope-v2.json");
+    let scenario = repo_path("examples/documents/scenario.json");
+    let journal = repo_path("examples/documents/journal.json");
+    let bundle = repo_path("examples/documents/bundle.json");
+    let scan = repo_path("examples/documents/output-scan-success.json");
+    let hunt = repo_path("examples/documents/output-hunt-success.json");
+    let diff = repo_path("examples/documents/output-differential-success.json");
+    let dns_pcap = repo_path("examples/captures/dns-response.pcap");
+    let http_pcap = repo_path("examples/captures/http-stream.pcap");
+    let tls_pcap = repo_path("examples/captures/tls-handshake.pcapng");
+
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            "preflight",
+            vec![
+                "network".into(),
+                "preflight".into(),
+                "--scope-file".into(),
+                scope.display().to_string(),
+            ],
+        ),
+        (
+            "scenario-build",
+            vec![
+                "packet".into(),
+                "scenario-build".into(),
+                scenario.display().to_string(),
+                "--write".into(),
+                scenario_cap.display().to_string(),
+                "--labels".into(),
+                scenario_labels.display().to_string(),
+                "--link-type".into(),
+                "ethernet".into(),
+            ],
+        ),
+        (
+            "journal-build",
+            vec![
+                "analyze".into(),
+                "journal-build".into(),
+                "--label".into(),
+                "v24-test".into(),
+                "--journal".into(),
+                journal_out.display().to_string(),
+                "--scope-file".into(),
+                scope_v2.display().to_string(),
+                scan.display().to_string(),
+                hunt.display().to_string(),
+            ],
+        ),
+        (
+            "journal-verify",
+            vec![
+                "analyze".into(),
+                "journal-verify".into(),
+                journal.display().to_string(),
+                scan.display().to_string(),
+                hunt.display().to_string(),
+            ],
+        ),
+        (
+            "capture-fidelity",
+            vec![
+                "analyze".into(),
+                "capture-fidelity".into(),
+                dns_pcap.display().to_string(),
+                dns_pcap.display().to_string(),
+            ],
+        ),
+        (
+            "bundle-verify",
+            vec![
+                "analyze".into(),
+                "bundle-verify".into(),
+                bundle.display().to_string(),
+                scan.display().to_string(),
+                diff.display().to_string(),
+            ],
+        ),
+        (
+            "scrub",
+            vec![
+                "analyze".into(),
+                "scrub".into(),
+                dns_pcap.display().to_string(),
+                "--write".into(),
+                scrubbed_out.display().to_string(),
+                "--truncate".into(),
+                "128".into(),
+            ],
+        ),
+        (
+            "nat-mapping",
+            vec![
+                "network".into(),
+                "nat-mapping".into(),
+                empty_log.display().to_string(),
+                "--campaign".into(),
+                diff.display().to_string(),
+                "--expected-source".into(),
+                "192.0.2.1:40000".into(),
+            ],
+        ),
+        (
+            "tcp-vantage",
+            vec![
+                "analyze".into(),
+                "tcp-vantage".into(),
+                http_pcap.display().to_string(),
+                "--base-sequence".into(),
+                "100000".into(),
+                "--source".into(),
+                "192.0.2.10:40000".into(),
+                "--endpoint".into(),
+                "198.51.100.20:443".into(),
+                "--variants".into(),
+                "4".into(),
+                "--repeats".into(),
+                "3".into(),
+            ],
+        ),
+        (
+            "retest-plan",
+            vec![
+                "analyze".into(),
+                "retest-plan".into(),
+                "--journal".into(),
+                journal.display().to_string(),
+            ],
+        ),
+        (
+            "findings-diff",
+            vec![
+                "analyze".into(),
+                "findings-diff".into(),
+                hunt.display().to_string(),
+                hunt.display().to_string(),
+            ],
+        ),
+        (
+            "capture-diff",
+            vec![
+                "analyze".into(),
+                "capture-diff".into(),
+                dns_pcap.display().to_string(),
+                http_pcap.display().to_string(),
+            ],
+        ),
+        (
+            "first-hop",
+            vec![
+                "analyze".into(),
+                "first-hop".into(),
+                dns_pcap.display().to_string(),
+            ],
+        ),
+        (
+            "defender-view",
+            vec![
+                "analyze".into(),
+                "defender-view".into(),
+                tls_pcap.display().to_string(),
+            ],
+        ),
+    ];
+
+    for (expected_command, tail) in cases {
+        let mut args: Vec<String> = vec!["--output".into(), "json".into()];
+        args.extend(tail);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = assert_success(&run(&arg_refs), &arg_refs);
+        let doc: Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("{expected_command} invalid json: {e}\n{out}"));
+        assert_eq!(
+            doc["schema"], "packetcraftr.output/v24",
+            "{expected_command}"
+        );
+        assert_eq!(doc["command"], expected_command);
+        assert_eq!(
+            doc["payload_schema"],
+            format!("packetcraftr.output.{expected_command}/v1")
+        );
+        assert_eq!(doc["mode"], "aggregate");
+        assert_eq!(doc["status"], "success");
+        assert!(doc["result"].is_object(), "{expected_command}");
+    }
+}
+
+#[test]
+fn published_v24_ndjson_streams_are_contiguous_and_complete() {
+    let dir = TempDir::new().unwrap();
+    let empty_log = dir.path().join("receptions.ndjson");
+    std::fs::write(&empty_log, b"").unwrap();
+
+    let journal = repo_path("examples/documents/journal.json");
+    let hunt = repo_path("examples/documents/output-hunt-success.json");
+    let diff = repo_path("examples/documents/output-differential-success.json");
+    let dns_pcap = repo_path("examples/captures/dns-response.pcap");
+    let http_pcap = repo_path("examples/captures/http-stream.pcap");
+    let tls_pcap = repo_path("examples/captures/tls-handshake.pcapng");
+
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            "nat-mapping",
+            vec![
+                "network".into(),
+                "nat-mapping".into(),
+                empty_log.display().to_string(),
+                "--campaign".into(),
+                diff.display().to_string(),
+                "--expected-source".into(),
+                "192.0.2.1:40000".into(),
+            ],
+        ),
+        (
+            "tcp-vantage",
+            vec![
+                "analyze".into(),
+                "tcp-vantage".into(),
+                http_pcap.display().to_string(),
+                "--base-sequence".into(),
+                "100000".into(),
+                "--source".into(),
+                "192.0.2.10:40000".into(),
+                "--endpoint".into(),
+                "198.51.100.20:443".into(),
+                "--variants".into(),
+                "4".into(),
+                "--repeats".into(),
+                "3".into(),
+            ],
+        ),
+        (
+            "retest-plan",
+            vec![
+                "analyze".into(),
+                "retest-plan".into(),
+                "--journal".into(),
+                journal.display().to_string(),
+            ],
+        ),
+        (
+            "findings-diff",
+            vec![
+                "analyze".into(),
+                "findings-diff".into(),
+                hunt.display().to_string(),
+                hunt.display().to_string(),
+            ],
+        ),
+        (
+            "capture-diff",
+            vec![
+                "analyze".into(),
+                "capture-diff".into(),
+                dns_pcap.display().to_string(),
+                http_pcap.display().to_string(),
+            ],
+        ),
+        (
+            "first-hop",
+            vec![
+                "analyze".into(),
+                "first-hop".into(),
+                dns_pcap.display().to_string(),
+            ],
+        ),
+        (
+            "defender-view",
+            vec![
+                "analyze".into(),
+                "defender-view".into(),
+                tls_pcap.display().to_string(),
+            ],
+        ),
+    ];
+
+    for (expected_command, tail) in cases {
+        let mut args: Vec<String> = vec!["--output".into(), "ndjson".into()];
+        args.extend(tail);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = assert_success(&run(&arg_refs), &arg_refs);
+        let records: Vec<Value> = out
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!records.is_empty(), "{expected_command}");
+        for (idx, record) in records.iter().enumerate() {
+            assert_eq!(record["schema"], "packetcraftr.output/v24");
+            assert_eq!(record["command"], expected_command);
+            assert_eq!(
+                record["payload_schema"],
+                format!("packetcraftr.output.{expected_command}/v1")
+            );
+            assert_eq!(record["mode"], "stream");
+            assert_eq!(record["status"], "success");
+            assert_eq!(record["seq"], idx as u64, "{expected_command} seq {idx}");
+        }
+        assert_eq!(
+            records.last().unwrap()["event"],
+            "complete",
+            "{expected_command} must terminate with complete"
+        );
+    }
+}
+
+#[test]
+fn published_v24_commands_emit_json_error_envelopes_on_invalid_arguments() {
+    let cases: &[(&str, &[&str])] = &[
+        ("preflight", &["network", "preflight", "--no-such-flag"]),
+        (
+            "scenario-build",
+            &["packet", "scenario-build", "--no-such-flag"],
+        ),
+        (
+            "journal-build",
+            &["analyze", "journal-build", "--no-such-flag"],
+        ),
+        (
+            "journal-verify",
+            &["analyze", "journal-verify", "--no-such-flag"],
+        ),
+        (
+            "capture-fidelity",
+            &["analyze", "capture-fidelity", "--no-such-flag"],
+        ),
+        (
+            "bundle-verify",
+            &["analyze", "bundle-verify", "--no-such-flag"],
+        ),
+        ("scrub", &["analyze", "scrub", "--no-such-flag"]),
+        ("nat-mapping", &["network", "nat-mapping", "--no-such-flag"]),
+        ("tcp-vantage", &["analyze", "tcp-vantage", "--no-such-flag"]),
+        ("retest-plan", &["analyze", "retest-plan", "--no-such-flag"]),
+        (
+            "findings-diff",
+            &["analyze", "findings-diff", "--no-such-flag"],
+        ),
+        (
+            "capture-diff",
+            &["analyze", "capture-diff", "--no-such-flag"],
+        ),
+        ("first-hop", &["analyze", "first-hop", "--no-such-flag"]),
+        (
+            "defender-view",
+            &["analyze", "defender-view", "--no-such-flag"],
+        ),
+    ];
+
+    for (expected_command, tail) in cases {
+        let mut args = vec!["--output", "json"];
+        args.extend_from_slice(tail);
+        let output = run(&args);
+        assert!(!output.status.success(), "{expected_command} should fail");
+        let text = stdout(&output);
+        let doc: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{expected_command} error not json: {e}\n{text}"));
+        assert_eq!(doc["schema"], "packetcraftr.output/v24");
+        assert_eq!(doc["command"], *expected_command);
+        assert_eq!(doc["mode"], "aggregate");
+        assert_eq!(doc["status"], "error");
+        assert!(doc["error"]["code"].is_string());
+    }
+}
+
+#[test]
+fn journal_build_accepts_newly_published_operational_command_json() {
+    let dir = TempDir::new().unwrap();
+    let dns_pcap = repo_path("examples/captures/dns-response.pcap");
+    let http_pcap = repo_path("examples/captures/http-stream.pcap");
+
+    let preflight_json = dir.path().join("preflight.json");
+    let fidelity_json = dir.path().join("fidelity.json");
+    let diff_json = dir.path().join("capture-diff.json");
+    let journal_path = dir.path().join("ops-journal.json");
+
+    let preflight_out = assert_success(
+        &run(&["--output", "json", "network", "preflight"]),
+        &["--output", "json", "network", "preflight"],
+    );
+    std::fs::write(&preflight_json, preflight_out.as_bytes()).unwrap();
+
+    let fidelity_args = [
+        "--output",
+        "json",
+        "analyze",
+        "capture-fidelity",
+        dns_pcap.to_str().unwrap(),
+        dns_pcap.to_str().unwrap(),
+    ];
+    let fidelity_out = assert_success(&run(&fidelity_args), &fidelity_args);
+    std::fs::write(&fidelity_json, fidelity_out.as_bytes()).unwrap();
+
+    let diff_args = [
+        "--output",
+        "json",
+        "analyze",
+        "capture-diff",
+        dns_pcap.to_str().unwrap(),
+        http_pcap.to_str().unwrap(),
+    ];
+    let diff_out = assert_success(&run(&diff_args), &diff_args);
+    std::fs::write(&diff_json, diff_out.as_bytes()).unwrap();
+
+    let build_args = [
+        "--output",
+        "json",
+        "analyze",
+        "journal-build",
+        "--label",
+        "ops-v24",
+        "--journal",
+        journal_path.to_str().unwrap(),
+        preflight_json.to_str().unwrap(),
+        fidelity_json.to_str().unwrap(),
+        diff_json.to_str().unwrap(),
+    ];
+    let build_out = assert_success(&run(&build_args), &build_args);
+    let build_doc: Value = serde_json::from_str(&build_out).unwrap();
+    assert_eq!(build_doc["schema"], "packetcraftr.output/v24");
+    assert_eq!(build_doc["result"]["records"], 3);
+
+    let verify_args = [
+        "--output",
+        "json",
+        "analyze",
+        "journal-verify",
+        journal_path.to_str().unwrap(),
+        preflight_json.to_str().unwrap(),
+        fidelity_json.to_str().unwrap(),
+        diff_json.to_str().unwrap(),
+    ];
+    let verify_out = assert_success(&run(&verify_args), &verify_args);
+    let verify_doc: Value = serde_json::from_str(&verify_out).unwrap();
+    assert_eq!(verify_doc["schema"], "packetcraftr.output/v24");
+    assert_eq!(verify_doc["result"]["matched"], 3);
+    assert_eq!(verify_doc["result"]["unverified_records"], 0);
+    assert_eq!(verify_doc["result"]["valid"], true);
+}
+
+#[test]
+fn migrated_commands_forward_resource_presets_and_report_diagnostics() {
+    use packetcraftr_core::capture_file::{PcapNgOptions, Writer};
+    use packetcraftr_core::frame::{Frame, LinkType};
+
+    struct CaptureCase {
+        name: &'static str,
+        default_tail: Vec<String>,
+        preset_tail: Vec<String>,
+        override_tail: Vec<String>,
+    }
+
+    let dir = TempDir::new().unwrap();
+    let many_interfaces = dir.path().join("many-interfaces.pcapng");
+    {
+        let mut writer = Writer::pcapng_with_options(
+            std::fs::File::create(&many_interfaces).unwrap(),
+            PcapNgOptions::default(),
+        )
+        .unwrap();
+        for _ in 0..65 {
+            writer.add_interface(LinkType::ETHERNET).unwrap();
+        }
+        let sample = capture_frames(&capture_path("dns-response.pcap"));
+        let mut frame = Frame::new(
+            Some(std::time::UNIX_EPOCH),
+            LinkType::ETHERNET,
+            sample[0].clone(),
+        )
+        .unwrap();
+        frame.interface = Some(0);
+        writer.write_frame(&frame).unwrap();
+    }
+    let capture = many_interfaces.display().to_string();
+
+    let scrub_default = dir
+        .path()
+        .join("scrub-default.pcapng")
+        .display()
+        .to_string();
+    let scrub_preset = dir.path().join("scrub-preset.pcapng").display().to_string();
+    let scrub_override = dir
+        .path()
+        .join("scrub-override.pcapng")
+        .display()
+        .to_string();
+
+    let fidelity_tail = vec![
+        "analyze".into(),
+        "capture-fidelity".into(),
+        capture.clone(),
+        capture.clone(),
+    ];
+    let vantage_tail = vec![
+        "analyze".into(),
+        "tcp-vantage".into(),
+        capture.clone(),
+        "--base-sequence".into(),
+        "100000".into(),
+        "--source".into(),
+        "192.0.2.10:40000".into(),
+        "--endpoint".into(),
+        "198.51.100.20:443".into(),
+        "--variants".into(),
+        "4".into(),
+        "--repeats".into(),
+        "3".into(),
+    ];
+    let capture_cases = [
+        CaptureCase {
+            name: "capture-fidelity",
+            default_tail: fidelity_tail.clone(),
+            preset_tail: fidelity_tail.clone(),
+            override_tail: fidelity_tail,
+        },
+        CaptureCase {
+            name: "scrub",
+            default_tail: vec![
+                "analyze".into(),
+                "scrub".into(),
+                capture.clone(),
+                "--write".into(),
+                scrub_default,
+            ],
+            preset_tail: vec![
+                "analyze".into(),
+                "scrub".into(),
+                capture.clone(),
+                "--write".into(),
+                scrub_preset,
+            ],
+            override_tail: vec![
+                "analyze".into(),
+                "scrub".into(),
+                capture.clone(),
+                "--write".into(),
+                scrub_override,
+            ],
+        },
+        CaptureCase {
+            name: "tcp-vantage",
+            default_tail: vantage_tail.clone(),
+            preset_tail: vantage_tail.clone(),
+            override_tail: vantage_tail,
+        },
+    ];
+
+    let find_setting = |doc: &Value, name: &str| -> Value {
+        doc["resources"]["settings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing resources.settings in {doc}"))
+            .iter()
+            .find(|setting| setting["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing resource setting {name} in {doc}"))
+    };
+
+    for CaptureCase {
+        name,
+        default_tail,
+        preset_tail,
+        override_tail,
+    } in capture_cases
+    {
+        let mut default_args = vec!["--output".to_owned(), "json".to_owned()];
+        default_args.extend(default_tail);
+        assert_success(&run(&default_args), &default_args);
+
+        let mut preset_args = vec![
+            "--resource-preset".to_owned(),
+            "ci-v1".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+        ];
+        preset_args.extend(preset_tail);
+        let rejected = run(&preset_args);
+        assert!(
+            !rejected.status.success(),
+            "{name} should reject 65 interfaces under ci-v1 preset"
+        );
+        let err_doc: Value = serde_json::from_slice(&rejected.stdout)
+            .unwrap_or_else(|e| panic!("{name} invalid error json: {e}"));
+        assert_eq!(err_doc["status"], "error", "{name}: {err_doc}");
+
+        let mut override_args = vec![
+            "--resource-preset".to_owned(),
+            "ci-v1".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+            "--resource-diagnostics".to_owned(),
+        ];
+        override_args.extend(override_tail);
+        override_args.extend(["--max-interfaces".to_owned(), "128".to_owned()]);
+        let out = assert_success(&run(&override_args), &override_args);
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        for (setting_name, expected_value, expected_source) in [
+            ("--max-frames", 10_000_u64, "preset:ci-v1"),
+            ("--max-bytes", 16_777_216_u64, "preset:ci-v1"),
+            ("--max-encoded-bytes", 33_554_432_u64, "preset:ci-v1"),
+            ("--max-decoded-bytes", 33_554_432_u64, "preset:ci-v1"),
+            ("--max-frame-bytes", 1_048_576_u64, "preset:ci-v1"),
+            ("--max-interfaces", 128_u64, "override"),
+        ] {
+            let setting = find_setting(&doc, setting_name);
+            assert_eq!(setting["value"], expected_value, "{name} {setting}");
+            assert_eq!(setting["source"], expected_source, "{name} {setting}");
+            assert_eq!(setting["enabled"], true, "{name} {setting}");
+        }
+    }
+
+    let small_result = repo_path("examples/documents/output-scan-success.json");
+    let mut padded = std::fs::read(&small_result).unwrap();
+    padded.resize(2_200_000, b' ');
+    let large_result = dir.path().join("large-result.json");
+    std::fs::write(&large_result, &padded).unwrap();
+
+    let preset_journal = dir.path().join("preset-journal.json");
+    let large_journal = dir.path().join("large-journal.json");
+
+    let rejected_journal = dir.path().join("rejected-journal.json");
+    let build_preset_reject = [
+        "--resource-preset",
+        "ci-v1",
+        "--output",
+        "json",
+        "analyze",
+        "journal-build",
+        "--label",
+        "ci-test",
+        "--journal",
+        rejected_journal.to_str().unwrap(),
+        large_result.to_str().unwrap(),
+    ];
+    let rejected = run(&build_preset_reject);
+    assert!(
+        !rejected.status.success(),
+        "journal-build should enforce ci-v1 2 MiB max-result-bytes"
+    );
+
+    let build_override = [
+        "--resource-preset",
+        "ci-v1",
+        "--output",
+        "json",
+        "--resource-diagnostics",
+        "analyze",
+        "journal-build",
+        "--label",
+        "ci-test",
+        "--journal",
+        large_journal.to_str().unwrap(),
+        "--max-result-bytes",
+        "4194304",
+        large_result.to_str().unwrap(),
+    ];
+    let build_override_doc: Value =
+        serde_json::from_str(&assert_success(&run(&build_override), &build_override)).unwrap();
+    let setting = find_setting(&build_override_doc, "--max-result-bytes");
+    assert_eq!(setting["value"], 4_194_304_u64);
+    assert_eq!(setting["source"], "override");
+    assert_eq!(setting["enabled"], true);
+
+    let build_preset = [
+        "--resource-preset",
+        "ci-v1",
+        "--output",
+        "json",
+        "--resource-diagnostics",
+        "analyze",
+        "journal-build",
+        "--label",
+        "ci-small",
+        "--journal",
+        preset_journal.to_str().unwrap(),
+        small_result.to_str().unwrap(),
+    ];
+    let build_preset_doc: Value =
+        serde_json::from_str(&assert_success(&run(&build_preset), &build_preset)).unwrap();
+    let setting = find_setting(&build_preset_doc, "--max-result-bytes");
+    assert_eq!(setting["value"], 2_097_152_u64);
+    assert_eq!(setting["source"], "preset:ci-v1");
+    assert_eq!(setting["enabled"], true);
+
+    let verify_preset_reject = [
+        "--resource-preset",
+        "ci-v1",
+        "--output",
+        "json",
+        "analyze",
+        "journal-verify",
+        large_journal.to_str().unwrap(),
+        large_result.to_str().unwrap(),
+    ];
+    let rejected = run(&verify_preset_reject);
+    assert!(
+        !rejected.status.success(),
+        "journal-verify should enforce ci-v1 2 MiB max-result-bytes"
+    );
+
+    let verify_preset = [
+        "--resource-preset",
+        "ci-v1",
+        "--output",
+        "json",
+        "--resource-diagnostics",
+        "analyze",
+        "journal-verify",
+        preset_journal.to_str().unwrap(),
+        small_result.to_str().unwrap(),
+    ];
+    let verify_preset_doc: Value =
+        serde_json::from_str(&assert_success(&run(&verify_preset), &verify_preset)).unwrap();
+    let setting = find_setting(&verify_preset_doc, "--max-result-bytes");
+    assert_eq!(setting["value"], 2_097_152_u64);
+    assert_eq!(setting["source"], "preset:ci-v1");
+    assert_eq!(setting["enabled"], true);
+}
+
 fn run_with_stdin(args: &[impl AsRef<OsStr> + Debug], input: &[u8]) -> Output {
     use std::io::Write as _;
     use std::process::Stdio;
@@ -8911,24 +9652,7 @@ fn reference_topics_formats_lists_all_62_commands_including_generate_commands() 
         "expected all 62 subcommands, got {}",
         table.len()
     );
-    for command in [
-        "reference topics",
-        "reference documentation",
-        "network preflight",
-        "packet scenario-build",
-        "network nat-mapping",
-        "analyze journal-build",
-        "analyze journal-verify",
-        "analyze capture-fidelity",
-        "analyze tcp-vantage",
-        "analyze retest-plan",
-        "analyze findings-diff",
-        "analyze bundle-verify",
-        "analyze capture-diff",
-        "analyze first-hop",
-        "analyze defender-view",
-        "files scrub",
-    ] {
+    for command in ["reference topics", "reference documentation"] {
         let row = table
             .iter()
             .find(|line| line.trim_start().starts_with(command))
@@ -8938,7 +9662,35 @@ fn reference_topics_formats_lists_all_62_commands_including_generate_commands() 
             "expected text-only row for {command}, got: {row}"
         );
     }
-    for command in ["files split", "files dedup"] {
+    for command in [
+        "network preflight",
+        "packet scenario-build",
+        "analyze journal-build",
+        "analyze journal-verify",
+        "analyze capture-fidelity",
+        "analyze bundle-verify",
+        "files scrub",
+    ] {
+        let row = table
+            .iter()
+            .find(|line| line.trim_start().starts_with(command))
+            .unwrap_or_else(|| panic!("missing {command} from reference topics formats"));
+        assert!(
+            row.ends_with("  text, json"),
+            "expected text, json row for {command}, got: {row}"
+        );
+    }
+    for command in [
+        "files split",
+        "files dedup",
+        "network nat-mapping",
+        "analyze tcp-vantage",
+        "analyze retest-plan",
+        "analyze findings-diff",
+        "analyze capture-diff",
+        "analyze first-hop",
+        "analyze defender-view",
+    ] {
         let row = table
             .iter()
             .find(|line| line.trim_start().starts_with(command))
@@ -8966,96 +9718,8 @@ fn generate_commands_emit_structured_output_format_errors() {
             &["reference", "documentation", "--directory", "unused"],
             "reference documentation",
         ),
-        (&["network", "preflight"], "network preflight"),
-        (
-            &[
-                "packet",
-                "scenario-build",
-                "s.json",
-                "--write",
-                "o.pcapng",
-                "--labels",
-                "l.json",
-                "--link-type",
-                "ethernet",
-            ],
-            "packet scenario-build",
-        ),
-        (
-            &[
-                "network",
-                "nat-mapping",
-                "log.jsonl",
-                "--campaign",
-                "c.json",
-            ],
-            "network nat-mapping",
-        ),
-        (
-            &[
-                "analyze",
-                "journal-build",
-                "--label",
-                "lab",
-                "--journal",
-                "j.json",
-                "r.json",
-            ],
-            "analyze journal-build",
-        ),
-        (
-            &["analyze", "journal-verify", "j.json"],
-            "analyze journal-verify",
-        ),
-        (
-            &["analyze", "capture-fidelity", "a.pcap", "b.pcap"],
-            "analyze capture-fidelity",
-        ),
-        (
-            &[
-                "analyze",
-                "tcp-vantage",
-                "a.pcap",
-                "--base-sequence",
-                "1",
-                "--source",
-                "192.0.2.1:1000",
-                "--endpoint",
-                "198.51.100.1:443",
-                "--variants",
-                "1",
-                "--repeats",
-                "1",
-            ],
-            "analyze tcp-vantage",
-        ),
-        (
-            &["analyze", "retest-plan", "--journal", "j.json"],
-            "analyze retest-plan",
-        ),
-        (
-            &["analyze", "findings-diff", "a.json", "b.json"],
-            "analyze findings-diff",
-        ),
-        (
-            &["analyze", "bundle-verify", "b.json"],
-            "analyze bundle-verify",
-        ),
-        (
-            &["analyze", "capture-diff", "a.pcap", "b.pcap"],
-            "analyze capture-diff",
-        ),
-        (&["analyze", "first-hop", "a.pcap"], "analyze first-hop"),
-        (
-            &["analyze", "defender-view", "a.pcap"],
-            "analyze defender-view",
-        ),
-        (
-            &["files", "scrub", "a.pcap", "--write", "out.pcapng"],
-            "files scrub",
-        ),
     ];
-    assert_eq!(cases.len(), 16);
+    assert_eq!(cases.len(), 2);
 
     for (subcommand, path) in cases {
         let mut json_args = vec!["--output", "json"];
@@ -9071,7 +9735,7 @@ fn generate_commands_emit_structured_output_format_errors() {
             serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
                 panic!("{json_args:?} invalid JSON: {error}\n{}", stdout(&output))
             });
-        assert_eq!(envelope["schema"], "packetcraftr.output/v23");
+        assert_eq!(envelope["schema"], "packetcraftr.output/v24");
         assert!(envelope["command"].is_null());
         assert_eq!(envelope["mode"], "aggregate");
         assert_eq!(envelope["status"], "error");
@@ -9103,7 +9767,7 @@ fn generate_commands_emit_structured_output_format_errors() {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{ndjson_args:?}: {text}");
         let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(record["schema"], "packetcraftr.output/v23");
+        assert_eq!(record["schema"], "packetcraftr.output/v24");
         assert!(record["command"].is_null());
         assert_eq!(record["mode"], "stream");
         assert_eq!(record["event"], "error");
@@ -9133,7 +9797,7 @@ fn generate_commands_emit_structured_output_format_errors() {
         assert!(stderr.contains("text"), "{stderr}");
     }
 
-    let post_args = ["network", "preflight", "--output", "json"];
+    let post_args = ["reference", "topics", "--output", "json"];
     let output = run(&post_args);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
@@ -9148,7 +9812,7 @@ fn generate_commands_emit_structured_output_format_errors() {
 
     let alias_args = [
         "--output",
-        "json",
+        "ndjson",
         "analyze",
         "scrub",
         "a.pcap",
@@ -9158,39 +9822,22 @@ fn generate_commands_emit_structured_output_format_errors() {
     let output = run(&alias_args);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
-    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(envelope["error"]["code"], "cli.output_format");
+    let record: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(record["error"]["code"], "cli.output_format");
     assert!(
-        envelope["error"]["message"]
+        record["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("files scrub")),
-        "{envelope}"
+            .is_some_and(|message| message.contains("scrub")),
+        "{record}"
     );
-
-    let bounded_args = [
-        "--output",
-        "json",
-        "analyze",
-        "capture-diff",
-        "a.pcap",
-        "b.pcap",
-        "--max-duration-ms",
-        "1",
-    ];
-    let output = run(&bounded_args);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stderr.is_empty());
-    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(envelope["status"], "error");
-    assert_eq!(envelope["error"]["code"], "cli.output_format");
 
     let timed_ndjson_args = [
         "--output",
         "ndjson",
         "--output-timeout-ms",
         "50",
-        "network",
-        "preflight",
+        "reference",
+        "topics",
     ];
     let output = run(&timed_ndjson_args);
     assert_eq!(output.status.code(), Some(2));
@@ -9202,21 +9849,331 @@ fn generate_commands_emit_structured_output_format_errors() {
 
 #[test]
 fn leaf_help_lists_only_supported_output_formats() {
-    let args = ["network", "preflight", "--help"];
-    let help = assert_success(&run(&args), &args);
-    let output_block = help
+    let topics_args = ["reference", "topics", "--help"];
+    let topics_help = assert_success(&run(&topics_args), &topics_args);
+    let topics_block = topics_help
         .split_once("--output <FORMAT>")
         .expect("help documents --output")
         .1
         .split_once("\n\n")
         .map_or("", |(block, _)| block);
     assert!(
-        output_block.contains("[possible values: text]"),
-        "expected text-only possible values, got:\n{output_block}"
+        topics_block.contains("[possible values: text]"),
+        "expected text-only possible values, got:\n{topics_block}"
     );
     assert!(
-        !output_block.contains("json"),
-        "text-only command should not advertise json:\n{output_block}"
+        !topics_block.contains("json"),
+        "text-only command should not advertise json:\n{topics_block}"
+    );
+
+    let preflight_args = ["network", "preflight", "--help"];
+    let preflight_help = assert_success(&run(&preflight_args), &preflight_args);
+    let preflight_block = preflight_help
+        .split_once("--output <FORMAT>")
+        .expect("help documents --output")
+        .1
+        .split_once("\n\n")
+        .map_or("", |(block, _)| block);
+    assert!(
+        preflight_block.contains("[possible values: text, json]"),
+        "expected text, json possible values, got:\n{preflight_block}"
+    );
+    assert!(
+        !preflight_block.contains("ndjson"),
+        "json-only command should not advertise ndjson:\n{preflight_block}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_fidelity_json_preserves_skew_above_u64_max() {
+    fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
+        let total_len = (12 + body.len()) as u32;
+        let mut block = Vec::with_capacity(total_len as usize);
+        block.extend_from_slice(&block_type.to_le_bytes());
+        block.extend_from_slice(&total_len.to_le_bytes());
+        block.extend_from_slice(body);
+        block.extend_from_slice(&total_len.to_le_bytes());
+        block
+    }
+
+    fn one_second_tick_pcapng(ticks: u64, payload: &[u8]) -> Vec<u8> {
+        let mut shb = Vec::new();
+        shb.extend_from_slice(&0x1A2B_3C4D_u32.to_le_bytes());
+        shb.extend_from_slice(&1_u16.to_le_bytes());
+        shb.extend_from_slice(&0_u16.to_le_bytes());
+        shb.extend_from_slice(&(-1_i64).to_le_bytes());
+
+        let mut idb = Vec::new();
+        idb.extend_from_slice(&1_u16.to_le_bytes());
+        idb.extend_from_slice(&0_u16.to_le_bytes());
+        idb.extend_from_slice(&65_535_u32.to_le_bytes());
+        idb.extend_from_slice(&9_u16.to_le_bytes());
+        idb.extend_from_slice(&1_u16.to_le_bytes());
+        idb.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        idb.extend_from_slice(&0_u16.to_le_bytes());
+        idb.extend_from_slice(&0_u16.to_le_bytes());
+
+        let mut epb = Vec::new();
+        epb.extend_from_slice(&0_u32.to_le_bytes());
+        epb.extend_from_slice(&((ticks >> 32) as u32).to_le_bytes());
+        epb.extend_from_slice(&(ticks as u32).to_le_bytes());
+        epb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        epb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        epb.extend_from_slice(payload);
+        while epb.len() % 4 != 0 {
+            epb.push(0);
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&pcapng_block(0x0A0D_0D0A, &shb));
+        bytes.extend_from_slice(&pcapng_block(0x0000_0001, &idb));
+        bytes.extend_from_slice(&pcapng_block(0x0000_0006, &epb));
+        bytes
+    }
+
+    let dir = TempDir::new().unwrap();
+    let operator = dir.path().join("operator.pcapng");
+    let sensor = dir.path().join("sensor.pcapng");
+    let frame = [0xAA_u8; 24];
+    let delta_seconds: u64 = 20_000_000_000_000_000;
+    let expected_skew_ms: u128 = u128::from(delta_seconds) * 1_000;
+    assert!(expected_skew_ms > u128::from(u64::MAX));
+    std::fs::write(&operator, one_second_tick_pcapng(0, &frame)).unwrap();
+    std::fs::write(&sensor, one_second_tick_pcapng(delta_seconds, &frame)).unwrap();
+
+    let text_args = [
+        "analyze",
+        "capture-fidelity",
+        operator.to_str().unwrap(),
+        sensor.to_str().unwrap(),
+    ];
+    let text = assert_success(&run(&text_args), &text_args);
+    assert!(
+        text.contains(&format!("max_abs_skew_ms={expected_skew_ms}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("median_abs_skew_ms={expected_skew_ms}")),
+        "{text}"
+    );
+
+    let json_args = [
+        "--output",
+        "json",
+        "analyze",
+        "capture-fidelity",
+        operator.to_str().unwrap(),
+        sensor.to_str().unwrap(),
+    ];
+    let json_text = assert_success(&run(&json_args), &json_args);
+    assert!(
+        json_text.contains(&format!("\"max_abs_skew_ms\": {expected_skew_ms}")),
+        "{json_text}"
+    );
+    assert!(
+        json_text.contains(&format!("\"median_abs_skew_ms\": {expected_skew_ms}")),
+        "{json_text}"
+    );
+}
+
+#[test]
+fn retest_plan_ndjson_counts_full_stream_against_max_result_bytes() {
+    let journal = repo_path("examples/documents/journal.json");
+    let journal_arg = journal.to_str().unwrap();
+    for base_args in [
+        vec![
+            "--output",
+            "ndjson",
+            "analyze",
+            "retest-plan",
+            "--journal",
+            journal_arg,
+        ],
+        vec![
+            "--output",
+            "ndjson",
+            "--resource-diagnostics",
+            "analyze",
+            "retest-plan",
+            "--journal",
+            journal_arg,
+        ],
+    ] {
+        let probe_args = [&base_args[..], &["--max-result-bytes", "99999"]].concat();
+        let probe = assert_success(&run(&probe_args), &probe_args);
+        let baseline_limit = probe.len().to_string();
+        let baseline_args = [&base_args[..], &["--max-result-bytes", &baseline_limit]].concat();
+        let baseline = assert_success(&run(&baseline_args), &baseline_args);
+        let lines: Vec<&str> = baseline.lines().collect();
+        assert_eq!(lines.len(), 3, "{baseline}");
+        let full_bytes = baseline.len();
+        let complete: Value = serde_json::from_str(lines[2]).unwrap();
+        let report_compact_bytes = serde_json::to_vec(&complete["result"]).unwrap().len();
+        assert!(
+            full_bytes > report_compact_bytes + 100,
+            "stream ({full_bytes}) should significantly exceed single report ({report_compact_bytes})"
+        );
+
+        let exact = full_bytes.to_string();
+        let exact_args = [&base_args[..], &["--max-result-bytes", &exact]].concat();
+        let accepted = assert_success(&run(&exact_args), &exact_args);
+        assert_eq!(accepted.len(), full_bytes);
+
+        let short = (full_bytes - 1).to_string();
+        let short_args = [&base_args[..], &["--max-result-bytes", &short]].concat();
+        let rejected = run(&short_args);
+        assert_eq!(rejected.status.code(), Some(6), "{}", stdout(&rejected));
+        let out = stdout(&rejected);
+        let err_lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            err_lines.len(),
+            1,
+            "must not emit step records before failing: {out}"
+        );
+        let err: Value = serde_json::from_str(err_lines[0]).unwrap();
+        assert_eq!(err["event"], "error");
+        assert_eq!(err["seq"], 0);
+        assert_eq!(err["status"], "error");
+        assert_eq!(err["error"]["code"], "policy.security_limit");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("max_result_bytes")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn findings_diff_enforces_max_result_bytes_for_json_and_ndjson() {
+    let dir = TempDir::new().unwrap();
+    let make_hunt = |prefix: &str, count: usize| {
+        let findings: Vec<Value> = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "rule_id": format!("{prefix}.rule.{index:02}"),
+                    "severity": "medium",
+                    "subject": format!("{prefix}-subject-{index:02}.example.test"),
+                    "summary": "finding",
+                    "frames": [],
+                    "evidence": {},
+                    "remediation": "check",
+                    "complete": true
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "schema": "packetcraftr.output/v24",
+            "payload_schema": "packetcraftr.output.hunt/v1",
+            "command": "hunt",
+            "mode": "aggregate",
+            "status": "success",
+            "result": {
+                "kind": "hunt",
+                "findings": findings,
+                "completeness": {
+                    "complete": true,
+                    "reasons": []
+                },
+                "measurements": {},
+                "sources": []
+            },
+            "diagnostics": []
+        })
+    };
+    let before = dir.path().join("before.json");
+    let after = dir.path().join("after.json");
+    let before_bytes = serde_json::to_vec(&make_hunt("before", 6)).unwrap();
+    let after_bytes = serde_json::to_vec(&make_hunt("after", 6)).unwrap();
+    std::fs::write(&before, &before_bytes).unwrap();
+    std::fs::write(&after, &after_bytes).unwrap();
+    let max_input = before_bytes.len().max(after_bytes.len());
+
+    let json_args = [
+        "--output",
+        "json",
+        "analyze",
+        "findings-diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+    ];
+    let baseline_json = assert_success(&run(&json_args), &json_args);
+    let (_, tail) = baseline_json.split_once("\"result\":").unwrap();
+    let mut values =
+        serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<serde_json::Value>();
+    let _ = values.next().unwrap().unwrap();
+    let json_result_bytes = values.byte_offset();
+    assert!(
+        json_result_bytes > max_input,
+        "combined diff result ({json_result_bytes}) must exceed each input ({max_input})"
+    );
+
+    let exact_json = json_result_bytes.to_string();
+    let exact_json_args = [&json_args[..], &["--max-result-bytes", &exact_json]].concat();
+    assert_success(&run(&exact_json_args), &exact_json_args);
+
+    let short_json = (json_result_bytes - 1).to_string();
+    let short_json_args = [&json_args[..], &["--max-result-bytes", &short_json]].concat();
+    let rejected_json = run(&short_json_args);
+    assert_eq!(
+        rejected_json.status.code(),
+        Some(6),
+        "{}",
+        stdout(&rejected_json)
+    );
+    let err_doc: Value = serde_json::from_slice(&rejected_json.stdout).unwrap();
+    assert_eq!(err_doc["status"], "error");
+    assert_eq!(err_doc["error"]["code"], "policy.security_limit");
+    assert!(
+        err_doc["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("max_result_bytes")),
+        "{err_doc}"
+    );
+
+    let ndjson_args = [
+        "--output",
+        "ndjson",
+        "analyze",
+        "findings-diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+    ];
+    let baseline_ndjson = assert_success(&run(&ndjson_args), &ndjson_args);
+    let ndjson_bytes = baseline_ndjson.len();
+    assert!(ndjson_bytes > max_input);
+
+    let exact_ndjson = ndjson_bytes.to_string();
+    let exact_ndjson_args = [&ndjson_args[..], &["--max-result-bytes", &exact_ndjson]].concat();
+    assert_success(&run(&exact_ndjson_args), &exact_ndjson_args);
+
+    let short_ndjson = (ndjson_bytes - 1).to_string();
+    let short_ndjson_args = [&ndjson_args[..], &["--max-result-bytes", &short_ndjson]].concat();
+    let rejected_ndjson = run(&short_ndjson_args);
+    assert_eq!(
+        rejected_ndjson.status.code(),
+        Some(6),
+        "{}",
+        stdout(&rejected_ndjson)
+    );
+    let out = stdout(&rejected_ndjson);
+    let err_lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        err_lines.len(),
+        1,
+        "must not emit change records before failing: {out}"
+    );
+    let err: Value = serde_json::from_str(err_lines[0]).unwrap();
+    assert_eq!(err["event"], "error");
+    assert_eq!(err["seq"], 0);
+    assert_eq!(err["status"], "error");
+    assert_eq!(err["error"]["code"], "policy.security_limit");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("max_result_bytes")),
+        "{err}"
     );
 }
 

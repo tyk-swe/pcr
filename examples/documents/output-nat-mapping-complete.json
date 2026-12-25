@@ -1,0 +1,15 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.nat-mapping/v1",
+  "command": "nat-mapping",
+  "mode": "stream",
+  "seq": 0,
+  "event": "complete",
+  "status": "success",
+  "result": {
+    "records": 0,
+    "behavior": "no_receptions",
+    "sources": []
+  },
+  "diagnostics": []
+}

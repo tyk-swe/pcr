@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:first-hop:v1",
+  "title": "PacketcraftR first-hop output payload v1",
+  "description": "Success payload contract for the first-hop command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "first-hop"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.first-hop/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/firstHopSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/firstHopStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "arpConflict": {
+      "type": "object",
+      "required": [
+        "address",
+        "interface",
+        "broadcast_domain",
+        "mac_addresses"
+      ],
+      "properties": {
+        "address": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+        },
+        "interface": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+            }
+          ]
+        },
+        "broadcast_domain": {
+          "type": "string"
+        },
+        "mac_addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "firstHopObservation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address",
+            "interface",
+            "broadcast_domain",
+            "mac_addresses"
+          ],
+          "properties": {
+            "kind": {
+              "const": "arp_conflict"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            },
+            "interface": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+                }
+              ]
+            },
+            "broadcast_domain": {
+              "type": "string"
+            },
+            "mac_addresses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "server"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dhcp_server"
+            },
+            "server": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "server"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dhcpv6_server"
+            },
+            "server": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "router"
+          ],
+          "properties": {
+            "kind": {
+              "const": "router_advertiser"
+            },
+            "router": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "firstHopResult": {
+      "type": "object",
+      "required": [
+        "frames_read",
+        "identities_truncated",
+        "multiple_dhcp",
+        "multiple_dhcpv6",
+        "multiple_routers",
+        "arp_conflicts",
+        "dhcp_servers",
+        "dhcpv6_servers",
+        "router_advertisers"
+      ],
+      "properties": {
+        "frames_read": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "identities_truncated": {
+          "type": "boolean"
+        },
+        "multiple_dhcp": {
+          "type": "boolean"
+        },
+        "multiple_dhcpv6": {
+          "type": "boolean"
+        },
+        "multiple_routers": {
+          "type": "boolean"
+        },
+        "arp_conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/arpConflict"
+          }
+        },
+        "dhcp_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dhcpv6_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "router_advertisers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "firstHopSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "first-hop"
+        },
+        "result": {
+          "$ref": "#/$defs/firstHopResult"
+        }
+      }
+    },
+    "firstHopStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "first-hop"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "observation"
+            },
+            "result": {
+              "$ref": "#/$defs/firstHopObservation"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/firstHopResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

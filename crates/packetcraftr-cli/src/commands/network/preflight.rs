@@ -5,10 +5,14 @@ use std::fmt::Write as _;
 use std::time::SystemTime;
 
 use packetcraftr_netio::link::{Capability, Mode};
+use serde::Serialize;
 
 use crate::command_options::{InterfaceSelector, ScopeArgs};
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Preflight is passive: it sends no packet, resolves no name, and opens no capture. It reports what this build and each selected interface can do, and it validates an engagement scope file when one is given. Operating system permission for raw sockets or capture is not probed, because probing it would need the very operation preflight exists to avoid, so permission is always reported as not probed.
@@ -27,12 +31,54 @@ pub(crate) struct Args {
     pub(crate) scope: ScopeArgs,
 }
 
-impl Generate for Args {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _command_factory: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+pub(in crate::commands) mod output {
+    use super::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct BuildFeatures {
+        pub(crate) route: bool,
+        pub(crate) layer2: bool,
+        pub(crate) layer3: bool,
+        pub(crate) permission: &'static str,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct ScopeSummary {
+        pub(crate) label: String,
+        pub(crate) digest: String,
+        pub(crate) allowed: usize,
+        pub(crate) denied: usize,
+        pub(crate) window: &'static str,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct InterfaceRow {
+        pub(crate) name: String,
+        pub(crate) index: u32,
+        pub(crate) addresses: usize,
+        pub(crate) layer2: &'static str,
+        pub(crate) layer3: &'static str,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct Report {
+        pub(crate) build: BuildFeatures,
+        pub(crate) scope: Option<ScopeSummary>,
+        pub(crate) interfaces: Vec<InterfaceRow>,
+        pub(crate) interfaces_error: Option<String>,
+    }
+}
+
+impl Spec for Args {
+    const PUBLISHED: &'static [PublishedType] = &[PublishedType {
+        definition: "preflightSuccess",
+        command: "preflight",
+        rust_types: &["crate::commands::network::preflight::output::Report"],
+        events: &[],
+        example: "examples/documents/output-preflight-success.json",
+    }];
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         let selector = self
             .interface
             .as_ref()
@@ -61,11 +107,61 @@ impl Generate for Args {
                 window: window_state(scope.window),
             }
         });
-        emit_stdout_document(
-            invocation,
-            &render(&interfaces, scope.as_ref(), build_features()),
-        )?;
+        let features = build_features();
+        match invocation.format {
+            Format::Text => {
+                emit_stdout_document(invocation, &render(&interfaces, scope.as_ref(), features))?;
+            }
+            Format::Json => {
+                let report = build_report(&interfaces, scope.as_ref(), features);
+                emit_published(
+                    invocation,
+                    Command::Preflight,
+                    Published::new(report, Vec::new()),
+                )?;
+            }
+            other => other.unreachable(),
+        }
         Ok(CommandExit::SUCCESS)
+    }
+}
+
+fn build_report(
+    interfaces: &Result<Vec<Row>, String>,
+    scope: Option<&ScopeLine>,
+    features: Features,
+) -> output::Report {
+    let (rows, interfaces_error) = match interfaces {
+        Ok(rows) => (
+            rows.iter()
+                .map(|row| output::InterfaceRow {
+                    name: row.name.clone(),
+                    index: row.index,
+                    addresses: row.addresses,
+                    layer2: ready(features.layer2, row.capability.supports(Mode::Layer2)),
+                    layer3: ready(features.layer3, row.capability.supports(Mode::Layer3)),
+                })
+                .collect(),
+            None,
+        ),
+        Err(reason) => (Vec::new(), Some(reason.clone())),
+    };
+    output::Report {
+        build: output::BuildFeatures {
+            route: features.route,
+            layer2: features.layer2,
+            layer3: features.layer3,
+            permission: "not_probed",
+        },
+        scope: scope.map(|scope| output::ScopeSummary {
+            label: scope.label.clone(),
+            digest: scope.digest.clone(),
+            allowed: scope.allowed,
+            denied: scope.denied,
+            window: scope.window,
+        }),
+        interfaces: rows,
+        interfaces_error,
     }
 }
 

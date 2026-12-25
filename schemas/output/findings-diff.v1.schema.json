@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:findings-diff:v1",
+  "title": "PacketcraftR findings-diff output payload v1",
+  "description": "Success payload contract for the findings-diff command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "findings-diff"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.findings-diff/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/findingsDiffSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/findingsDiffStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "severity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "findingChange": {
+      "type": "object",
+      "required": [
+        "status",
+        "rule_id",
+        "subject",
+        "before",
+        "after",
+        "before_severities",
+        "after_severities"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "new",
+            "still_present",
+            "fixed",
+            "severity_changed"
+          ]
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "before": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "after": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "before_severities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/severity"
+          }
+        },
+        "after_severities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/severity"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "findingsDiffResult": {
+      "type": "object",
+      "required": [
+        "before_kind",
+        "after_kind",
+        "new_count",
+        "still_present_count",
+        "fixed_count",
+        "severity_changed_count",
+        "changes"
+      ],
+      "properties": {
+        "before_kind": {
+          "type": "string"
+        },
+        "after_kind": {
+          "type": "string"
+        },
+        "new_count": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "still_present_count": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "fixed_count": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "severity_changed_count": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/findingChange"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "findingsDiffSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "findings-diff"
+        },
+        "result": {
+          "$ref": "#/$defs/findingsDiffResult"
+        }
+      }
+    },
+    "findingsDiffStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "findings-diff"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "change"
+            },
+            "result": {
+              "$ref": "#/$defs/findingChange"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/findingsDiffResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

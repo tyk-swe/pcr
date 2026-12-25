@@ -3961,6 +3961,313 @@
           }
         }
       ]
+    },
+    "baseEnvelopeV24": {
+      "type": "object",
+      "required": [
+        "schema",
+        "command",
+        "mode",
+        "status",
+        "diagnostics"
+      ],
+      "properties": {
+        "schema": {
+          "const": "packetcraftr.output/v24"
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            null,
+            "build",
+            "dissect",
+            "protocols",
+            "plan",
+            "send",
+            "exchange",
+            "capture",
+            "expert",
+            "follow",
+            "read",
+            "replay",
+            "scan",
+            "stats",
+            "tls",
+            "traceroute",
+            "dns",
+            "fuzz",
+            "interfaces",
+            "routes",
+            "fragment",
+            "merge",
+            "dns-read",
+            "http",
+            "export",
+            "rewrite",
+            "verify-forwarding",
+            "http2",
+            "identify",
+            "identify-os",
+            "hunt",
+            "dns-anomalies",
+            "beacons",
+            "audit-tls",
+            "audit-http",
+            "scan-diff",
+            "report",
+            "messages",
+            "differential",
+            "differential-responder",
+            "differential-join",
+            "quic",
+            "inventory",
+            "http3",
+            "split",
+            "dedup",
+            "info",
+            "preflight",
+            "scenario-build",
+            "journal-build",
+            "journal-verify",
+            "capture-fidelity",
+            "bundle-verify",
+            "scrub",
+            "nat-mapping",
+            "tcp-vantage",
+            "retest-plan",
+            "findings-diff",
+            "capture-diff",
+            "first-hop",
+            "defender-view"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "aggregate",
+            "stream"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "success",
+            "error"
+          ]
+        },
+        "seq": {
+          "description": "Zero-based ordinal of this emitted NDJSON record within one command invocation. Records are contiguous, and domain identifiers remain in result or error context.",
+          "$ref": "#/$defs/uint64"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "stats": {
+          "$ref": "#/$defs/operationStats"
+        },
+        "event": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stream record discriminator; complete and error terminate the stream."
+        },
+        "resources": {
+          "$ref": "#/$defs/resourceReport"
+        },
+        "payload_schema": {
+          "type": "string",
+          "pattern": "^packetcraftr\\.output\\.[a-z0-9-]+/v1$",
+          "description": "Command payload schema identifier; present on every success envelope."
+        }
+      }
+    },
+    "aggregateErrorV24": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseEnvelopeV24"
+        },
+        {
+          "type": "object",
+          "required": [
+            "error"
+          ],
+          "properties": {
+            "mode": {
+              "const": "aggregate"
+            },
+            "status": {
+              "const": "error"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "seq"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "result"
+                    ]
+                  }
+                ]
+              },
+              {
+                "required": [
+                  "event"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "streamErrorV24": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseEnvelopeV24"
+        },
+        {
+          "type": "object",
+          "required": [
+            "seq",
+            "error",
+            "event"
+          ],
+          "properties": {
+            "mode": {
+              "const": "stream"
+            },
+            "status": {
+              "const": "error"
+            },
+            "event": {
+              "const": "error"
+            }
+          },
+          "not": {
+            "required": [
+              "result"
+            ]
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "aggregateSuccessEnvelopeV24": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseEnvelopeV24"
+        },
+        {
+          "type": "object",
+          "required": [
+            "result",
+            "payload_schema"
+          ],
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "mode": {
+              "const": "aggregate"
+            },
+            "status": {
+              "const": "success"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "seq"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "error"
+                    ]
+                  }
+                ]
+              },
+              {
+                "required": [
+                  "event"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "streamSuccessEnvelopeV24": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseEnvelopeV24"
+        },
+        {
+          "type": "object",
+          "required": [
+            "seq",
+            "result",
+            "event",
+            "payload_schema"
+          ],
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "mode": {
+              "const": "stream"
+            },
+            "status": {
+              "const": "success"
+            }
+          },
+          "not": {
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ]
+    },
+    "aggregateSuccessPayloadEnvelope": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/aggregateSuccessEnvelope"
+        },
+        {
+          "$ref": "#/$defs/aggregateSuccessEnvelopeV24"
+        }
+      ]
+    },
+    "streamSuccessPayloadEnvelope": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/streamSuccessEnvelope"
+        },
+        {
+          "$ref": "#/$defs/streamSuccessEnvelopeV24"
+        }
+      ]
     }
   }
 }

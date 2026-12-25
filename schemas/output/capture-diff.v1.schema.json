@@ -1,0 +1,376 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:capture-diff:v1",
+  "title": "PacketcraftR capture-diff output payload v1",
+  "description": "Success payload contract for the capture-diff command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "capture-diff"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.capture-diff/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/captureDiffSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/captureDiffStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "hostPort": {
+      "type": "object",
+      "required": [
+        "address",
+        "transport",
+        "port"
+      ],
+      "properties": {
+        "address": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "tcp",
+            "udp"
+          ]
+        },
+        "port": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+        }
+      },
+      "additionalProperties": false
+    },
+    "macChange": {
+      "type": "object",
+      "required": [
+        "address",
+        "before",
+        "after"
+      ],
+      "properties": {
+        "address": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+        },
+        "before": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "after": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "captureDiffChange": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address"
+          ],
+          "properties": {
+            "kind": {
+              "const": "new_host"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gone_host"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address",
+            "transport",
+            "port"
+          ],
+          "properties": {
+            "kind": {
+              "const": "new_port"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "tcp",
+                "udp"
+              ]
+            },
+            "port": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address",
+            "transport",
+            "port"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gone_port"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "tcp",
+                "udp"
+              ]
+            },
+            "port": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "protocol"
+          ],
+          "properties": {
+            "kind": {
+              "const": "new_protocol"
+            },
+            "protocol": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "protocol"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gone_protocol"
+            },
+            "protocol": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "address",
+            "before",
+            "after"
+          ],
+          "properties": {
+            "kind": {
+              "const": "mac_change"
+            },
+            "address": {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+            },
+            "before": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "after": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "captureDiffResult": {
+      "type": "object",
+      "required": [
+        "before_frames",
+        "after_frames",
+        "new_hosts",
+        "gone_hosts",
+        "new_ports",
+        "gone_ports",
+        "new_protocols",
+        "gone_protocols",
+        "mac_changes"
+      ],
+      "properties": {
+        "before_frames": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "after_frames": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "new_hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+          }
+        },
+        "gone_hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipAddress"
+          }
+        },
+        "new_ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hostPort"
+          }
+        },
+        "gone_ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hostPort"
+          }
+        },
+        "new_protocols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gone_protocols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mac_changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/macChange"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "captureDiffSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "capture-diff"
+        },
+        "result": {
+          "$ref": "#/$defs/captureDiffResult"
+        }
+      }
+    },
+    "captureDiffStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "capture-diff"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "change"
+            },
+            "result": {
+              "$ref": "#/$defs/captureDiffChange"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/captureDiffResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

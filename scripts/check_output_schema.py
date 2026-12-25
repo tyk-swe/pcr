@@ -81,8 +81,41 @@ RUNTIME_COMMANDS = (
                     'examples/documents/output-scan-success.json',
                     'examples/documents/output-scan-qualified.json'), True),
     RuntimeCommand(('--output', 'json', 'reference', 'protocols'), True),
+    RuntimeCommand(('--output', 'json', 'network', 'preflight',
+                    '--scope-file', 'examples/documents/scope.json'), True),
+    RuntimeCommand(('--output', 'json', 'analyze', 'journal-verify',
+                    'examples/documents/journal.json',
+                    'examples/documents/output-scan-success.json',
+                    'examples/documents/output-hunt-success.json'), True),
+    RuntimeCommand(('--output', 'json', 'analyze', 'capture-fidelity',
+                    'examples/captures/dns-response.pcap',
+                    'examples/captures/dns-response.pcap'), True),
+    RuntimeCommand(('--output', 'json', 'analyze', 'bundle-verify',
+                    'examples/documents/bundle.json',
+                    'examples/documents/output-scan-success.json',
+                    'examples/documents/output-differential-success.json'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'tcp-vantage',
+                    'examples/captures/http-stream.pcap',
+                    '--base-sequence', '100000',
+                    '--source', '192.0.2.10:40000',
+                    '--endpoint', '198.51.100.20:443',
+                    '--variants', '4', '--repeats', '3'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'retest-plan',
+                    '--journal', 'examples/documents/journal.json'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'findings-diff',
+                    'examples/documents/output-hunt-success.json',
+                    'examples/documents/output-hunt-success.json'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'capture-diff',
+                    'examples/captures/dns-response.pcap',
+                    'examples/captures/http-stream.pcap'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'first-hop',
+                    'examples/captures/dns-response.pcap'), True),
+    RuntimeCommand(('--output', 'ndjson', 'analyze', 'defender-view',
+                    'examples/captures/tls-handshake.pcapng'), True),
     RuntimeCommand(('--output', 'json', 'files', 'read', 'examples/captures/missing.pcap',
                     '--field', 'frame.number'), False),
+    RuntimeCommand(('--output', 'json', 'analyze', 'journal-verify',
+                    'examples/documents/missing-journal.json'), False),
 )
 
 
@@ -211,7 +244,18 @@ def load_schema_set(root: Path, identity: Identity) -> SchemaSet:
                 raise CheckError(f'schemas/output: duplicate definition {name!r}')
             merged_definitions[name] = _localize_common_refs(definition)
     modes: dict[str, dict[str, set[str]]] = {}
-    shells = {f'{COMMON_URN}#/$defs/{mode}SuccessEnvelope': mode for mode in ('aggregate', 'stream')}
+    shells = {
+        f'{COMMON_URN}#/$defs/{mode}SuccessEnvelope': mode
+        for mode in ('aggregate', 'stream')
+    }
+    shells.update({
+        f'{COMMON_URN}#/$defs/{mode}SuccessEnvelopeV24': mode
+        for mode in ('aggregate', 'stream')
+    })
+    shells.update({
+        f'{COMMON_URN}#/$defs/{mode}SuccessPayloadEnvelope': mode
+        for mode in ('aggregate', 'stream')
+    })
     for command, schema in commands.items():
         path = f'{OUTPUT_SCHEMA_DIR}/{command}.v1.schema.json'
         try:

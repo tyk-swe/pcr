@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:capture-fidelity:v1",
+  "title": "PacketcraftR capture-fidelity output payload v1",
+  "description": "Success payload contract for the capture-fidelity command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "capture-fidelity"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.capture-fidelity/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/captureFidelitySuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "captureFidelityResult": {
+      "type": "object",
+      "required": [
+        "operator_frames",
+        "sensor_frames",
+        "exact_matches",
+        "truncated_matches",
+        "operator_only",
+        "sensor_only",
+        "visibility_percent",
+        "link_type_mismatches",
+        "max_abs_skew_ms",
+        "median_abs_skew_ms"
+      ],
+      "properties": {
+        "operator_frames": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sensor_frames": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "exact_matches": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "truncated_matches": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "operator_only": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sensor_only": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "visibility_percent": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "link_type_mismatches": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "max_abs_skew_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "median_abs_skew_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "captureFidelitySuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "capture-fidelity"
+        },
+        "result": {
+          "$ref": "#/$defs/captureFidelityResult"
+        }
+      }
+    }
+  }
+}

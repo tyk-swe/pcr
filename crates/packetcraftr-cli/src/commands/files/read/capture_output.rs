@@ -2,16 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::io::{self, BufWriter, Read, Seek, Write};
+use std::sync::Arc;
 
+use packetcraftr_core as core;
 use packetcraftr_core::capture_file as capture;
 use packetcraftr_core::capture_file::Reader;
 use packetcraftr_core::error::Classification;
 use packetcraftr_core::error::Kind;
+use packetcraftr_core::filter::{Filter, FrameDecoder};
+use packetcraftr_core::registry::Registry;
 
-use super::selection::Selection;
+use super::selection::{Decoding, Selection, observation_options};
 use crate::capture_output::finish_compressed_output;
 use crate::command_options::{Compression, OfflineCaptureLimits};
 use crate::errors::CliError;
+use crate::filtering;
 use crate::invocation::Control;
 use crate::output::contract::Format;
 
@@ -66,7 +71,7 @@ impl CaptureOutput {
     ) -> Result<(), CliError> {
         if matches!(self, Self::Verbatim(_)) && selection.is_unrestricted() {
             let mut output = compression.writer(destination)?;
-            let result = self.write(reader, limits, selection, &mut output);
+            let result = self.write(reader, limits, selection, &mut output, control);
             return finish_compressed_output(result, output);
         }
 
@@ -76,7 +81,7 @@ impl CaptureOutput {
             PUBLICATION_CHUNK_BYTES,
             &mut staged,
         ))?;
-        let result = self.write(reader, limits, selection, &mut output);
+        let result = self.write(reader, limits, selection, &mut output, control);
         finish_compressed_output(result, output)?;
         staged.rewind().map_err(io_error)?;
         publish_staged(&mut staged, &mut destination, control)
@@ -88,16 +93,131 @@ impl CaptureOutput {
         limits: OfflineCaptureLimits,
         selection: Selection<'_>,
         destination: &mut impl Write,
+        control: &Control,
     ) -> Result<(), CliError> {
+        let decoder = match selection.decoding {
+            Some(Decoding::Stream {
+                filter, registry, ..
+            }) => {
+                return self.write_stream_selected(
+                    reader,
+                    limits,
+                    selection,
+                    (filter, registry),
+                    destination,
+                    control,
+                );
+            }
+            Some(Decoding::Frames { frames, .. }) => Some(frames),
+            None => None,
+        };
         match self {
-            Self::Verbatim(_) => {
-                rewrite_capture(reader, limits.stream_limits(), selection, destination)
-            }
-            Self::Normalized(format) => {
-                super::normalize::run(reader, limits, selection, format, destination).map(drop)
-            }
+            Self::Verbatim(_) => rewrite_capture(
+                reader,
+                limits.stream_limits(),
+                selection,
+                decoder,
+                destination,
+            ),
+            Self::Normalized(format) => super::normalize::run_selected(
+                reader,
+                limits,
+                format,
+                destination,
+                |number, frame| {
+                    selection
+                        .matches_frame(number, frame, decoder)
+                        .map_err(CliError::into_boundary_error)
+                },
+            )
+            .map(drop),
         }
     }
+
+    fn write_stream_selected(
+        self,
+        reader: &mut Reader<impl Read>,
+        limits: OfflineCaptureLimits,
+        selection: Selection<'_>,
+        (filter, registry): (&Filter, &Arc<Registry>),
+        destination: &mut impl Write,
+        control: &Control,
+    ) -> Result<(), CliError> {
+        let mut snapshot =
+            crate::input::snapshot_capture(control, reader, limits, limits.stream_limits())?;
+        let selected_frames =
+            collect_stream_frames(&mut snapshot, limits, selection, filter, registry, control)?;
+        snapshot.rewind().map_err(CliError::classified)?;
+        match self {
+            Self::Verbatim(_) => capture::select(
+                &mut snapshot,
+                destination,
+                limits.stream_limits(),
+                |number, _| Ok(selected_frames.contains(number)),
+            )
+            .map(|_| ())
+            .map_err(CliError::classified),
+            Self::Normalized(format) => super::normalize::run_selected(
+                &mut snapshot,
+                limits,
+                format,
+                destination,
+                |number, _| Ok(selected_frames.contains(number)),
+            )
+            .map(drop),
+        }
+    }
+}
+
+/// One bit per source frame, so the index stays far smaller than the staged capture.
+#[derive(Default)]
+struct FrameMask(Vec<u64>);
+
+impl FrameMask {
+    fn slot(number: u64) -> (usize, u64) {
+        let word = usize::try_from(number / u64::from(u64::BITS)).unwrap_or(usize::MAX);
+        (word, 1 << (number % u64::from(u64::BITS)))
+    }
+
+    fn insert(&mut self, number: u64) {
+        let (word, bit) = Self::slot(number);
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= bit;
+    }
+
+    fn contains(&self, number: u64) -> bool {
+        let (word, bit) = Self::slot(number);
+        self.0.get(word).is_some_and(|bits| bits & bit != 0)
+    }
+}
+
+fn collect_stream_frames(
+    reader: &mut Reader<impl Read>,
+    limits: OfflineCaptureLimits,
+    selection: Selection<'_>,
+    filter: &Filter,
+    registry: &Arc<Registry>,
+    control: &Control,
+) -> Result<FrameMask, CliError> {
+    let options = observation_options(control, selection.bounds, limits);
+    let mut selected_frames = FrameMask::default();
+    core::analysis::run_observations(reader, Arc::clone(registry), &options, |record| {
+        if !selection.frames.keeps(record.number) {
+            return Ok(());
+        }
+        let context = record.physical_context();
+        if filter
+            .matches(&context)
+            .map_err(|source| filtering::frame_error(record.number, source).into_boundary_error())?
+        {
+            selected_frames.insert(record.number);
+        }
+        Ok(())
+    })
+    .map_err(CliError::classified)?;
+    Ok(selected_frames)
 }
 
 fn publish_staged(
@@ -148,6 +268,7 @@ fn rewrite_capture(
     reader: &mut Reader<impl Read>,
     limits: capture::Limits,
     selection: Selection<'_>,
+    decoder: Option<&FrameDecoder>,
     destination: &mut impl Write,
 ) -> Result<(), CliError> {
     if selection.is_unrestricted() {
@@ -157,7 +278,7 @@ fn rewrite_capture(
     }
     capture::select(reader, destination, limits, |number, frame| {
         selection
-            .matches(number, frame)
+            .matches_frame(number, frame, decoder)
             .map_err(CliError::into_boundary_error)
     })
     .map(|_| ())

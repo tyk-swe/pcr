@@ -19,12 +19,18 @@ which only configures per-frame `tls` layer bindings). Selectors (--stream,
 JSON is bounded by --max-output-sessions while text and NDJSON stream all
 selected sessions.
 
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. One-sided filters
+such as `ip.src == 192.0.2.1` exclude return-direction TCP segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
+
 Statuses: complete, client_only, retry, alert, malformed, gap, truncated.
 
 Examples:
   packetcraftr analyze tls examples/captures/tls-handshake.pcapng
   packetcraftr analyze tls capture.pcapng --sni '*.example.test' --status complete
   packetcraftr analyze tls capture.pcapng --stream tcp:12
+  packetcraftr analyze tls capture.pcapng --filter 'ip.addr == 192.0.2.1'
   packetcraftr analyze tls capture.pcapng --server-port 4433 --status complete --status alert
   packetcraftr --output ndjson analyze tls capture.pcapng | jq -r 'select(.event == "session") | .result.client.ja4'"#;
 
@@ -66,6 +72,11 @@ impl From<Status> for AnalysisStatus {
 pub(crate) struct Args {
     /// Classic PCAP or PCAPNG input path; - reads redirected stdin.
     pub(crate) path: PathBuf,
+    /// Keep only frames matching a display filter before TCP reassembly; use
+    /// bidirectional expressions (such as `ip.addr == ...`) so both TCP
+    /// directions are retained. Stream indices stay capture-global.
+    #[arg(long, value_name = "EXPR")]
+    pub(crate) filter: Option<String>,
     /// Assemble only one conversation, as `tcp:INDEX`, using the same indices
     /// stats reports and stream filters match.
     #[arg(long, value_name = "TRANSPORT:INDEX", value_parser = crate::command_options::stream_selector)]

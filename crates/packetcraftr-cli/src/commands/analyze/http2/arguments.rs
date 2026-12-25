@@ -13,16 +13,28 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Offline cleartext HTTP/2 (prior-knowl
 TCP streams on ports 80, 8080, and each --http2-port (TLS is not decrypted).
 DATA bodies are counted and discarded unless --export-objects DIR is given.
 
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. One-sided filters
+such as `ip.src == 192.0.2.1` exclude return-direction TCP segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
+
 Examples:
   packetcraftr analyze http2 capture.pcapng
   packetcraftr analyze http2 capture.pcapng --http2-port 8000 --stream tcp:1
   packetcraftr analyze http2 capture.pcapng --export-objects ./out --stream tcp:1
+  packetcraftr analyze http2 capture.pcapng --filter 'ip.addr == 192.0.2.1'
   packetcraftr --output ndjson analyze http2 capture.pcapng";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     #[arg(help = "PCAP/PCAPNG input; - reads redirected stdin. gzip and Zstd are detected.")]
     pub(crate) path: PathBuf,
+    #[arg(
+        long,
+        value_name = "EXPR",
+        help = "Keep only frames matching a display filter before TCP reassembly; use bidirectional expressions (such as `ip.addr == ...`) so both TCP directions are retained. Stream indices stay capture-global."
+    )]
+    pub(crate) filter: Option<String>,
     #[arg(
         long,
         value_name = "TRANSPORT:INDEX",

@@ -120,6 +120,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
             decode: &args.decode,
             application,
             selector,
+            filter: args.filter.as_deref(),
         },
         budget,
         collector,

@@ -13,16 +13,27 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Offline HTTP/1 inspection over reasse
 each --http-port. Bodies are counted against --max-http-body-bytes and discarded
 unless --export-objects DIR is given.
 
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. One-sided filters
+such as `ip.src == 192.0.2.1` exclude return-direction TCP segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
+
 Examples:
   packetcraftr analyze http capture.pcapng
   packetcraftr analyze http capture.pcapng --http-port 8000 --stream tcp:2
   packetcraftr analyze http capture.pcapng --export-objects ./out
+  packetcraftr analyze http capture.pcapng --filter 'ip.addr == 192.0.2.1'
   packetcraftr --output json analyze http capture.pcapng";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// PCAP/PCAPNG input; - reads redirected stdin. gzip and Zstd are detected.
     pub(crate) path: PathBuf,
+    /// Keep only frames matching a display filter before TCP reassembly; use
+    /// bidirectional expressions (such as `ip.addr == ...`) so both TCP
+    /// directions are retained. Stream indices stay capture-global.
+    #[arg(long, value_name = "EXPR")]
+    pub(crate) filter: Option<String>,
     /// Select a whole TCP conversation, using tcp:INDEX.
     #[arg(long, value_name = "TRANSPORT:INDEX", value_parser = stream_selector)]
     pub(crate) stream: Option<Selector<StreamRef>>,

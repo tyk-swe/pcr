@@ -53,10 +53,12 @@ pub(super) const FILTERS: &str = r#"Display filters
 
 A boolean expression over one dissected frame, accepted as `--filter` by
 `packet dissect`, `files read`, `files rewrite`, `files export`, `analyze stats`,
-`analyze expert`, `analyze inventory`, `analyze quic`, `analyze http3`,
-`analyze hunt`, `analyze dns-anomalies`, `analyze beacons`, `network capture`,
-and `network replay` (plus `--ingress-filter` and `--egress-filter` on
-`analyze verify-forwarding`, and `--map-filter` on `network replay`).
+`analyze expert`, `analyze inventory`, `analyze http`, `analyze dns`,
+`analyze http2`, `analyze tls`, `analyze follow`, `analyze messages`,
+`analyze quic`, `analyze http3`, `analyze hunt`, `analyze dns-anomalies`,
+`analyze beacons`, `network capture`, and `network replay` (plus
+`--ingress-filter` and `--egress-filter` on `analyze verify-forwarding`, and
+`--map-filter` on `network replay`).
 
 Paths:
   A bare protocol tests presence, and a bare flag tests that bit (`!tcp.flags.ack`).
@@ -107,11 +109,22 @@ Reserved fields:
   `frame.truncated`, `frame.layer_count`, `frame.protocols` (whole-list
   comparison, search, and `count()` only).
   `tcp.stream` and `udp.stream` are supported by conversation-numbering commands
-  (`files read --field`, `files export`, `analyze stats`, `analyze expert`,
-  `analyze inventory`, `analyze quic`, `analyze http3`, `analyze hunt`,
-  `analyze dns-anomalies`, `analyze beacons`, and `analyze verify-forwarding`).
-  Frame-only commands (`packet dissect`, `files read` without `--field`,
-  `files rewrite`, `network capture`, and `network replay`) reject stream filters.
+  (`files read`, `files export`, `analyze stats`, `analyze expert`,
+  `analyze inventory`, `analyze http`, `analyze dns`, `analyze http2`,
+  `analyze tls`, `analyze follow`, `analyze messages`, `analyze quic`,
+  `analyze http3`, `analyze hunt`, `analyze dns-anomalies`, `analyze beacons`,
+  and `analyze verify-forwarding`).
+  Frame-only commands (`packet dissect`, `files rewrite`, `network capture`,
+  and `network replay`) reject stream filters.
+
+Pre-reassembly semantics:
+  In `analyze` commands, `--filter` runs on each frame after IP reconstruction
+  and conversation numbering, and before TCP reassembly. Combining `--filter`
+  with `--stream` applies both conditions as logical AND while keeping stream
+  indices capture-global. One-sided frame filters (such as
+  `ip.src == 192.0.2.1`) exclude return-direction TCP segments before
+  reassembly; use bidirectional expressions (such as `ip.addr == 192.0.2.1`) or
+  `tcp.stream` for TCP analysis commands.
 
 Limits: 64 KiB text, 1024 terms, 1024 set members, 64 nesting levels.
 

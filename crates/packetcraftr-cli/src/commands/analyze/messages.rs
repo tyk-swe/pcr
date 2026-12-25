@@ -23,15 +23,26 @@ use packetcraftr_core::{
 };
 use std::path::PathBuf;
 
-pub(crate) const AFTER_LONG_HELP:&str="Reassemble bounded TCP messages with physical source-frame evidence. Unknown versions remain opaque; framing gaps disable the affected direction.
+pub(crate) const AFTER_LONG_HELP: &str = "Reassemble bounded TCP messages with physical source-frame evidence. Unknown versions remain opaque; framing gaps disable the affected direction.
+
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. One-sided filters
+such as `ip.src == 192.0.2.1` exclude return-direction TCP segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
 
 Examples:
   packetcraftr analyze messages capture.pcap --protocol mqtt
+  packetcraftr analyze messages capture.pcap --filter 'ip.addr == 192.0.2.1'
   packetcraftr --output ndjson analyze messages capture.pcap --decode-as tcp.port=1884:mqtt";
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// PCAP/PCAPNG input; - reads redirected stdin.
     pub(crate) path: PathBuf,
+    /// Keep only frames matching a display filter before TCP reassembly; use
+    /// bidirectional expressions (such as `ip.addr == ...`) so both TCP
+    /// directions are retained. Stream indices stay capture-global.
+    #[arg(long, value_name = "EXPR")]
+    pub(crate) filter: Option<String>,
     /// Select supported TCP message protocols; repeat to select several. Defaults to all.
     #[arg(long = "protocol", value_name = "PROTOCOL")]
     pub(crate) protocols: Vec<String>,
@@ -121,6 +132,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
             decode: &args.decode,
             application,
             selector,
+            filter: args.filter.as_deref(),
         },
         collector,
         |output, event| match event {

@@ -13,15 +13,26 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Offline DNS message and transaction i
 port 53 and each --dns-port. Pairs queries and responses by flow and DNS ID into
 matched, unanswered, orphan, or duplicate transactions.
 
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. For TCP DNS, one-sided
+filters such as `ip.src == 192.0.2.1` exclude return-direction segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
+
 Examples:
   packetcraftr analyze dns capture.pcapng
   packetcraftr analyze dns capture.pcapng --dns-port 5353 --stream udp:3
+  packetcraftr analyze dns capture.pcapng --filter 'ip.addr == 192.0.2.1'
   packetcraftr --output ndjson analyze dns - < capture.pcapng";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// PCAP/PCAPNG input; - reads redirected stdin. gzip and Zstd are detected.
     pub(crate) path: PathBuf,
+    /// Keep only frames matching a display filter before TCP reassembly; for
+    /// TCP DNS, use bidirectional expressions (such as `ip.addr == ...`) so
+    /// both directions are retained. Stream indices stay capture-global.
+    #[arg(long, value_name = "EXPR")]
+    pub(crate) filter: Option<String>,
     /// Keep one whole conversation: tcp:INDEX or udp:INDEX.
     #[arg(long, value_name = "TRANSPORT:INDEX", value_parser = stream_selector)]
     pub(crate) stream: Option<Selector<StreamRef>>,

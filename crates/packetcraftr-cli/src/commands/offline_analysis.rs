@@ -150,6 +150,7 @@ pub(super) struct Inspection<'a> {
     pub(super) decode: &'a DecodeArgs,
     pub(super) application: crate::command_options::ApplicationLimits,
     pub(super) selector: Option<StreamRef>,
+    pub(super) filter: Option<&'a str>,
 }
 
 pub(super) fn inspect<C: analysis::Collector>(
@@ -176,9 +177,10 @@ pub(super) fn inspect_with_budget<C: analysis::Collector>(
         limits,
         decode,
         selector,
+        filter,
         ..
     } = inspection;
-    let setup = prepare(limits, None, decode)?;
+    let setup = prepare(limits, filter, decode)?;
     let session = setup.session(invocation, collector, selector);
     let mut reader = setup.open(invocation, path)?;
     let mut output = EventOutput::with_budget(invocation, budget);

@@ -195,28 +195,24 @@ mod tests {
             .split_once("Examples:\n")
             .or_else(|| rendered.split_once("Example:\n"))
             .map_or(rendered, |(head, _)| head);
-        let mut flags = BTreeSet::new();
-        for line in options.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.len() == line.len() {
-                continue;
-            }
-            let after_short = trimmed
-                .strip_prefix('-')
-                .and_then(|rest| rest.get(1..))
-                .and_then(|rest| rest.strip_prefix(", "))
-                .unwrap_or(trimmed);
-            if let Some(rest) = after_short.strip_prefix("--") {
-                let name: String = rest
+        options
+            .lines()
+            .filter(|line| line.starts_with(' '))
+            .filter_map(|line| {
+                let trimmed = line.trim_start();
+                let after_short = trimmed
+                    .strip_prefix('-')
+                    .and_then(|rest| rest.get(1..))
+                    .and_then(|rest| rest.strip_prefix(", "))
+                    .unwrap_or(trimmed);
+                let name: String = after_short
+                    .strip_prefix("--")?
                     .chars()
                     .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
                     .collect();
-                if !name.is_empty() {
-                    flags.insert(format!("--{name}"));
-                }
-            }
-        }
-        flags
+                (!name.is_empty()).then(|| format!("--{name}"))
+            })
+            .collect()
     }
 
     fn rendered_example_lines(rendered: &str) -> Vec<&str> {
@@ -232,27 +228,28 @@ mod tests {
     }
 
     fn example_long_flags(lines: &[&str]) -> BTreeSet<String> {
-        let mut flags = BTreeSet::new();
-        for line in lines {
-            for token in line.split_whitespace() {
-                let token = token.trim_matches(|ch| matches!(ch, '\'' | '"' | ',' | '.'));
-                let Some(rest) = token.strip_prefix("--") else {
-                    continue;
-                };
-                if rest.is_empty() {
-                    continue;
-                }
+        lines
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .filter_map(|token| {
+                let rest = token
+                    .trim_matches(|ch| matches!(ch, '\'' | '"' | ',' | '.'))
+                    .strip_prefix("--")?;
                 let name = rest.split_once('=').map_or(rest, |(name, _)| name);
-                if !name.is_empty()
+                (!name.is_empty()
                     && name
                         .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-                {
-                    flags.insert(format!("--{name}"));
-                }
-            }
-        }
-        flags
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'))
+                .then(|| format!("--{name}"))
+            })
+            .collect()
+    }
+
+    fn section<'a>(rendered: &'a str, heading: &str) -> &'a str {
+        rendered
+            .split_once(&format!("{heading}:\n"))
+            .and_then(|(_, tail)| tail.split_once("\n\n"))
+            .map_or("", |(section, _)| section)
     }
 
     #[test]
@@ -293,22 +290,29 @@ mod tests {
         let mut root = crate::app::cli::Cli::command();
         root.build();
 
-        let mut leaf_count = 0;
-        let mut decode_as_commands = 0;
-
-        for group in root
+        let leaves: Vec<(String, clap::Command)> = root
             .get_subcommands()
-            .filter(|subcommand| subcommand.get_name() != "help")
-        {
-            for leaf in group
-                .get_subcommands()
-                .filter(|subcommand| subcommand.get_name() != "help")
-            {
-                leaf_count += 1;
-                let path = format!("{} {}", group.get_name(), leaf.get_name());
-                let mut leaf = leaf.clone();
+            .filter(|group| group.get_name() != "help")
+            .flat_map(|group| {
+                group
+                    .get_subcommands()
+                    .filter(|leaf| leaf.get_name() != "help")
+                    .map(move |leaf| {
+                        (
+                            format!("{} {}", group.get_name(), leaf.get_name()),
+                            leaf.clone(),
+                        )
+                    })
+            })
+            .collect();
+        assert_eq!(leaves.len(), super::super::INVENTORY.len());
+
+        let decode_as_commands = leaves
+            .into_iter()
+            .filter(|(path, leaf)| {
                 let rendered =
-                    anstream::adapter::strip_str(&leaf.render_help().to_string()).to_string();
+                    anstream::adapter::strip_str(&leaf.clone().render_help().to_string())
+                        .to_string();
                 let short_flags = rendered_short_option_flags(&rendered);
                 let example_lines = rendered_example_lines(&rendered);
 
@@ -331,36 +335,23 @@ mod tests {
                     missing.is_empty(),
                     "{path} short help Examples reference hidden flags: {missing:?}"
                 );
-
                 assert!(
                     !short_flags.contains("--tls-port"),
                     "{path} short help should hide --tls-port"
                 );
 
-                if leaf
+                let has_decode_as = leaf
                     .get_arguments()
-                    .any(|arg| arg.get_long() == Some("decode-as"))
-                {
-                    decode_as_commands += 1;
+                    .any(|arg| arg.get_long() == Some("decode-as"));
+                if has_decode_as {
                     assert!(
-                        short_flags.contains("--decode-as"),
-                        "{path} short help should show --decode-as"
-                    );
-                    let selection = rendered
-                        .split_once("Selection and decoding:\n")
-                        .map(|(_, tail)| tail)
-                        .and_then(|tail| tail.split_once("\n\n"))
-                        .map(|(section, _)| section)
-                        .unwrap_or_default();
-                    assert!(
-                        selection.contains("--decode-as"),
-                        "{path} short help should group --decode-as under Selection and decoding"
+                        section(&rendered, "Selection and decoding").contains("--decode-as"),
+                        "{path} short help should show --decode-as under Selection and decoding"
                     );
                 }
-            }
-        }
-
-        assert_eq!(leaf_count, super::super::INVENTORY.len());
+                has_decode_as
+            })
+            .count();
         assert!(decode_as_commands > 0);
     }
 
@@ -383,13 +374,7 @@ mod tests {
             );
         }
         assert!(!quic_flags.contains("--tls-port"));
-        let quic_output = quic_short
-            .split_once("Output:\n")
-            .map(|(_, tail)| tail)
-            .and_then(|tail| tail.split_once("\n\n"))
-            .map(|(section, _)| section)
-            .unwrap_or_default();
-        assert!(quic_output.contains("--write"));
+        assert!(section(&quic_short, "Output").contains("--write"));
 
         let mut scan = root
             .find_subcommand("network")

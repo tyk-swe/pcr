@@ -22,6 +22,44 @@ use crate::output::frame::Timestamp;
 use crate::output::hex::compact_hex;
 
 pub(super) const MAX_RETAINED_SECTIONS: usize = 4_096;
+pub(super) const MAX_RETAINED_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
+struct MetadataBudget {
+    retained_bytes: usize,
+    limit: usize,
+}
+
+impl MetadataBudget {
+    const fn new(limit: usize) -> Self {
+        Self {
+            retained_bytes: 0,
+            limit,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), CliError> {
+        let Some(total) = self
+            .retained_bytes
+            .checked_add(bytes)
+            .filter(|total| *total <= self.limit)
+        else {
+            return Err(CliError::from_classification(
+                Classification::new(
+                    Code::PolicyCaptureStreamLimit,
+                    Kind::Policy,
+                    Some("reduce the capture's PCAPNG section and interface metadata"),
+                ),
+                format!(
+                    "pcapng stream exceeds the retained-metadata budget of {} bytes",
+                    self.limit
+                ),
+                Vec::new(),
+            ));
+        };
+        self.retained_bytes = total;
+        Ok(())
+    }
+}
 
 pub(super) struct InspectOptions {
     pub header_only: bool,
@@ -48,6 +86,7 @@ pub(super) fn inspect_path(
     let mut sections = Vec::new();
     let mut interfaces = Vec::new();
     let mut section_endianness = reader.endianness();
+    let mut metadata_budget = MetadataBudget::new(MAX_RETAINED_METADATA_BYTES);
 
     match reader.header() {
         CaptureHeader::Pcap(_) => {
@@ -73,7 +112,7 @@ pub(super) fn inspect_path(
         }
         CaptureHeader::PcapNg(section) => {
             section_endianness = section.endianness;
-            sections.push(build_section(section));
+            sections.push(build_section(section, &mut metadata_budget)?);
         }
     }
 
@@ -97,7 +136,8 @@ pub(super) fn inspect_path(
                     &interface,
                     &options,
                     section_endianness,
-                ));
+                    &mut metadata_budget,
+                )?);
             }
         }
         let declares_fcs = match format {
@@ -161,7 +201,7 @@ pub(super) fn inspect_path(
                     ));
                 }
                 section_endianness = section.endianness;
-                sections.push(build_section(&section));
+                sections.push(build_section(&section, &mut metadata_budget)?);
             }
             RecordKind::Metadata(MetadataBlockKind::InterfaceDescription {
                 section,
@@ -177,7 +217,8 @@ pub(super) fn inspect_path(
                     &interface,
                     &options,
                     section_endianness,
-                ));
+                    &mut metadata_budget,
+                )?);
             }
             RecordKind::Packet { options, .. } => {
                 let comment_hits = options.iter().filter(|opt| opt.code == 1).count() as u64;
@@ -271,8 +312,16 @@ pub(super) fn inspect_path(
     })
 }
 
-fn decode_lossy_utf8(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+fn lossy_utf8_len(bytes: &[u8]) -> usize {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+        .sum()
+}
+
+fn decode_lossy_utf8(bytes: &[u8], budget: &mut MetadataBudget) -> Result<String, CliError> {
+    budget.charge(lossy_utf8_len(bytes))?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn section_option_name(code: u16) -> Option<&'static str> {
@@ -312,39 +361,65 @@ fn encode_option(
     option: &CoreOption,
     name: Option<&'static str>,
     binary_hint: bool,
-) -> PcapNgOption {
+    budget: &mut MetadataBudget,
+) -> Result<PcapNgOption, CliError> {
+    if let Some(name) = name {
+        budget.charge(name.len())?;
+    }
     let bytes = option.value.as_ref();
     let (value, value_hex) = if !binary_hint && let Ok(text) = std::str::from_utf8(bytes) {
+        budget.charge(text.len())?;
         (Some(text.to_owned()), None)
     } else {
+        budget.charge(bytes.len().saturating_mul(2))?;
         (None, Some(compact_hex(bytes)))
     };
-    PcapNgOption {
+    Ok(PcapNgOption {
         code: option.code,
         name: name.map(str::to_owned),
         value,
         value_hex,
-    }
+    })
 }
 
-fn encode_interface_filter(option: &CoreOption) -> PcapNgOption {
+fn encode_interface_filter(
+    option: &CoreOption,
+    budget: &mut MetadataBudget,
+) -> Result<PcapNgOption, CliError> {
+    let name = interface_option_name(option.code);
+    if let Some(name) = name {
+        budget.charge(name.len())?;
+    }
     let bytes = option.value.as_ref();
     let (value, value_hex) = match bytes
         .strip_prefix(&[0])
         .and_then(|payload| std::str::from_utf8(payload).ok())
     {
-        Some(text) => (Some(text.to_owned()), None),
-        None => (None, Some(compact_hex(bytes))),
+        Some(text) => {
+            budget.charge(text.len())?;
+            (Some(text.to_owned()), None)
+        }
+        None => {
+            budget.charge(bytes.len().saturating_mul(2))?;
+            (None, Some(compact_hex(bytes)))
+        }
     };
-    PcapNgOption {
+    Ok(PcapNgOption {
         code: option.code,
-        name: interface_option_name(option.code).map(str::to_owned),
+        name: name.map(str::to_owned),
         value,
         value_hex,
-    }
+    })
 }
 
-fn build_section(section: &CoreSection) -> Section {
+fn build_section(section: &CoreSection, budget: &mut MetadataBudget) -> Result<Section, CliError> {
+    budget.charge(size_of::<Section>())?;
+    budget.charge(
+        section
+            .options
+            .len()
+            .saturating_mul(size_of::<PcapNgOption>()),
+    )?;
     let mut hardware = None;
     let mut os = None;
     let mut user_application = None;
@@ -353,20 +428,24 @@ fn build_section(section: &CoreSection) -> Section {
 
     for option in &section.options {
         match option.code {
-            1 => comments.push(decode_lossy_utf8(&option.value)),
-            2 => hardware = Some(decode_lossy_utf8(&option.value)),
-            3 => os = Some(decode_lossy_utf8(&option.value)),
-            4 => user_application = Some(decode_lossy_utf8(&option.value)),
+            1 => {
+                budget.charge(size_of::<String>())?;
+                comments.push(decode_lossy_utf8(&option.value, budget)?);
+            }
+            2 => hardware = Some(decode_lossy_utf8(&option.value, budget)?),
+            3 => os = Some(decode_lossy_utf8(&option.value, budget)?),
+            4 => user_application = Some(decode_lossy_utf8(&option.value, budget)?),
             _ => {}
         }
         options.push(encode_option(
             option,
             section_option_name(option.code),
             false,
-        ));
+            budget,
+        )?);
     }
 
-    Section {
+    Ok(Section {
         index: section.index,
         endianness: Endianness::from(section.endianness),
         version_major: section.major,
@@ -377,7 +456,7 @@ fn build_section(section: &CoreSection) -> Section {
         user_application,
         comments,
         options,
-    }
+    })
 }
 
 fn decode_u64(endianness: CoreEndianness, bytes: &[u8]) -> Option<u64> {
@@ -395,7 +474,10 @@ fn build_interface(
     interface: &capture_file::Interface,
     raw_options: &[CoreOption],
     endianness: CoreEndianness,
-) -> Interface {
+    budget: &mut MetadataBudget,
+) -> Result<Interface, CliError> {
+    budget.charge(size_of::<Interface>())?;
+    budget.charge(raw_options.len().saturating_mul(size_of::<PcapNgOption>()))?;
     let mut name = None;
     let mut description = None;
     let mut os = None;
@@ -408,23 +490,31 @@ fn build_interface(
     for option in raw_options {
         let binary_hint = matches!(option.code, 4..=10 | 13 | 14 | 16 | 17);
         match option.code {
-            1 => comments.push(decode_lossy_utf8(&option.value)),
-            2 => name = Some(decode_lossy_utf8(&option.value)),
-            3 => description = Some(decode_lossy_utf8(&option.value)),
+            1 => {
+                budget.charge(size_of::<String>())?;
+                comments.push(decode_lossy_utf8(&option.value, budget)?);
+            }
+            2 => name = Some(decode_lossy_utf8(&option.value, budget)?),
+            3 => description = Some(decode_lossy_utf8(&option.value, budget)?),
             8 => speed_bps = decode_u64(endianness, &option.value),
-            12 => os = Some(decode_lossy_utf8(&option.value)),
+            12 => os = Some(decode_lossy_utf8(&option.value, budget)?),
             13 if option.value.len() == 1 => fcs_length_bits = Some(option.value[0]),
-            15 => hardware = Some(decode_lossy_utf8(&option.value)),
+            15 => hardware = Some(decode_lossy_utf8(&option.value, budget)?),
             _ => {}
         }
         options.push(if option.code == 11 {
-            encode_interface_filter(option)
+            encode_interface_filter(option, budget)?
         } else {
-            encode_option(option, interface_option_name(option.code), binary_hint)
+            encode_option(
+                option,
+                interface_option_name(option.code),
+                binary_hint,
+                budget,
+            )?
         });
     }
 
-    Interface {
+    Ok(Interface {
         global_id,
         section: Some(section),
         local_id: Some(local_id),
@@ -440,5 +530,5 @@ fn build_interface(
         fcs_length_bits,
         comments,
         options,
-    }
+    })
 }

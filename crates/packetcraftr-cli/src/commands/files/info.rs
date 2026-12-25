@@ -207,7 +207,9 @@ mod tests {
     use packetcraftr_core::frame::DEFAULT_MAX_SIZE;
 
     use super::arguments::Args;
-    use super::inspect::{InspectOptions, MAX_RETAINED_SECTIONS, inspect_path};
+    use super::inspect::{
+        InspectOptions, MAX_RETAINED_METADATA_BYTES, MAX_RETAINED_SECTIONS, inspect_path,
+    };
     use super::run;
     use crate::command_options::{CaptureReaderBoundsArgs, OfflineCaptureLimitsArgs};
     use crate::invocation::{Invocation, StreamEncoder};
@@ -348,5 +350,146 @@ mod tests {
         )
         .unwrap();
         assert_eq!(header_only_entry.sections.len(), 1);
+    }
+
+    #[test]
+    fn retained_metadata_budget_bounds_expanded_pcapng_options() {
+        let block = |block_type: u32, body: &[u8]| {
+            let total_len = u32::try_from(body.len() + 12).unwrap();
+            let mut out = Vec::with_capacity(total_len as usize);
+            out.extend_from_slice(&block_type.to_le_bytes());
+            out.extend_from_slice(&total_len.to_le_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(&total_len.to_le_bytes());
+            out
+        };
+        let binary_options = |count: usize, payload_len: u16| {
+            let mut out = Vec::with_capacity(count * (usize::from(payload_len) + 4) + 4);
+            for _ in 0..count {
+                out.extend_from_slice(&2989_u16.to_le_bytes());
+                out.extend_from_slice(&payload_len.to_le_bytes());
+                out.resize(out.len() + usize::from(payload_len), 0xff);
+            }
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out
+        };
+        let shb = |option_count: usize| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+            body.extend_from_slice(&1_u16.to_le_bytes());
+            body.extend_from_slice(&0_u16.to_le_bytes());
+            body.extend_from_slice(&(-1_i64).to_le_bytes());
+            if option_count > 0 {
+                body.extend_from_slice(&binary_options(option_count, 65_532));
+            }
+            block(0x0a0d_0d0a, &body)
+        };
+        let idb = |option_count: usize| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1_u16.to_le_bytes());
+            body.extend_from_slice(&0_u16.to_le_bytes());
+            body.extend_from_slice(&65_535_u32.to_le_bytes());
+            if option_count > 0 {
+                body.extend_from_slice(&binary_options(option_count, 65_532));
+            }
+            block(0x0000_0001, &body)
+        };
+        let mut epb = Vec::with_capacity(36);
+        epb.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+        epb.extend_from_slice(&36_u32.to_le_bytes());
+        epb.extend_from_slice(&0_u32.to_le_bytes());
+        epb.extend_from_slice(&0_u32.to_le_bytes());
+        epb.extend_from_slice(&1_000_000_u32.to_le_bytes());
+        epb.extend_from_slice(&4_u32.to_le_bytes());
+        epb.extend_from_slice(&4_u32.to_le_bytes());
+        epb.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        epb.extend_from_slice(&36_u32.to_le_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let limits = default_limits().limits().unwrap();
+        let invocation = Invocation::new(
+            Format::Text,
+            StreamEncoder::new(Command::Info, io::sink()),
+            None,
+            Cancellation::default(),
+            None,
+        );
+
+        let payload_len: u16 = 65_532;
+        let hex_bytes_per_option = usize::from(payload_len) * 2;
+        let total_at_budget = MAX_RETAINED_METADATA_BYTES / hex_bytes_per_option;
+        let first_half = total_at_budget / 2;
+        let under_second = total_at_budget - first_half - 1;
+        let over_second = total_at_budget - first_half + 1;
+
+        let under_limit_path = dir.path().join("binary-options-under.pcapng");
+        let mut under_bytes = shb(first_half);
+        under_bytes.extend_from_slice(&idb(under_second));
+        std::fs::write(&under_limit_path, &under_bytes).unwrap();
+        let under_entry = inspect_path(
+            &invocation.control,
+            &under_limit_path,
+            &InspectOptions {
+                header_only: false,
+                no_hash: true,
+                limits,
+            },
+        )
+        .unwrap();
+        assert_eq!(under_entry.sections[0].options.len(), first_half);
+        assert_eq!(under_entry.interfaces[0].options.len(), under_second);
+
+        let over_header_path = dir.path().join("binary-options-over-header.pcapng");
+        let mut over_header_bytes = shb(first_half);
+        over_header_bytes.extend_from_slice(&idb(over_second));
+        std::fs::write(&over_header_path, &over_header_bytes).unwrap();
+        for header_only in [false, true] {
+            let Err(error) = inspect_path(
+                &invocation.control,
+                &over_header_path,
+                &InspectOptions {
+                    header_only,
+                    no_hash: true,
+                    limits,
+                },
+            ) else {
+                panic!("expected retained-metadata budget error (header_only={header_only})");
+            };
+            assert_eq!(error.classification.code, Code::PolicyCaptureStreamLimit);
+            assert_eq!(error.exit_code(), 6);
+        }
+
+        let over_sections_path = dir.path().join("binary-options-over-sections.pcapng");
+        let mut over_sections_bytes = shb(first_half);
+        over_sections_bytes.extend_from_slice(&idb(0));
+        over_sections_bytes.extend_from_slice(&epb);
+        over_sections_bytes.extend_from_slice(&shb(over_second));
+        std::fs::write(&over_sections_path, &over_sections_bytes).unwrap();
+
+        let header_only_entry = inspect_path(
+            &invocation.control,
+            &over_sections_path,
+            &InspectOptions {
+                header_only: true,
+                no_hash: true,
+                limits,
+            },
+        )
+        .unwrap();
+        assert_eq!(header_only_entry.sections.len(), 1);
+
+        let Err(error) = inspect_path(
+            &invocation.control,
+            &over_sections_path,
+            &InspectOptions {
+                header_only: false,
+                no_hash: true,
+                limits,
+            },
+        ) else {
+            panic!("expected cumulative retained-metadata budget error across sections");
+        };
+        assert_eq!(error.classification.code, Code::PolicyCaptureStreamLimit);
+        assert_eq!(error.exit_code(), 6);
     }
 }

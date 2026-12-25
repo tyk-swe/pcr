@@ -1,0 +1,19 @@
+{
+  "schema": "packetcraftr.output/v23",
+  "payload_schema": "packetcraftr.output.dedup/v1",
+  "command": "dedup",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "path": "clean.pcapng",
+    "frames_read": 4,
+    "frames_kept": 2,
+    "frames_removed": 2,
+    "captured_bytes_read": 256,
+    "captured_bytes_written": 128,
+    "captured_bytes_removed": 128,
+    "interfaces": 1,
+    "source_metadata_records": 1
+  },
+  "diagnostics": []
+}

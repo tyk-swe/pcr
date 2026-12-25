@@ -1,0 +1,331 @@
+// Copyright (C) 2026 tyk-swe
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io::Cursor;
+use std::time::{Duration, UNIX_EPOCH};
+
+use bytes::Bytes;
+
+use crate::capture_file::{
+    Error, Format, Interface, Limits, PcapNgOption, PcapNgOptions, Reader, ReaderLimits,
+    SplitOptions, TimestampResolution, Writer, split,
+};
+use crate::frame::{Frame, LinkType};
+
+fn frame_at(ms: u64, payload: &[u8], link_type: LinkType, interface: Option<u32>) -> Frame {
+    let mut frame = Frame::new(
+        Some(UNIX_EPOCH + Duration::from_millis(ms)),
+        link_type,
+        Bytes::copy_from_slice(payload),
+    )
+    .unwrap();
+    frame.interface = interface;
+    frame
+}
+
+fn write_pcap(frames: &[Frame], link_type: LinkType) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut writer = Writer::new(&mut buf, Format::Pcap, link_type).unwrap();
+    for frame in frames {
+        writer.write_frame(frame).unwrap();
+    }
+    writer.flush().unwrap();
+    buf
+}
+
+fn write_multi_interface_pcapng(frames: &[Frame]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut writer = Writer::pcapng_with_options(&mut buf, PcapNgOptions::default()).unwrap();
+    writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(6),
+                timestamp_offset: 0,
+            },
+            &[PcapNgOption {
+                code: 2,
+                value: Bytes::from_static(b"eth0"),
+            }],
+        )
+        .unwrap();
+    writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::RAW,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(9),
+                timestamp_offset: 0,
+            },
+            &[PcapNgOption {
+                code: 2,
+                value: Bytes::from_static(b"tun0"),
+            }],
+        )
+        .unwrap();
+    for frame in frames {
+        writer.write_frame(frame).unwrap();
+    }
+    writer.flush().unwrap();
+    buf
+}
+
+fn read_all(bytes: &[u8]) -> (Format, Vec<Interface>, Vec<Frame>) {
+    let mut reader = Reader::with_limits(Cursor::new(bytes), ReaderLimits::default()).unwrap();
+    let format = reader.header().format();
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    let interfaces = reader.interfaces().to_vec();
+    (format, interfaces, frames)
+}
+
+#[test]
+fn splits_classic_pcap_by_packet_count_and_preserves_format() {
+    let frames: Vec<Frame> = (0..5)
+        .map(|i| frame_at(1000 + i * 10, &[i as u8; 32], LinkType::ETHERNET, None))
+        .collect();
+    let input = write_pcap(&frames, LinkType::ETHERNET);
+    let mut reader = Reader::with_limits(Cursor::new(input), ReaderLimits::default()).unwrap();
+    let mut outputs: Vec<Vec<u8>> = Vec::new();
+
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(2),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.frames_read, 5);
+    assert_eq!(report.frames_written, 5);
+    assert_eq!(report.chunks.len(), 3);
+    assert_eq!(report.chunks[0].frames, 2);
+    assert_eq!(report.chunks[0].first_source_frame, 1);
+    assert_eq!(report.chunks[0].last_source_frame, 2);
+    assert_eq!(report.chunks[1].frames, 2);
+    assert_eq!(report.chunks[1].first_source_frame, 3);
+    assert_eq!(report.chunks[1].last_source_frame, 4);
+    assert_eq!(report.chunks[2].frames, 1);
+    assert_eq!(report.chunks[2].first_source_frame, 5);
+    assert_eq!(report.chunks[2].last_source_frame, 5);
+
+    let mut reassembled = Vec::new();
+    for chunk in &outputs {
+        let (format, interfaces, chunk_frames) = read_all(chunk);
+        assert_eq!(format, Format::Pcap);
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(interfaces[0].link_type, LinkType::ETHERNET);
+        reassembled.extend(chunk_frames);
+    }
+    assert_eq!(reassembled.len(), 5);
+    for (i, frame) in reassembled.iter().enumerate() {
+        assert_eq!(frame.bytes().as_ref(), &[i as u8; 32]);
+    }
+}
+
+#[test]
+fn splits_multi_interface_pcapng_preserving_all_interfaces_per_chunk() {
+    let frames = vec![
+        frame_at(1000, &[1u8; 40], LinkType::ETHERNET, Some(0)),
+        frame_at(1010, &[2u8; 40], LinkType::RAW, Some(1)),
+        frame_at(1020, &[3u8; 40], LinkType::RAW, Some(1)),
+        frame_at(1030, &[4u8; 40], LinkType::ETHERNET, Some(0)),
+    ];
+    let input = write_multi_interface_pcapng(&frames);
+    let mut reader = Reader::with_limits(Cursor::new(input), ReaderLimits::default()).unwrap();
+    let mut outputs: Vec<Vec<u8>> = Vec::new();
+
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(2),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.chunks.len(), 2);
+    for chunk in &outputs {
+        let (format, interfaces, chunk_frames) = read_all(chunk);
+        assert_eq!(format, Format::PcapNg);
+        assert_eq!(interfaces.len(), 2);
+        assert_eq!(interfaces[0].link_type, LinkType::ETHERNET);
+        assert_eq!(interfaces[1].link_type, LinkType::RAW);
+        assert_eq!(chunk_frames.len(), 2);
+    }
+    let (_, _, second_frames) = read_all(&outputs[1]);
+    assert_eq!(second_frames[0].interface, Some(1));
+    assert_eq!(second_frames[0].link_type, LinkType::RAW);
+    assert_eq!(second_frames[1].interface, Some(0));
+    assert_eq!(second_frames[1].link_type, LinkType::ETHERNET);
+}
+
+#[test]
+fn splits_by_byte_limit_and_rejects_oversized_single_frame() {
+    // Classic PCAP: 24-byte global header + (16 + 32) = 48 bytes per frame.
+    // Limit of 120 bytes fits 2 frames (24 + 96 = 120), 3rd frame rotates.
+    let frames: Vec<Frame> = (0..5)
+        .map(|i| frame_at(1000 + i * 10, &[i as u8; 32], LinkType::ETHERNET, None))
+        .collect();
+    let input = write_pcap(&frames, LinkType::ETHERNET);
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let mut outputs = Vec::new();
+
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_bytes: Some(120),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.chunks.len(), 3);
+    assert_eq!(report.chunks[0].capture_bytes, 120);
+    assert_eq!(report.chunks[1].capture_bytes, 120);
+    assert_eq!(report.chunks[2].capture_bytes, 72);
+
+    // Limit smaller than header + 1 frame (72 bytes) fails cleanly.
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            max_bytes: Some(60),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SplitFrameTooLarge {
+            required: 72,
+            limit: 60
+        }
+    ));
+}
+
+#[test]
+fn splits_by_interval_and_rejects_clock_regression() {
+    let frames = vec![
+        frame_at(1000, &[1u8; 20], LinkType::ETHERNET, None),
+        frame_at(1050, &[2u8; 20], LinkType::ETHERNET, None),
+        frame_at(1100, &[3u8; 20], LinkType::ETHERNET, None),
+        frame_at(1199, &[4u8; 20], LinkType::ETHERNET, None),
+        frame_at(1250, &[5u8; 20], LinkType::ETHERNET, None),
+    ];
+    let input = write_pcap(&frames, LinkType::ETHERNET);
+    let mut reader = Reader::with_limits(Cursor::new(input), ReaderLimits::default()).unwrap();
+
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            interval: Some(Duration::from_millis(100)),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| Ok(Some(buf.len() as u64)),
+    )
+    .unwrap();
+
+    // [1000, 1050], [1100, 1199], [1250]
+    assert_eq!(report.chunks.len(), 3);
+    assert_eq!(report.chunks[0].frames, 2);
+    assert_eq!(report.chunks[1].frames, 2);
+    assert_eq!(report.chunks[2].frames, 1);
+
+    // Regression at frame 3
+    let regressed = vec![
+        frame_at(1000, &[1u8; 20], LinkType::ETHERNET, None),
+        frame_at(1050, &[2u8; 20], LinkType::ETHERNET, None),
+        frame_at(1040, &[3u8; 20], LinkType::ETHERNET, None),
+    ];
+    let input = write_pcap(&regressed, LinkType::ETHERNET);
+    let mut reader = Reader::with_limits(Cursor::new(input), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            interval: Some(Duration::from_millis(100)),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::SplitClockRegression { frame: 3 }));
+}
+
+#[test]
+fn enforces_max_files_and_stream_limits_and_rejects_invalid_options() {
+    let frames: Vec<Frame> = (0..4)
+        .map(|i| frame_at(1000 + i * 10, &[i as u8; 20], LinkType::ETHERNET, None))
+        .collect();
+    let input = write_pcap(&frames, LinkType::ETHERNET);
+
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(1),
+            max_files: Some(2),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::SplitFileLimit { limit: 2 }));
+
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(2),
+            stream_limits: Limits {
+                max_frames: 3,
+                max_bytes: 1024 * 1024,
+            },
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::FrameLimitExceeded { limit: 3, .. }));
+
+    assert!(matches!(
+        SplitOptions::default().validate(),
+        Err(Error::SplitOption(_))
+    ));
+    assert!(matches!(
+        SplitOptions {
+            max_packets: Some(0),
+            ..Default::default()
+        }
+        .validate(),
+        Err(Error::SplitOption(_))
+    ));
+}

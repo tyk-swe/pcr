@@ -121,6 +121,7 @@ pub(super) struct DecryptingState {
     pending: Vec<PendingDecryptEvent>,
     alpn: Option<Bytes>,
     next_order: u64,
+    reset: bool,
 }
 
 impl DecryptingState {
@@ -140,6 +141,7 @@ impl DecryptingState {
             pending,
             alpn,
             next_order: 0,
+            reset: false,
         }
     }
 
@@ -169,6 +171,10 @@ impl DecryptingState {
             && self.reverse.closed
             && self.first.pending.is_empty()
             && self.reverse.pending.is_empty()
+    }
+
+    pub(super) fn is_completed_for_eviction(&self) -> bool {
+        (self.first.closed && self.reverse.closed) || self.reset
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -261,6 +267,9 @@ impl DecryptingState {
                 }
                 PendingDecryptEvent::Event(mut record) => {
                     let side = self.side_of(event_flow(&record.event));
+                    if matches!(record.event, TcpEvent::Closed { reset: true, .. }) {
+                        self.reset = true;
+                    }
                     if is_terminal(&record.event) {
                         self.dir_by_side(side).closed = true;
                     }
@@ -304,7 +313,19 @@ impl DecryptingState {
                 self.push_bytes_on(side, bytes, sources, &meta, output)?;
                 Ok(false)
             }
-            TcpEvent::Closed { .. } | TcpEvent::Evicted { .. } => {
+            TcpEvent::Closed { reset, .. } => {
+                self.reset |= *reset;
+                self.dir_by_side(side).closed = true;
+                if !self.dir_by_side(side).pending.is_empty() {
+                    self.queue_event_on(side, record, output);
+                } else {
+                    record.decrypted_tls = true;
+                    record.tls_alpn = self.alpn.clone();
+                    output.push(record);
+                }
+                Ok(self.is_complete())
+            }
+            TcpEvent::Evicted { .. } => {
                 self.dir_by_side(side).closed = true;
                 if !self.dir_by_side(side).pending.is_empty() {
                     self.queue_event_on(side, record, output);

@@ -143,16 +143,27 @@ impl TcpTlsDecryptor {
         let key = (CanonicalFlow::from_flow(&flow), record.generation);
 
         if !self.conversations.contains_key(&key) {
-            if self.conversations.len() >= self.max_flows {
-                output.push(record);
-                return Ok(());
-            }
             match &record.event {
                 TcpEvent::Data { bytes, .. } => {
+                    if self.conversations.len() >= self.max_flows
+                        && !self.evict_oldest_completed(None, output)
+                    {
+                        output.push(record);
+                        return Ok(());
+                    }
                     let initial_charge = event_charge(&record).saturating_add(bytes.len());
-                    if !could_be_tls_handshake(bytes)
-                        || self.buffered_bytes.saturating_add(initial_charge)
-                            > self.max_buffered_bytes
+                    if !could_be_tls_handshake(bytes) {
+                        let order = self.alloc_order();
+                        self.conversations
+                            .insert(key, Conversation::passthrough(order));
+                        output.push(record);
+                        return Ok(());
+                    }
+                    while self.buffered_bytes.saturating_add(initial_charge)
+                        > self.max_buffered_bytes
+                        && self.evict_oldest_completed(None, output)
+                    {}
+                    if self.buffered_bytes.saturating_add(initial_charge) > self.max_buffered_bytes
                     {
                         let order = self.alloc_order();
                         self.conversations
@@ -187,6 +198,27 @@ impl TcpTlsDecryptor {
         Ok(())
     }
 
+    fn evict_oldest_completed(
+        &mut self,
+        exclude: Option<&(CanonicalFlow, u64)>,
+        output: &mut Vec<TcpEventRecord>,
+    ) -> bool {
+        let candidate = self
+            .conversations
+            .iter()
+            .filter(|(key, conv)| conv.is_completed_for_eviction() && exclude != Some(*key))
+            .min_by_key(|(_, conv)| conv.order)
+            .map(|(key, _)| key.clone());
+        let Some(key) = candidate else {
+            return false;
+        };
+        if let Some(mut conv) = self.conversations.remove(&key) {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(conv.retained_bytes);
+            conv.flush_completed(output);
+        }
+        true
+    }
+
     fn reconcile_budget(
         &mut self,
         key: &(CanonicalFlow, u64),
@@ -199,25 +231,38 @@ impl TcpTlsDecryptor {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(prev_bytes);
             return;
         }
-        let Some(conv) = self.conversations.get_mut(key) else {
+        let Some(mut new_bytes) = self
+            .conversations
+            .get(key)
+            .map(Conversation::compute_retained_bytes)
+        else {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(prev_bytes);
             return;
         };
-        let mut new_bytes = conv.compute_retained_bytes();
-        let candidate = self
-            .buffered_bytes
-            .saturating_sub(prev_bytes)
-            .saturating_add(new_bytes);
-        if candidate > self.max_buffered_bytes {
-            let drop_conv = conv.enforce_budget_overflow(output);
+        let mut base = self.buffered_bytes.saturating_sub(prev_bytes);
+        while base.saturating_add(new_bytes) > self.max_buffered_bytes
+            && self.evict_oldest_completed(Some(key), output)
+        {
+            base = self.buffered_bytes.saturating_sub(prev_bytes);
+        }
+        if base.saturating_add(new_bytes) > self.max_buffered_bytes {
+            let drop_conv = self
+                .conversations
+                .get_mut(key)
+                .is_none_or(|conv| conv.enforce_budget_overflow(output));
             if drop_conv {
                 self.conversations.remove(key);
                 self.buffered_bytes = self.buffered_bytes.saturating_sub(prev_bytes);
                 return;
             }
-            new_bytes = conv.compute_retained_bytes();
+            new_bytes = self
+                .conversations
+                .get(key)
+                .map_or(0, Conversation::compute_retained_bytes);
         }
-        conv.retained_bytes = new_bytes;
+        if let Some(conv) = self.conversations.get_mut(key) {
+            conv.retained_bytes = new_bytes;
+        }
         self.buffered_bytes = self
             .buffered_bytes
             .saturating_sub(prev_bytes)
@@ -274,6 +319,22 @@ impl Conversation {
             Phase::Passthrough => 0,
             Phase::Detecting(detect) => detect.retained_bytes(),
             Phase::Decrypting(state) => state.retained_bytes(),
+        }
+    }
+
+    fn is_completed_for_eviction(&self) -> bool {
+        match &self.phase {
+            Phase::Passthrough => false,
+            Phase::Detecting(detect) => detect.is_completed_for_eviction(),
+            Phase::Decrypting(state) => state.is_completed_for_eviction(),
+        }
+    }
+
+    fn flush_completed(&mut self, output: &mut Vec<TcpEventRecord>) {
+        match &mut self.phase {
+            Phase::Passthrough => {}
+            Phase::Detecting(detect) => detect.flush_raw(output),
+            Phase::Decrypting(state) => state.flush_pending(output),
         }
     }
 
@@ -436,6 +497,7 @@ struct DetectingState {
     selected_version: Option<u16>,
     cipher_suite: Option<u16>,
     alpn: Option<Bytes>,
+    reset: bool,
 }
 
 impl DetectingState {
@@ -454,7 +516,12 @@ impl DetectingState {
             selected_version: None,
             cipher_suite: None,
             alpn: None,
+            reset: false,
         }
+    }
+
+    fn is_completed_for_eviction(&self) -> bool {
+        (self.first.closed && self.reverse.closed) || self.reset
     }
 
     fn retained_bytes(&self) -> usize {
@@ -547,6 +614,7 @@ impl DetectingState {
             }
             TcpEvent::Closed { reset, .. } => {
                 let is_reset = *reset;
+                self.reset |= is_reset;
                 self.dir(side).closed = true;
                 self.push_raw(record.clone());
                 self.push_pending(PendingDecryptEvent::Event(record));

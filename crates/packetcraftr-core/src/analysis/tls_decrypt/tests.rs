@@ -2949,3 +2949,169 @@ fn tcp_decryptor_retains_pre_app_records_for_late_handshake_dsb_and_app_only_fal
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].body_bytes, large_body.len() as u64);
 }
+
+#[test]
+fn repeated_no_key_tuple_reuse_evicts_completed_detectors_for_later_keyed_generation() {
+    let suite_code = 0x1301_u16;
+    let suite = Tls13Suite::from_cipher_suite(suite_code).unwrap();
+    let mut frames = Vec::new();
+    let client_port = 55123;
+    let server_port = 443;
+
+    // 4 completed TLS 1.3 generations on the same TCP tuple with no matching keys.
+    for gen_idx in 0_u8..4 {
+        let mut cap = TcpCaptureBuilder::new(client_port, server_port);
+        let client_random = [0x10 + gen_idx; 32];
+        let server_random = [0x20 + gen_idx; 32];
+        let mut s_hs = Tls13Cipher::new(suite, &Secret(vec![0x30 + gen_idx; 32])).unwrap();
+        cap.client_data(&client_hello_wire(client_random, vec![suite_code], true));
+        let mut server_flight = server_hello_wire(server_random, suite_code, true);
+        server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+            CONTENT_TYPE_HANDSHAKE,
+            &handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]),
+            0,
+        )));
+        cap.server_data(&server_flight);
+        cap.fin();
+        frames.extend(cap.frames);
+    }
+
+    // 5th generation on the exact same TCP tuple with matching secrets in the keylog.
+    let keyed_client_random = [0xaa; 32];
+    let keyed_server_random = [0xbb; 32];
+    let c_hs_secret = Secret(vec![0x41; 32]);
+    let s_hs_secret = Secret(vec![0x42; 32]);
+    let c_app_secret = Secret(vec![0x43; 32]);
+    let s_app_secret = Secret(vec![0x44; 32]);
+    let keylog_text = format!(
+        "CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         CLIENT_TRAFFIC_SECRET_0 {} {}\n\
+         SERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&keyed_client_random),
+        hex(&c_hs_secret.0),
+        hex(&keyed_client_random),
+        hex(&s_hs_secret.0),
+        hex(&keyed_client_random),
+        hex(&c_app_secret.0),
+        hex(&keyed_client_random),
+        hex(&s_app_secret.0),
+    );
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut keyed_cap = TcpCaptureBuilder::new(client_port, server_port);
+    keyed_cap.client_data(&client_hello_wire(
+        keyed_client_random,
+        vec![suite_code],
+        true,
+    ));
+    let mut server_flight = server_hello_wire(keyed_server_random, suite_code, true);
+    let mut s_hs_plain = handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+    s_hs_plain.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]));
+    server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &s_hs_plain,
+        0,
+    )));
+    keyed_cap.server_data(&server_flight);
+    keyed_cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0x66; 32]),
+        0,
+    )));
+    keyed_cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"GET /after-reuse HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        0,
+    )));
+    keyed_cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        0,
+    )));
+    keyed_cap.fin();
+    frames.extend(keyed_cap.frames);
+
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::IPV4).unwrap();
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, keylog_text.as_bytes())
+        .unwrap();
+    for frame in &frames {
+        writer.write_frame(frame).unwrap();
+    }
+    let pcapng = writer.into_inner();
+
+    // Limit max_flows to 2 so completed no-key detectors would fill the table without eviction.
+    let limits = crate::analysis::pipeline::Limits {
+        max_flows: 2,
+        ..Default::default()
+    };
+
+    let http_collector = HttpCollector::new(AppLimits::default(), [80], 1024 * 1024).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            limits: limits.clone(),
+            ..SessionOptions::default()
+        },
+        http_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut messages = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |event| {
+                if let HttpEvent::Message(msg) = event {
+                    messages.push(msg);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected keyed generation after repeated no-key tuple reuse to decrypt HTTP"
+    );
+
+    let selector = StreamRef {
+        transport: StreamTransport::Tcp,
+        index: 0,
+    };
+    let follow_collector = FollowCollector::new(selector);
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            stream: Some(selector),
+            decrypt_tls: true,
+            limits,
+            ..SessionOptions::default()
+        },
+        follow_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut chunks = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |chunk| {
+                chunks.push(chunk.bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let joined: Vec<u8> = chunks.into_iter().flat_map(|b| b.to_vec()).collect();
+    assert!(
+        joined
+            .windows(b"/after-reuse".len())
+            .any(|w| w == b"/after-reuse"),
+        "expected follow stream to contain decrypted request after repeated no-key tuple reuse"
+    );
+}

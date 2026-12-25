@@ -138,7 +138,11 @@ impl MockLanProviders {
             .build(packet, Addresses::default(), BuildOptions::default())
             .unwrap();
         let mut frame = Frame::new(Some(timestamp), LinkType::ETHERNET, built.bytes).unwrap();
-        frame.interface = Some(self.interface.index);
+        let interface_index = match &self.second_interface {
+            Some((id, address)) if *address == target_ip => id.index,
+            _ => self.interface.index,
+        };
+        frame.interface = Some(interface_index);
         frame
     }
 }
@@ -638,6 +642,209 @@ fn adaptive_host_timeout_starts_when_its_interface_batch_does() {
         state.arp_requests.contains(&second),
         "the second interface's host expired before its batch began: {:?}",
         state.arp_requests
+    );
+}
+
+#[test]
+fn adaptive_cached_host_on_later_interface_survives_earlier_batch() {
+    use crate::probe::Endpoint;
+    use crate::scan::{Collector, Limits, TcpScan, discovery};
+    use crate::target::Family;
+    use packetcraftr_core::protocol::builtin;
+
+    let first_a = Ipv4Addr::new(192, 0, 2, 10);
+    let first_b = Ipv4Addr::new(192, 0, 2, 11);
+    let first_c = Ipv4Addr::new(192, 0, 2, 12);
+    let second = Ipv4Addr::new(192, 0, 2, 20);
+    let second_mac = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x20]);
+    let observed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_400);
+    let state = Arc::new(std::sync::Mutex::new(MockLanState::default()));
+    state
+        .lock()
+        .unwrap()
+        .replies
+        .insert(second, (second_mac, observed));
+
+    let providers = MockLanProviders {
+        interface: packetcraftr_netio::interface::Id {
+            index: 1,
+            name: "eth0".to_owned(),
+        },
+        source_ip: Ipv4Addr::new(192, 0, 2, 1),
+        source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        gateway: None,
+        second_interface: Some((
+            packetcraftr_netio::interface::Id {
+                index: 2,
+                name: "eth1".to_owned(),
+            },
+            second,
+        )),
+        state: Arc::clone(&state),
+    };
+    let targets = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.20"];
+    let client = Client::new(
+        builtin::registry(),
+        allow_destinations(&targets),
+        crate::ProviderSet::packet(
+            providers.clone(),
+            providers.clone(),
+            providers.clone(),
+            providers,
+        )
+        .with_resolver(crate::target::SystemResolver),
+    );
+
+    // Warm the neighbor cache for `second` on `eth1`.
+    let warm = Request {
+        max_in_flight: 1,
+        targets: selection_of(&["192.0.2.20"]),
+        target_sources: Vec::new(),
+        endpoints: Vec::new(),
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options {
+            mode: discovery::Mode::Only,
+            neighbor: true,
+            probes: Vec::new(),
+            unresponsive: discovery::Unresponsive::Skip,
+        },
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 1,
+        adaptive: None,
+        timeout: Duration::from_millis(40),
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+    client.scan(warm, &mut Collector::default()).unwrap();
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.arp_requests.clear();
+        guard.ipv4_probes.clear();
+        guard.wait_out_idle_polls = true;
+    }
+
+    let timeout = Duration::from_millis(50);
+    let adaptive = Adaptive {
+        min_timeout: timeout,
+        max_timeout: timeout,
+        min_window: 1,
+        initial_window: 1,
+        host_timeout: Duration::from_millis(120),
+        retry_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(1),
+    };
+
+    // Mixed cached/uncached neighbor discovery followed by TCP scan probes.
+    let discovery_and_scan = Request {
+        max_in_flight: 1,
+        targets: selection_of(&["192.0.2.10", "192.0.2.20"]),
+        target_sources: Vec::new(),
+        endpoints: vec![Endpoint::Tcp { port: 80 }],
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options {
+            mode: discovery::Mode::Before,
+            neighbor: true,
+            probes: Vec::new(),
+            unresponsive: discovery::Unresponsive::Skip,
+        },
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 3,
+        adaptive: Some(adaptive),
+        timeout,
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+    let report = client
+        .scan(discovery_and_scan, &mut Collector::default())
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.arp_requests.contains(&first_a));
+        assert!(
+            !guard.arp_requests.contains(&second),
+            "cached target should not have triggered a new ARP request"
+        );
+        assert!(
+            guard.ipv4_probes.contains(&(second_mac, second)),
+            "cached host on eth1 expired during eth0's neighbor discovery batch: {:?}",
+            guard.ipv4_probes
+        );
+    }
+    assert!(
+        report
+            .scheduling
+            .incomplete
+            .iter()
+            .any(|host| host.address == IpAddr::V4(first_a))
+    );
+
+    // Mixed cached/uncached next-hop resolution during discovery probes.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.arp_requests.clear();
+        guard.ipv4_probes.clear();
+    }
+    let next_hop_scan = Request {
+        max_in_flight: 1,
+        targets: selection_of(&targets),
+        target_sources: Vec::new(),
+        endpoints: Vec::new(),
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options {
+            mode: discovery::Mode::Only,
+            neighbor: false,
+            probes: vec![Endpoint::Tcp { port: 80 }],
+            unresponsive: discovery::Unresponsive::Skip,
+        },
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 1,
+        adaptive: Some(adaptive),
+        timeout,
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+    let report = client
+        .scan(next_hop_scan, &mut Collector::default())
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.arp_requests.contains(&first_a));
+        assert!(guard.arp_requests.contains(&first_b));
+        assert!(guard.arp_requests.contains(&first_c));
+        assert!(
+            !guard.arp_requests.contains(&second),
+            "cached target should not have triggered a new next-hop ARP request"
+        );
+        assert!(
+            guard.ipv4_probes.contains(&(second_mac, second)),
+            "cached host on eth1 expired during eth0's next-hop batch: {:?}",
+            guard.ipv4_probes
+        );
+    }
+    assert!(
+        report
+            .hosts
+            .iter()
+            .find(|host| host.address == IpAddr::V4(second))
+            .is_some_and(|host| !host.probes.is_empty()),
+        "cached host on eth1 should have its discovery probe executed: {:?}",
+        report.hosts
     );
 }
 

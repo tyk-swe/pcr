@@ -91,12 +91,7 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         .prepare_neighbor_discovery(&active_targets, prober.deadline)
         .map_err(|(address, source)| Error::Neighbor { address, source })?;
 
-    let now = prober.clock.now();
     let mut outcomes: Vec<Option<discovery::Neighbor>> = vec![None; targets.len()];
-    for (index, neighbor) in prepared.immediate {
-        scheduler.host_started(hosts[index], now);
-        outcomes[index] = Some(neighbor);
-    }
 
     let options = BatchOptions {
         max_attempts: request.attempts,
@@ -124,6 +119,12 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
             }
             outcomes[item.index] = item.neighbor;
         }
+    }
+
+    let now = prober.clock.now();
+    for (index, neighbor) in prepared.immediate {
+        scheduler.host_started(hosts[index], now);
+        outcomes[index] = Some(neighbor);
     }
 
     for (index, outcome) in outcomes.into_iter().enumerate() {
@@ -183,25 +184,6 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
             .prepare_next_hops(&active_targets, prober.deadline)
             .map_err(|(address, source)| Error::Neighbor { address, source })?;
 
-        let now = prober.clock.now();
-        for (index, outcome) in prepared.immediate {
-            scheduler.host_started(hosts[index], now);
-            outcomes[index] = Some(match outcome {
-                NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
-                NextHopBatchOutcome::Silent(silent) => {
-                    ReachOutcome::Silent(BoundaryError::from_error(silent.into_not_found(
-                        Vec::new(),
-                        false,
-                        packetcraftr_netio::capture::Stats::default(),
-                    )))
-                }
-                NextHopBatchOutcome::HostExpired => {
-                    let _ = scheduler.host_expired(hosts[index], now);
-                    ReachOutcome::HostExpired
-                }
-            });
-        }
-
         let max_in_flight = prober.request.max_in_flight.max(1);
         let probes_per_second = prober.request.probes_per_second;
 
@@ -231,6 +213,25 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
                     }
                 });
             }
+        }
+
+        let now = prober.clock.now();
+        for (index, outcome) in prepared.immediate {
+            scheduler.host_started(hosts[index], now);
+            outcomes[index] = Some(match outcome {
+                NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
+                NextHopBatchOutcome::Silent(silent) => {
+                    ReachOutcome::Silent(BoundaryError::from_error(silent.into_not_found(
+                        Vec::new(),
+                        false,
+                        packetcraftr_netio::capture::Stats::default(),
+                    )))
+                }
+                NextHopBatchOutcome::HostExpired => {
+                    let _ = scheduler.host_expired(hosts[index], now);
+                    ReachOutcome::HostExpired
+                }
+            });
         }
     }
 

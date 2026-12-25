@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:tcp-vantage:v1",
+  "title": "PacketcraftR tcp-vantage output payload v1",
+  "description": "Success payload contract for the tcp-vantage command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "tcp-vantage"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.tcp-vantage/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/tcpVantageSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/tcpVantageStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "tcpVantageVariant": {
+      "type": "object",
+      "required": [
+        "variant_index",
+        "attempts_seen",
+        "distinct_attempts",
+        "option_digests"
+      ],
+      "properties": {
+        "variant_index": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "attempts_seen": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "distinct_attempts": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "option_digests": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "tcpVantageResult": {
+      "type": "object",
+      "required": [
+        "frames_read",
+        "syn_observations",
+        "variants_seen",
+        "variants"
+      ],
+      "properties": {
+        "frames_read": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "syn_observations": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "variants_seen": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tcpVantageVariant"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "tcpVantageSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "tcp-vantage"
+        },
+        "result": {
+          "$ref": "#/$defs/tcpVantageResult"
+        }
+      }
+    },
+    "tcpVantageStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "tcp-vantage"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "variant"
+            },
+            "result": {
+              "$ref": "#/$defs/tcpVantageVariant"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/tcpVantageResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

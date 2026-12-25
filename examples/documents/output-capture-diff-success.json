@@ -1,0 +1,54 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.capture-diff/v1",
+  "command": "capture-diff",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "before_frames": 1,
+    "after_frames": 7,
+    "new_hosts": [
+      "192.0.2.1",
+      "198.51.100.2"
+    ],
+    "gone_hosts": [
+      "192.0.2.53",
+      "198.51.100.8"
+    ],
+    "new_ports": [
+      {
+        "address": "192.0.2.1",
+        "transport": "tcp",
+        "port": 40000
+      },
+      {
+        "address": "198.51.100.2",
+        "transport": "tcp",
+        "port": 80
+      }
+    ],
+    "gone_ports": [
+      {
+        "address": "192.0.2.53",
+        "transport": "udp",
+        "port": 53
+      },
+      {
+        "address": "198.51.100.8",
+        "transport": "udp",
+        "port": 49152
+      }
+    ],
+    "new_protocols": [
+      "http",
+      "raw",
+      "tcp"
+    ],
+    "gone_protocols": [
+      "dns",
+      "udp"
+    ],
+    "mac_changes": []
+  },
+  "diagnostics": []
+}

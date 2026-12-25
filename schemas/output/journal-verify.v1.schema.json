@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:journal-verify:v1",
+  "title": "PacketcraftR journal-verify output payload v1",
+  "description": "Success payload contract for the journal-verify command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "journal-verify"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.journal-verify/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/journalVerifySuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "journalVerifyResult": {
+      "type": "object",
+      "required": [
+        "label",
+        "records",
+        "head",
+        "matched",
+        "unverified_records",
+        "valid"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "records": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "head": {
+          "type": "string"
+        },
+        "matched": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "unverified_records": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "journalVerifySuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "journal-verify"
+        },
+        "result": {
+          "$ref": "#/$defs/journalVerifyResult"
+        }
+      }
+    }
+  }
+}

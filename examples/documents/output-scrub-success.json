@@ -1,0 +1,16 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.scrub/v1",
+  "command": "scrub",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "frames": 1,
+    "mapped_ips": 2,
+    "mapped_macs": 0,
+    "payloads": "truncated",
+    "truncate_bytes": 128,
+    "output": "scrubbed.pcapng"
+  },
+  "diagnostics": []
+}

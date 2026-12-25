@@ -18,7 +18,7 @@
     ],
     "rows_written": 1
   },
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "payload_schema": "packetcraftr.output.dissect/v1",
   "status": "success"
 }

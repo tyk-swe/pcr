@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:preflight:v1",
+  "title": "PacketcraftR preflight output payload v1",
+  "description": "Success payload contract for the preflight command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "preflight"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.preflight/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/preflightSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "buildFeatures": {
+      "type": "object",
+      "required": [
+        "route",
+        "layer2",
+        "layer3",
+        "permission"
+      ],
+      "properties": {
+        "route": {
+          "type": "boolean"
+        },
+        "layer2": {
+          "type": "boolean"
+        },
+        "layer3": {
+          "type": "boolean"
+        },
+        "permission": {
+          "type": "string",
+          "enum": [
+            "not_probed"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "scopeSummary": {
+      "type": "object",
+      "required": [
+        "label",
+        "digest",
+        "allowed",
+        "denied",
+        "window"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "allowed": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "denied": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "window": {
+          "type": "string",
+          "enum": [
+            "none",
+            "active",
+            "before",
+            "after"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "interfaceRow": {
+      "type": "object",
+      "required": [
+        "name",
+        "index",
+        "addresses",
+        "layer2",
+        "layer3"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "index": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+        },
+        "addresses": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "layer2": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "unavailable"
+          ]
+        },
+        "layer3": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "unavailable"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "preflightResult": {
+      "type": "object",
+      "required": [
+        "build",
+        "scope",
+        "interfaces",
+        "interfaces_error"
+      ],
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/buildFeatures"
+        },
+        "scope": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/scopeSummary"
+            }
+          ]
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/interfaceRow"
+          }
+        },
+        "interfaces_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "preflightSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "preflight"
+        },
+        "result": {
+          "$ref": "#/$defs/preflightResult"
+        }
+      }
+    }
+  }
+}

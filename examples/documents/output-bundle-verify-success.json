@@ -1,0 +1,22 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.bundle-verify/v1",
+  "command": "bundle-verify",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "schema": "packetcraftr.bundle/v1",
+    "kind": "report",
+    "tool_version": "0.5.0-beta.3",
+    "sources": 2,
+    "inputs_digest": "47c81b16badd2812c8409dc5dc761cf985ca37bd0f465f642fbdefc1e123f064",
+    "scope": {
+      "label": "lab-segment",
+      "digest": "127aea6817ee857b095337f87234f805872775e20578adfa3a63a90ceced317f"
+    },
+    "matched": 2,
+    "unverified_sources": 0,
+    "valid": true
+  },
+  "diagnostics": []
+}

@@ -11,9 +11,41 @@ use packetcraftr_core::protocol::identity;
 use sha2::{Digest, Sha256};
 
 use crate::command_options::OfflineCaptureLimitsArgs;
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
+
+pub(in crate::commands) mod output {
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct VariantRow {
+        pub(crate) variant_index: usize,
+        pub(crate) attempts_seen: usize,
+        pub(crate) distinct_attempts: usize,
+        pub(crate) option_digests: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct Report {
+        pub(crate) frames_read: usize,
+        pub(crate) syn_observations: usize,
+        pub(crate) variants_seen: usize,
+        pub(crate) variants: Vec<VariantRow>,
+    }
+
+    #[derive(Serialize)]
+    pub(crate) struct VariantRecord<'a>(pub(crate) &'a VariantRow);
+
+    impl crate::output::stream::StreamRecord for VariantRecord<'_> {
+        fn event_name(&self) -> &'static str {
+            "variant"
+        }
+    }
+}
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Classify recorded TCP SYN segments by their source and destination, sequence range, and TCP option bytes. Attempt sequences use base + variant * 4096 + attempt. The output counts distinct attempts and lists the SHA-256 digests of the option bytes seen for each variant.
 
@@ -43,12 +75,33 @@ pub(crate) struct TcpVantage {
     limits: OfflineCaptureLimitsArgs,
 }
 
-impl Generate for TcpVantage {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+impl Spec for TcpVantage {
+    const PUBLISHED: &'static [PublishedType] = &[
+        PublishedType {
+            definition: "tcpVantageSuccess",
+            command: "tcp-vantage",
+            rust_types: &["crate::commands::analyze::tcp_vantage::output::Report"],
+            events: &[],
+            example: "examples/documents/output-tcp-vantage-success.json",
+        },
+        PublishedType {
+            definition: "tcpVantageStreamSuccess",
+            command: "tcp-vantage",
+            rust_types: &[
+                "crate::commands::analyze::tcp_vantage::output::VariantRecord",
+                "crate::commands::analyze::tcp_vantage::output::Report",
+            ],
+            events: &["complete", "variant"],
+            example: "examples/documents/output-tcp-vantage-complete.json",
+        },
+    ];
+    const OFFLINE: bool = true;
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.limits.resources(settings);
+    }
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         if !(1..=tcp_vantage::MAX_VARIANTS).contains(&self.variants)
             || !(1..=tcp_vantage::ATTEMPTS_PER_VARIANT).contains(&self.repeats)
         {
@@ -61,7 +114,8 @@ impl Generate for TcpVantage {
                 ),
             ));
         }
-        let frames = super::frames::read_frames(invocation, &self.path, self.limits, None)?;
+        let (frames, diagnostics) =
+            super::frames::read_frames(invocation, &self.path, self.limits, None)?;
         let dissector = Dissector::new(packetcraftr_core::protocol::builtin::registry());
         let mut observations = Vec::new();
         let frame_count = frames.len();
@@ -120,22 +174,60 @@ impl Generate for TcpVantage {
             });
         }
         let rows = tcp_vantage::classify(&observations);
-        let mut text = format!(
-            "frames_read={} syn_observations={} variants_seen={}\n",
-            frame_count,
-            observations.len(),
-            rows.len(),
-        );
-        for row in &rows {
-            text.push_str(&format!(
-                "variant={} attempts_seen={} distinct_attempts={} option_digests={}\n",
-                row.variant_index,
-                row.attempts_seen,
-                row.distinct_attempts,
-                row.option_digests.join(","),
-            ));
+        let variants: Vec<output::VariantRow> = rows
+            .into_iter()
+            .map(|row| output::VariantRow {
+                variant_index: row.variant_index,
+                attempts_seen: row.attempts_seen,
+                distinct_attempts: row.distinct_attempts,
+                option_digests: row.option_digests,
+            })
+            .collect();
+        let report = output::Report {
+            frames_read: frame_count,
+            syn_observations: observations.len(),
+            variants_seen: variants.len(),
+            variants,
+        };
+        match invocation.format {
+            Format::Text => {
+                let mut text = format!(
+                    "frames_read={} syn_observations={} variants_seen={}\n",
+                    report.frames_read, report.syn_observations, report.variants_seen,
+                );
+                for row in &report.variants {
+                    text.push_str(&format!(
+                        "variant={} attempts_seen={} distinct_attempts={} option_digests={}\n",
+                        row.variant_index,
+                        row.attempts_seen,
+                        row.distinct_attempts,
+                        row.option_digests.join(","),
+                    ));
+                }
+                emit_stdout_document(invocation, &text)?;
+                if !diagnostics.is_empty() {
+                    crate::terminal::render_diagnostics_stderr(&diagnostics)?;
+                }
+            }
+            Format::Json => {
+                emit_published(
+                    invocation,
+                    Command::TcpVantage,
+                    Published::new(report, diagnostics),
+                )?;
+            }
+            Format::Ndjson => {
+                for row in &report.variants {
+                    invocation
+                        .output
+                        .emit_published(Published::new(output::VariantRecord(row), Vec::new()))?;
+                }
+                invocation
+                    .output
+                    .complete_published(Published::new(report, diagnostics))?;
+            }
+            other => other.unreachable(),
         }
-        emit_stdout_document(invocation, &text)?;
         Ok(CommandExit::SUCCESS)
     }
 }

@@ -239,7 +239,7 @@ impl<T> Envelope<T> {
         }
     }
 
-    pub(super) fn record(
+    pub(crate) fn record(
         command: Command,
         sequence: u64,
         event: &'static str,

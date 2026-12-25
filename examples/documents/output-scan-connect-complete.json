@@ -69,7 +69,7 @@
     },
     "target": "127.0.0.1"
   },
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "payload_schema": "packetcraftr.output.scan/v1",
   "seq": 3,
   "status": "success"

@@ -1,5 +1,5 @@
 {
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "payload_schema": "packetcraftr.output.http3/v1",
   "command": "http3",
   "mode": "stream",

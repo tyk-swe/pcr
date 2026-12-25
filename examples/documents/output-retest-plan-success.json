@@ -1,0 +1,31 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.retest-plan/v1",
+  "command": "retest-plan",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "journal_label": "lab-segment",
+    "journal_head": "ff39bb0c5df80da08ae374d4fff66d840143777c7eba01c81758dee30c25c783",
+    "records": 2,
+    "bundle_anchored": false,
+    "arguments_recorded": false,
+    "steps": [
+      {
+        "step": 1,
+        "rerun_command": "scan",
+        "result_sha256": "de0d78f77b39a2e8d97152615cf01a658cec6b296913a9302e50cee4b4434779",
+        "scope_digest": "35269fd9055de3c873b33459fc79e16eebbdc120799bed1e1ddb9922c5f0635d",
+        "plan_digest": null
+      },
+      {
+        "step": 2,
+        "rerun_command": "hunt",
+        "result_sha256": "c01b72f27c4970e0d462cbf9a27402bc12ec254c38e43b7a07a97f5a729f00b5",
+        "scope_digest": "35269fd9055de3c873b33459fc79e16eebbdc120799bed1e1ddb9922c5f0635d",
+        "plan_digest": null
+      }
+    ]
+  },
+  "diagnostics": []
+}

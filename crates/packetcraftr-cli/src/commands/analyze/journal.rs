@@ -11,9 +11,34 @@ use packetcraftr_core::security::journal::{Journal, RecordInput};
 use serde_json::Value;
 
 use crate::commands::security::{input, invalid, read};
-use crate::commands::{CommandExit, Generate};
+use crate::commands::{CommandExit, Spec};
 use crate::errors::CliError;
+use crate::output::contract::{Command, Format, PublishedType};
+use crate::output::envelope::Published;
+use crate::publication::emit_published;
 use crate::terminal::emit_stdout_document;
+
+pub(in crate::commands) mod output {
+    use serde::Serialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct BuildReport {
+        pub(crate) label: String,
+        pub(crate) records: usize,
+        pub(crate) head: String,
+        pub(crate) file: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(crate) struct VerifyReport {
+        pub(crate) label: String,
+        pub(crate) records: usize,
+        pub(crate) head: String,
+        pub(crate) matched: usize,
+        pub(crate) unverified_records: usize,
+        pub(crate) valid: bool,
+    }
+}
 
 pub(crate) const BUILD_AFTER_LONG_HELP: &str = r"Builds a hash-chained engagement journal from successful aggregate JSON results, in the order given. Each record binds the command, the SHA-256 of the exact result file bytes, the Scope digest when --scope-file is given, and a plan digest when the result carries one. The output is a new packetcraftr.journal/v1 file and existing destinations are refused. Nothing is sent.
 
@@ -30,6 +55,14 @@ struct ResultLimit {
     /// Maximum bytes per aggregate result file.
     #[arg(long, default_value_t = crate::commands::security::DEFAULT_MAX_RESULT_BYTES)]
     max_result_bytes: usize,
+}
+
+impl ResultLimit {
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        crate::resources::declare!(settings, self, [
+            max_result_bytes: Bytes @ ResultRetention preset(2097152, 16777216),
+        ]);
+    }
 }
 
 #[derive(Debug, Args)]
@@ -89,12 +122,21 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
-impl Generate for Build {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+impl Spec for Build {
+    const PUBLISHED: &'static [PublishedType] = &[PublishedType {
+        definition: "journalBuildSuccess",
+        command: "journal-build",
+        rust_types: &["crate::commands::analyze::journal::output::BuildReport"],
+        events: &[],
+        example: "examples/documents/output-journal-build-success.json",
+    }];
+    const OFFLINE: bool = true;
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.bounds.resources(settings);
+    }
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         if self.results.len() > security::journal::MAX_JOURNAL_RECORDS {
             return Err(invalid(format!(
                 "journal-build accepts at most {} result files",
@@ -137,21 +179,42 @@ impl Generate for Build {
             .map_err(|error| CliError::caused(Kind::Io, &error))?;
         staged.sync()?;
         staged.persist()?;
-        emit_stdout_document(
-            invocation,
-            &format!(
-                "journal label={} records={} head={} file={}\n",
-                journal.label,
-                journal.records.len(),
-                journal.head(),
-                self.journal.display()
-            ),
-        )?;
+        match invocation.format {
+            Format::Text => {
+                emit_stdout_document(
+                    invocation,
+                    &format!(
+                        "journal label={} records={} head={} file={}\n",
+                        journal.label,
+                        journal.records.len(),
+                        journal.head(),
+                        self.journal.display()
+                    ),
+                )?;
+            }
+            Format::Json => {
+                let payload = output::BuildReport {
+                    label: journal.label.clone(),
+                    records: journal.records.len(),
+                    head: journal.head().to_owned(),
+                    file: self.journal.display().to_string(),
+                };
+                emit_published(
+                    invocation,
+                    Command::JournalBuild,
+                    Published::new(payload, Vec::new()),
+                )?;
+            }
+            other => other.unreachable(),
+        }
         Ok(CommandExit::SUCCESS)
     }
 }
 
-fn verify_report(journal: &Journal, supplied: &[(String, String)]) -> Result<String, CliError> {
+fn verify_summary(
+    journal: &Journal,
+    supplied: &[(String, String)],
+) -> Result<output::VerifyReport, CliError> {
     let mut matched = 0_usize;
     for (command, digest) in supplied {
         if journal.find(command, digest).is_none() {
@@ -161,7 +224,7 @@ fn verify_report(journal: &Journal, supplied: &[(String, String)]) -> Result<Str
         }
         matched += 1;
     }
-    let unverified = journal.records.len().saturating_sub(
+    let unverified_records = journal.records.len().saturating_sub(
         journal
             .records
             .iter()
@@ -172,22 +235,49 @@ fn verify_report(journal: &Journal, supplied: &[(String, String)]) -> Result<Str
             })
             .count(),
     );
-    Ok(format!(
-        "journal label={} records={} head={} matched={} unverified_records={} valid=true\n",
-        journal.label,
-        journal.records.len(),
-        journal.head(),
+    Ok(output::VerifyReport {
+        label: journal.label.clone(),
+        records: journal.records.len(),
+        head: journal.head().to_owned(),
         matched,
-        unverified,
-    ))
+        unverified_records,
+        valid: true,
+    })
 }
 
-impl Generate for Verify {
-    fn generate(
-        self,
-        invocation: &crate::invocation::Invocation,
-        _: fn() -> clap::Command,
-    ) -> Result<CommandExit, CliError> {
+#[cfg(test)]
+fn verify_report(journal: &Journal, supplied: &[(String, String)]) -> Result<String, CliError> {
+    let summary = verify_summary(journal, supplied)?;
+    Ok(render_verify_text(&summary))
+}
+
+fn render_verify_text(summary: &output::VerifyReport) -> String {
+    format!(
+        "journal label={} records={} head={} matched={} unverified_records={} valid={}\n",
+        summary.label,
+        summary.records,
+        summary.head,
+        summary.matched,
+        summary.unverified_records,
+        summary.valid,
+    )
+}
+
+impl Spec for Verify {
+    const PUBLISHED: &'static [PublishedType] = &[PublishedType {
+        definition: "journalVerifySuccess",
+        command: "journal-verify",
+        rust_types: &["crate::commands::analyze::journal::output::VerifyReport"],
+        events: &[],
+        example: "examples/documents/output-journal-verify-success.json",
+    }];
+    const OFFLINE: bool = true;
+
+    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+        self.bounds.resources(settings);
+    }
+
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         input::validate_stdin_sources(
             std::iter::once(self.journal.as_path())
                 .chain(self.results.iter().map(PathBuf::as_path)),
@@ -204,7 +294,18 @@ impl Generate for Verify {
             let input = record_input(&bytes, None)?;
             supplied.push((input.command, input.result_sha256));
         }
-        emit_stdout_document(invocation, &verify_report(&journal, &supplied)?)?;
+        let summary = verify_summary(&journal, &supplied)?;
+        match invocation.format {
+            Format::Text => emit_stdout_document(invocation, &render_verify_text(&summary))?,
+            Format::Json => {
+                emit_published(
+                    invocation,
+                    Command::JournalVerify,
+                    Published::new(summary, Vec::new()),
+                )?;
+            }
+            other => other.unreachable(),
+        }
         Ok(CommandExit::SUCCESS)
     }
 }

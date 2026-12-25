@@ -1,0 +1,48 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.defender-view/v1",
+  "command": "defender-view",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "frames_read": 8,
+    "frames_matched": 8,
+    "tcp_streams": 1,
+    "sessions": 1,
+    "with_client": 1,
+    "with_server": 1,
+    "with_sni": 1,
+    "without_sni": 0,
+    "outer_sni": 0,
+    "ech": 0,
+    "sni": [
+      "api.example.test"
+    ],
+    "alpn": [
+      "h2",
+      "http/1.1"
+    ],
+    "ja3": [
+      "54e2a2e989457808c77e4464d9361826"
+    ],
+    "ja4": [
+      "t13d0406h2_77f0cd3447db_5d4d534e3685"
+    ],
+    "ja3s": [
+      "f4febc55ea12b31ae17cfb7e614afda8"
+    ],
+    "selected_versions": [
+      {
+        "code": "0x0304",
+        "count": 1
+      }
+    ],
+    "cipher_suites": [
+      {
+        "code": "0x1301",
+        "count": 1
+      }
+    ]
+  },
+  "diagnostics": []
+}

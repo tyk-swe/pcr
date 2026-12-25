@@ -1,5 +1,5 @@
 {
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "payload_schema": "packetcraftr.output.expert/v1",
   "command": "expert",
   "mode": "stream",

@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:bundle-verify:v1",
+  "title": "PacketcraftR bundle-verify output payload v1",
+  "description": "Success payload contract for the bundle-verify command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "bundle-verify"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.bundle-verify/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/bundleVerifySuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "bundleScope": {
+      "type": "object",
+      "required": [
+        "label",
+        "digest"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "bundleVerifyResult": {
+      "type": "object",
+      "required": [
+        "schema",
+        "kind",
+        "tool_version",
+        "sources",
+        "inputs_digest",
+        "scope",
+        "matched",
+        "unverified_sources",
+        "valid"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "tool_version": {
+          "type": "string"
+        },
+        "sources": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "inputs_digest": {
+          "type": "string"
+        },
+        "scope": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/bundleScope"
+            }
+          ]
+        },
+        "matched": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "unverified_sources": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "bundleVerifySuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "bundle-verify"
+        },
+        "result": {
+          "$ref": "#/$defs/bundleVerifyResult"
+        }
+      }
+    }
+  }
+}

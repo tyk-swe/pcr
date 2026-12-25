@@ -10,7 +10,7 @@ use packetcraftr_core::error::{Classification, Classified, Kind};
 use crate::command_catalog::command_catalog;
 
 /// Current output contract identifier.
-pub const OUTPUT_SCHEMA: &str = "packetcraftr.output/v23";
+pub const OUTPUT_SCHEMA: &str = "packetcraftr.output/v24";
 /// Releases 0.3.0 to 0.5.0-beta.2 and later unreleased builds each emitted this
 /// identifier with a different schema, so no single schema can validate it.
 pub const AMBIGUOUS_OUTPUT_SCHEMA: &str = "packetcraftr.output/v1";

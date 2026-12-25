@@ -1,5 +1,5 @@
 {
-  "schema": "packetcraftr.output/v23",
+  "schema": "packetcraftr.output/v24",
   "command": "follow",
   "mode": "aggregate",
   "status": "error",

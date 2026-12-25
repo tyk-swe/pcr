@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:retest-plan:v1",
+  "title": "PacketcraftR retest-plan output payload v1",
+  "description": "Success payload contract for the retest-plan command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "retest-plan"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.retest-plan/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/retestPlanSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelopeV24"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/retestPlanStreamSuccess"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "retestStep": {
+      "type": "object",
+      "required": [
+        "step",
+        "rerun_command",
+        "result_sha256",
+        "scope_digest",
+        "plan_digest"
+      ],
+      "properties": {
+        "step": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "rerun_command": {
+          "type": "string"
+        },
+        "result_sha256": {
+          "type": "string"
+        },
+        "scope_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "retestPlanResult": {
+      "type": "object",
+      "required": [
+        "journal_label",
+        "journal_head",
+        "records",
+        "bundle_anchored",
+        "arguments_recorded",
+        "steps"
+      ],
+      "properties": {
+        "journal_label": {
+          "type": "string"
+        },
+        "journal_head": {
+          "type": "string"
+        },
+        "records": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "bundle_anchored": {
+          "type": "boolean"
+        },
+        "arguments_recorded": {
+          "type": "boolean"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/retestStep"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "retestPlanSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "retest-plan"
+        },
+        "result": {
+          "$ref": "#/$defs/retestPlanResult"
+        }
+      }
+    },
+    "retestPlanStreamSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result",
+        "event"
+      ],
+      "properties": {
+        "command": {
+          "const": "retest-plan"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "event": {
+              "const": "step"
+            },
+            "result": {
+              "$ref": "#/$defs/retestStep"
+            }
+          }
+        },
+        {
+          "properties": {
+            "event": {
+              "const": "complete"
+            },
+            "result": {
+              "$ref": "#/$defs/retestPlanResult"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

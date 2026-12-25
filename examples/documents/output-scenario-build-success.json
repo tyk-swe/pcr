@@ -1,0 +1,14 @@
+{
+  "schema": "packetcraftr.output/v24",
+  "payload_schema": "packetcraftr.output.scenario-build/v1",
+  "command": "scenario-build",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "label": "periodic-beacon",
+    "frames": 3,
+    "capture": "scenario.pcapng",
+    "labels": "scenario-labels.json"
+  },
+  "diagnostics": []
+}

@@ -567,6 +567,79 @@ class RepositoryTests(unittest.TestCase):
     def test_repository_outputs_match_current_schema(self):
         self.assertEqual(checker.check(ROOT), [])
 
+    def test_historical_v23_and_current_v24_envelopes_validate_with_real_schema_resolution(self):
+        jsonschema = checker.load_jsonschema()
+        from referencing import Registry, Resource
+
+        schema_paths = (
+            'schemas/historical/packetcraftr.output.v23.schema.json',
+            'schemas/packetcraftr.output.v24.schema.json',
+            'schemas/output/common.v1.schema.json',
+            'schemas/output/build.v1.schema.json',
+            'schemas/output/info.v1.schema.json',
+            'schemas/output/capture-fidelity.v1.schema.json',
+        )
+        loaded = {
+            relative: json.loads((ROOT / relative).read_text(encoding='utf-8'))
+            for relative in schema_paths
+        }
+        registry = Registry().with_resources(
+            (schema['$id'], Resource.from_contents(schema))
+            for schema in loaded.values()
+        )
+        v23_validator = jsonschema.Draft202012Validator(
+            loaded['schemas/historical/packetcraftr.output.v23.schema.json'],
+            registry=registry,
+        )
+        v24_validator = jsonschema.Draft202012Validator(
+            loaded['schemas/packetcraftr.output.v24.schema.json'],
+            registry=registry,
+        )
+        build_validator = jsonschema.Draft202012Validator(
+            loaded['schemas/output/build.v1.schema.json'],
+            registry=registry,
+        )
+        fidelity_validator = jsonschema.Draft202012Validator(
+            loaded['schemas/output/capture-fidelity.v1.schema.json'],
+            registry=registry,
+        )
+
+        examples = ROOT / 'examples/documents'
+        build_v24 = json.loads((examples / 'output-build-success.json').read_text(encoding='utf-8'))
+        build_err_v24 = json.loads((examples / 'output-build-error.json').read_text(encoding='utf-8'))
+        info_v24 = json.loads((examples / 'output-info-success.json').read_text(encoding='utf-8'))
+        read_complete_v24 = json.loads((examples / 'output-read-complete.json').read_text(encoding='utf-8'))
+        read_err_v24 = json.loads((examples / 'output-read-error.json').read_text(encoding='utf-8'))
+        fidelity_v24 = json.loads(
+            (examples / 'output-capture-fidelity-success.json').read_text(encoding='utf-8')
+        )
+
+        build_v23 = dict(build_v24, schema='packetcraftr.output/v23')
+        build_err_v23 = dict(build_err_v24, schema='packetcraftr.output/v23')
+        info_v23 = dict(info_v24, schema='packetcraftr.output/v23')
+        read_complete_v23 = dict(read_complete_v24, schema='packetcraftr.output/v23')
+        read_err_v23 = dict(read_err_v24, schema='packetcraftr.output/v23')
+        fidelity_v23 = dict(fidelity_v24, schema='packetcraftr.output/v23')
+
+        for doc in (build_v23, build_err_v23, info_v23, read_complete_v23, read_err_v23):
+            self.assertEqual(list(v23_validator.iter_errors(doc)), [], doc)
+            self.assertTrue(list(v24_validator.iter_errors(doc)), doc)
+
+        for doc in (build_v24, build_err_v24, info_v24, read_complete_v24, read_err_v24, fidelity_v24):
+            self.assertEqual(list(v24_validator.iter_errors(doc)), [], doc)
+            self.assertTrue(list(v23_validator.iter_errors(doc)), doc)
+
+        self.assertTrue(list(v23_validator.iter_errors(fidelity_v23)))
+        self.assertEqual(list(build_validator.iter_errors(build_v23)), [])
+        self.assertEqual(list(build_validator.iter_errors(build_v24)), [])
+        self.assertEqual(list(fidelity_validator.iter_errors(fidelity_v24)), [])
+        self.assertTrue(list(fidelity_validator.iter_errors(fidelity_v23)))
+
+        wide_skew = deepcopy(fidelity_v24)
+        wide_skew['result']['max_abs_skew_ms'] = 20_000_000_000_000_000_000
+        wide_skew['result']['median_abs_skew_ms'] = 20_000_000_000_000_000_000
+        self.assertEqual(list(fidelity_validator.iter_errors(wide_skew)), [])
+
     def test_malformed_repository_inputs_get_contextual_diagnostics(self):
         assets = {
             'schema': 'packetcraftr.release-assets/v1',

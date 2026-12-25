@@ -24,7 +24,7 @@
         {
           "allOf": [
             {
-              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelope"
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessPayloadEnvelope"
             },
             {
               "oneOf": [
@@ -44,7 +44,7 @@
         {
           "allOf": [
             {
-              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelope"
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessPayloadEnvelope"
             },
             {
               "oneOf": [

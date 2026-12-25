@@ -143,16 +143,16 @@ pub(super) fn serialize_line_into(
     };
     let result = serde_json::to_writer(&mut line, record);
     if line.exceeded || limit == 0 {
-        line.bytes.truncate(start_len);
+        super::rollback_pending(line.bytes, start_len);
         return Err(EncodeError::RecordLimit { sequence, limit });
     }
     if let Err(source) = result {
-        line.bytes.truncate(start_len);
+        super::rollback_pending(line.bytes, start_len);
         return Err(EncodeError::Serialize { sequence, source });
     }
     if let Err(source) = line.write_all(b"\n") {
         let exceeded = line.exceeded;
-        line.bytes.truncate(start_len);
+        super::rollback_pending(line.bytes, start_len);
         if exceeded {
             return Err(EncodeError::RecordLimit { sequence, limit });
         }

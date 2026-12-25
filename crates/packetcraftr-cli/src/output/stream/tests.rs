@@ -637,6 +637,129 @@ fn serialize_line_into_reuses_buffer_and_rolls_back_on_error() {
     assert_eq!(buffer, accepted_snapshot);
 }
 
+#[derive(Serialize)]
+struct ChunkedData<'a> {
+    chunks: Vec<&'a str>,
+}
+
+impl StreamRecord for ChunkedData<'_> {
+    fn event_name(&self) -> &'static str {
+        "message"
+    }
+}
+
+#[test]
+fn rejected_oversized_records_release_expanded_pending_capacity() {
+    let runtime = Runtime::new(1).unwrap();
+    let chunk = "x".repeat(64 * 1024);
+    let over_record_limit = vec![chunk.as_str(); (MAX_RECORD_BYTES / chunk.len()) + 1];
+
+    let unbatched = StreamEncoder::new(Command::Http, RecordingWriter(Arc::default()));
+    assert!(matches!(
+        unbatched.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_record_limit.clone(),
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::RecordLimit {
+            sequence: 0,
+            limit: MAX_RECORD_BYTES,
+        })
+    ));
+    {
+        let output = unbatched.output.lock().unwrap();
+        assert!(output.pending.is_empty());
+        assert_eq!(output.pending.capacity(), 0);
+    }
+
+    let writer = CountingWriter::default();
+    let stream = bounded_stream(&runtime, writer.clone());
+    stream.observe_input(true);
+
+    stream
+        .emit_published(Published::new(Data { value: 1 }, Vec::new()))
+        .unwrap();
+    let accepted_len = stream.output.lock().unwrap().pending.len();
+    assert!(accepted_len > 0);
+
+    assert!(matches!(
+        stream.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_record_limit,
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::RecordLimit {
+            sequence: 1,
+            limit: MAX_RECORD_BYTES,
+        })
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    let mut remaining = MAX_RECYCLED_BUFFER_BYTES + chunk.len();
+    let over_meter_limit = vec![chunk.as_str(); (remaining / chunk.len()) + 1];
+    assert!(matches!(
+        stream.emit_data_counted(
+            ChunkedData {
+                chunks: over_meter_limit,
+            },
+            Vec::new(),
+            &mut remaining,
+        ),
+        Err(MeteredError::Limit)
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    let now = Instant::now();
+    let expired = stream
+        .clone()
+        .with_deadline(Arc::new(Deadline::with_time_source(
+            Duration::ZERO,
+            move || now,
+        )));
+    let over_recycle_cap = vec![chunk.as_str(); (MAX_RECYCLED_BUFFER_BYTES / chunk.len()) + 2];
+    assert!(matches!(
+        expired.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_recycle_cap,
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::Deadline {
+            phase: "publication",
+            ..
+        })
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+    let bytes = writer.published.lock().unwrap();
+    let records: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["seq"], 0);
+    assert_eq!(records[0]["result"]["value"], 1);
+    assert_eq!(records[1]["seq"], 1);
+    assert_eq!(records[1]["event"], "complete");
+}
+
 #[test]
 fn command_payload_schema_matches_contract_format() {
     for &command in Command::ALL {

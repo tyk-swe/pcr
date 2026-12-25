@@ -293,7 +293,7 @@ impl StreamEncoder {
             None,
         )?;
         if let Err(error) = check_publication_budget(self.deadline.as_deref(), "serialization") {
-            output.pending.truncate(start_len);
+            rollback_pending(&mut output.pending, start_len);
             return Err(error);
         }
         write_pending(
@@ -376,7 +376,7 @@ impl StreamEncoder {
             *remaining -= meter.bytes.get();
         }
         if let Err(error) = check_publication_budget(self.deadline.as_deref(), "serialization") {
-            output.pending.truncate(start_len);
+            rollback_pending(&mut output.pending, start_len);
             return Err(error);
         }
         write_pending(
@@ -436,7 +436,7 @@ fn write_pending(
     timeout_override: Option<Duration>,
 ) -> Result<(), EncodeError> {
     if let Err(error) = check_publication_budget(deadline, "publication") {
-        output.pending.truncate(start_len);
+        rollback_pending(&mut output.pending, start_len);
         return Err(error);
     }
     if batches(output, next_state) && output.pending.len() < NDJSON_BATCH_BYTES {
@@ -457,7 +457,7 @@ fn write_pending(
                 Some(deadline) => match deadline.for_wait(timeout) {
                     Ok(wait) => wait,
                     Err(source) => {
-                        output.pending.truncate(start_len);
+                        rollback_pending(&mut output.pending, start_len);
                         return Err(EncodeError::Deadline {
                             phase: "publication",
                             source,
@@ -482,6 +482,13 @@ fn write_pending(
     }
     output.state = next_state;
     Ok(())
+}
+
+fn rollback_pending(buffer: &mut Vec<u8>, start_len: usize) {
+    buffer.truncate(start_len);
+    if buffer.capacity() > MAX_RECYCLED_BUFFER_BYTES {
+        buffer.shrink_to(start_len);
+    }
 }
 
 fn recycle_buffer(mut buffer: Vec<u8>) -> Vec<u8> {

@@ -170,7 +170,7 @@ pub(super) fn emit_empty_notice(frames_read: u64) -> Result<(), CliError> {
     }
     let noun = if frames_read == 1 { "frame" } else { "frames" };
     crate::terminal::emit_stderr_message(&format!(
-        "0 of {frames_read} {noun} matched the active filter or selection; relax --filter, --frames, or time bounds"
+        "0 of {frames_read} {noun} matched the active filter or selection; relax --filter, --frames, --every, --start-epoch, or --stop-epoch"
     ))
 }
 

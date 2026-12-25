@@ -14,8 +14,8 @@ pub(crate) use bounded::{
     read_document_allow_empty, read_scope, read_stdin_bounded,
 };
 pub(crate) use capture::{
-    emit_truncation_warning_stderr, open_capture, open_capture_file, open_capture_hashed,
-    reopen_capture_snapshot, snapshot_capture, truncation_diagnostic, truncation_diagnostics,
+    emit_truncation_warning_stderr, labeled_truncation_diagnostic, open_capture, open_capture_file,
+    open_capture_hashed, reopen_capture_snapshot, snapshot_capture, truncation_diagnostics,
 };
 pub(crate) use recipe::{apply_overrides, read_recipe};
 pub(crate) use source::{is_stdin_argument, is_stdin_path};

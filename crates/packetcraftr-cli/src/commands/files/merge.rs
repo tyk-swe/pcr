@@ -122,8 +122,12 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
     staged.persist()?;
     let diagnostics = sources
         .iter()
-        .filter_map(|source| source.reader.truncation_notice())
-        .map(crate::input::truncation_diagnostic)
+        .filter_map(|source| {
+            source
+                .reader
+                .truncation_notice()
+                .map(|notice| crate::input::labeled_truncation_diagnostic(&source.name, notice))
+        })
         .collect();
     let report = output::Report::from((args.write.display().to_string(), report));
     crate::commands::offline_analysis::complete_application(

@@ -141,11 +141,15 @@ pub(super) fn run(
         &arguments.egress,
         egress_filter.as_ref(),
     )?;
-    let truncation_diagnostics = [ingress_truncation, egress_truncation]
-        .into_iter()
-        .flatten()
-        .map(crate::input::truncation_diagnostic)
-        .collect::<Vec<_>>();
+    let truncation_diagnostics = [
+        ("ingress", ingress_truncation),
+        ("egress", egress_truncation),
+    ]
+    .into_iter()
+    .filter_map(|(side, notice)| {
+        notice.map(|notice| crate::input::labeled_truncation_diagnostic(side, notice))
+    })
+    .collect::<Vec<_>>();
     let deadline = invocation.control.deadline.clone();
     let report = forwarding::verify_with_limits(
         &rules,

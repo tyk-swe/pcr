@@ -19,6 +19,17 @@ pub(crate) fn truncation_diagnostic(notice: TruncationNotice) -> Diagnostic {
     )
 }
 
+pub(crate) fn labeled_truncation_diagnostic(
+    label: impl std::fmt::Display,
+    notice: TruncationNotice,
+) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Warning,
+        TRUNCATION_DIAGNOSTIC_CODE,
+        format!("{label}: {notice}"),
+    )
+}
+
 pub(crate) fn truncation_diagnostics(notice: Option<TruncationNotice>) -> Vec<Diagnostic> {
     notice.into_iter().map(truncation_diagnostic).collect()
 }

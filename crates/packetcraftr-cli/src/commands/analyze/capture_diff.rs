@@ -64,16 +64,22 @@ impl Generate for CaptureDiff {
             ));
         }
         let prepared = prepare(self.limits, None, &self.decode)?;
-        let inventory = |path: &Path| -> Result<analysis::inventory::Report, CliError> {
+        let inventory = |label: &str,
+                         path: &Path|
+         -> Result<analysis::inventory::Report, CliError> {
             let mut reader = prepared.open(invocation, path)?;
             let options = prepared.options(invocation);
             let report = analysis::inventory::run(&mut reader, prepared.registry.clone(), &options)
                 .map_err(CliError::classified)?;
-            crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
+            if let Some(notice) = reader.truncation_notice() {
+                crate::terminal::render_diagnostics_stderr(&[
+                    crate::input::labeled_truncation_diagnostic(label, notice),
+                ])?;
+            }
             Ok(report)
         };
-        let before = inventory(&self.before)?;
-        let after = inventory(&self.after)?;
+        let before = inventory("before", &self.before)?;
+        let after = inventory("after", &self.after)?;
         let diff = analysis::inventory::diff(&before, &after);
         let mut text = format!(
             "before_frames={} after_frames={} new_hosts={} gone_hosts={} new_ports={} gone_ports={} new_protocols={} gone_protocols={} mac_changes={}\n",

@@ -7434,7 +7434,10 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
     let clean_doc: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert_eq!(clean_doc["result"]["verdict"], "pass");
 
-    for (ingress, egress) in [(truncated_str, intact_str), (intact_str, truncated_str)] {
+    for (expected_side, ingress, egress) in [
+        ("ingress", truncated_str, intact_str),
+        ("egress", intact_str, truncated_str),
+    ] {
         let recovered_args = [
             "--output",
             "json",
@@ -7460,6 +7463,13 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
         assert_eq!(recovered_doc["result"]["verdict"], "inconclusive");
         assert_eq!(recovered_doc["diagnostics"][0]["code"], "capture.truncated");
         assert_eq!(recovered_doc["diagnostics"][0]["severity"], "warning");
+        let message = recovered_doc["diagnostics"][0]["message"]
+            .as_str()
+            .expect("truncation message");
+        assert!(
+            message.starts_with(&format!("{expected_side}: ")),
+            "expected {expected_side} prefix in diagnostic, got: {message}"
+        );
     }
 
     let text_out = run(&[
@@ -7479,10 +7489,10 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
         "expected inconclusive verdict, got: {}",
         stdout(&text_out)
     );
+    let text_stderr = String::from_utf8_lossy(&text_out.stderr);
     assert!(
-        String::from_utf8_lossy(&text_out.stderr).contains("capture.truncated"),
-        "expected stderr warning, got: {}",
-        String::from_utf8_lossy(&text_out.stderr)
+        text_stderr.contains("capture.truncated") && text_stderr.contains("ingress: "),
+        "expected ingress stderr warning, got: {text_stderr}"
     );
 
     let fail_out = run(&[

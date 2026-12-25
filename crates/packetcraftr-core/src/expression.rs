@@ -80,7 +80,9 @@ impl Classified for Error {
             Self::Layer { .. } => Classification::new(
                 crate::error::Code::CliExpressionField,
                 Kind::Usage,
-                Some("correct the layer's field names and values against its reflective schema"),
+                Some(
+                    "run `packetcraftr reference protocols <PROTOCOL>` for field names and types, or `packetcraftr reference topics expressions` for syntax",
+                ),
             ),
         }
     }

@@ -5780,3 +5780,133 @@ fn files_read_pcap_to_pcapng_rejection_mentions_normalize() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--normalize"), "{stderr}");
 }
+
+fn help_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("help: "))
+        .unwrap_or_else(|| panic!("expected a help line:\n{stderr}"))
+}
+
+fn assert_hint_commands_run(hint: &str, protocol: &str) {
+    let commands: Vec<&str> = hint
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|quoted| quoted.starts_with("packetcraftr "))
+        .collect();
+    assert!(!commands.is_empty(), "hint names no command: {hint}");
+    for command in commands {
+        let args: Vec<&str> = command
+            .split_whitespace()
+            .skip(1)
+            .map(|word| if word == "<PROTOCOL>" { protocol } else { word })
+            .collect();
+        assert_success(&run(&args), &args);
+    }
+}
+
+#[test]
+fn packet_build_expression_field_error_points_to_runnable_reference_commands() {
+    let args = ["packet", "build", "--packet", "ether()/ipv4()/tcp(port=80)"];
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cli.expression_field"), "{stderr}");
+    let hint = help_line(&stderr);
+    assert!(hint.contains("reference protocols"), "{hint}");
+    assert!(hint.contains("reference topics expressions"), "{hint}");
+    assert_hint_commands_run(hint, "tcp");
+
+    let json_output = run(&[
+        "--output",
+        "json",
+        "packet",
+        "build",
+        "--packet",
+        "ether()/ipv4()/tcp(port=80)",
+    ]);
+    assert_eq!(json_output.status.code(), Some(2));
+    assert_error(&json_output, "cli.expression_field");
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_output.stdout).expect("valid JSON error envelope");
+    assert_eq!(
+        report["error"]["remediation"].as_str(),
+        Some(hint),
+        "{report}"
+    );
+}
+
+#[test]
+fn display_filter_syntax_errors_point_to_runnable_filter_reference() {
+    let capture = capture_path("dns-response.pcap");
+    let capture_str = capture.to_string_lossy();
+    let cases: [Vec<&str>; 3] = [
+        vec![
+            "analyze",
+            "stats",
+            capture_str.as_ref(),
+            "--filter",
+            "tcp port 80",
+        ],
+        vec![
+            "packet",
+            "dissect",
+            "--hex",
+            "00",
+            "--filter",
+            "tcp port 80",
+        ],
+        vec!["files", "read", capture_str.as_ref(), "--filter", ""],
+    ];
+
+    for args in cases {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error[cli.filter]"), "{args:?}:\n{stderr}");
+        let hint = help_line(&stderr);
+        assert!(
+            hint.contains("reference topics filters"),
+            "{args:?}: {hint}"
+        );
+        assert_hint_commands_run(hint, "tcp");
+    }
+}
+
+#[test]
+fn files_read_stream_filter_without_field_mentions_files_read_field() {
+    let capture = capture_path("dns-response.pcap");
+    let capture_str = capture.to_string_lossy();
+    let args = [
+        "--output",
+        "ndjson",
+        "files",
+        "read",
+        capture_str.as_ref(),
+        "--filter",
+        "tcp.stream == 0",
+    ];
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(2));
+    assert_error(&output, "cli.filter_unsupported_field");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    let remediation = report["error"]["remediation"]
+        .as_str()
+        .expect("remediation string");
+    assert!(remediation.contains("files read --field"), "{report}");
+
+    let with_field = run(&[
+        "files",
+        "read",
+        capture_str.as_ref(),
+        "--field",
+        "frame.number",
+        "--filter",
+        "udp.stream == 0",
+    ]);
+    assert_eq!(stdout(&with_field), "frame.number\n1\n");
+}

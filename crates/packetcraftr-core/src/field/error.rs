@@ -17,11 +17,11 @@ pub enum Error {
     },
     #[error("field {field} on layer {protocol} is outside the allowed range")]
     OutOfRange { protocol: Id, field: String },
-    #[error("field {field} on layer {protocol} cannot be edited reflectively")]
+    #[error("field {field} on layer {protocol} is read-only and cannot be edited")]
     ReadOnly { protocol: Id, field: String },
     #[error("required field {field} is absent from layer {protocol} after defaults")]
     MissingRequired { protocol: Id, field: String },
-    #[error("invalid reflective field path {path:?}")]
+    #[error("invalid protocol field path {path:?}")]
     InvalidPath { path: String },
 }
 
@@ -61,7 +61,9 @@ impl Classified for Error {
         Classification::new(
             crate::error::Code::PacketInvalidLayer,
             Kind::Packet,
-            Some("correct the layer's field names and values against its reflective schema"),
+            Some(
+                "correct the layer's field names and values; run `packetcraftr reference protocols <PROTOCOL>` to list fields",
+            ),
         )
     }
 }

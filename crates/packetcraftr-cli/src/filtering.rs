@@ -47,8 +47,8 @@ pub(crate) fn compile(
                 packetcraftr_core::error::Code::CliFilterUnsupportedField,
                 Kind::Usage,
                 Some(
-                    "use `analyze stats`, `analyze expert`, or `files export` for stream-aware filters, \
-                     or filter on header fields instead",
+                    "use `files read --field`, `analyze stats`, `analyze expert`, or `files export` \
+                     for stream-aware filters, or filter on header fields instead",
                 ),
             ),
             "this command assigns no conversation index, so the filter cannot read \

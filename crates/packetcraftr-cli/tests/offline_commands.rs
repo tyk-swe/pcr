@@ -106,6 +106,19 @@ fn help_succeeds_with_tool_name() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn parsing_does_not_depend_on_the_main_thread_stack_limit() {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(r#"ulimit -s 256 && exec "$0" "$@""#)
+        .arg(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(["files", "read", "--help"])
+        .output()
+        .expect("failed to run packetcraftr under a small stack limit");
+    assert_success(&output, &["files", "read", "--help"]);
+}
+
 #[test]
 fn offline_help_explains_when_machine_output_requires_fields() {
     for (args, expected) in [

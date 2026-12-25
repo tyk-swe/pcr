@@ -50,50 +50,90 @@ pub(crate) fn summarize_packet(packet: &Packet) -> String {
     }
 }
 
-/// Pairs the innermost IP addresses with ports only from a transport layer inside that IP layer,
-/// so a tunnel never mixes inner addresses with outer ports.
+enum EndpointPair {
+    Ip {
+        source: String,
+        destination: String,
+        is_v6: bool,
+        ports: Option<(u64, u64)>,
+    },
+    Plain {
+        source: String,
+        destination: String,
+    },
+}
+
+/// Selects the innermost endpoint pair across IP, ARP, and Ethernet layers, attaching ports only
+/// from a transport layer inside that IP layer so tunnels never mix outer and inner endpoints.
 fn endpoints(packet: &Packet) -> Option<String> {
-    let mut ip_pair: Option<(String, String, bool)> = None;
-    let mut link_pair: Option<(String, String)> = None;
-    let mut ports: Option<(u64, u64)> = None;
+    let mut current: Option<EndpointPair> = None;
     for layer in &packet.layers {
         let fields = &layer.fields;
         match BuiltinProtocol::from_name(&layer.protocol) {
             Some(protocol @ (BuiltinProtocol::Ipv4 | BuiltinProtocol::Ipv6)) => {
                 if let Some((source, destination)) = pair(fields, "source", "destination") {
-                    ip_pair = Some((source, destination, protocol == BuiltinProtocol::Ipv6));
-                    ports = None;
+                    current = Some(EndpointPair::Ip {
+                        source,
+                        destination,
+                        is_v6: protocol == BuiltinProtocol::Ipv6,
+                        ports: None,
+                    });
                 }
             }
             Some(BuiltinProtocol::Tcp | BuiltinProtocol::Udp | BuiltinProtocol::Sctp) => {
-                if let (Some(source), Some(destination)) = (
+                if let (Some(EndpointPair::Ip { ports, .. }), Some(source), Some(destination)) = (
+                    &mut current,
                     unsigned(fields, "source_port"),
                     unsigned(fields, "destination_port"),
                 ) {
-                    ports = Some((source, destination));
+                    *ports = Some((source, destination));
                 }
             }
             Some(BuiltinProtocol::Arp) => {
-                if let Some(addresses) = pair(fields, "sender_protocol", "target_protocol") {
-                    link_pair = Some(addresses);
+                if let Some((source, destination)) =
+                    pair(fields, "sender_protocol", "target_protocol")
+                {
+                    current = Some(EndpointPair::Plain {
+                        source,
+                        destination,
+                    });
                 }
             }
-            Some(BuiltinProtocol::Ethernet) if link_pair.is_none() => {
-                link_pair = pair(fields, "source", "destination");
+            Some(BuiltinProtocol::Ethernet) => {
+                if let Some((source, destination)) = pair(fields, "source", "destination") {
+                    current = Some(EndpointPair::Plain {
+                        source,
+                        destination,
+                    });
+                }
             }
             _ => {}
         }
     }
-    if let Some((source, destination, is_v6)) = ip_pair {
-        return Some(match ports {
-            Some((sport, dport)) if is_v6 => {
-                format!("[{source}]:{sport} -> [{destination}]:{dport}")
-            }
-            Some((sport, dport)) => format!("{source}:{sport} -> {destination}:{dport}"),
-            None => format!("{source} -> {destination}"),
-        });
+    match current? {
+        EndpointPair::Ip {
+            source,
+            destination,
+            is_v6: true,
+            ports: Some((sport, dport)),
+        } => Some(format!("[{source}]:{sport} -> [{destination}]:{dport}")),
+        EndpointPair::Ip {
+            source,
+            destination,
+            is_v6: false,
+            ports: Some((sport, dport)),
+        } => Some(format!("{source}:{sport} -> {destination}:{dport}")),
+        EndpointPair::Ip {
+            source,
+            destination,
+            ports: None,
+            ..
+        }
+        | EndpointPair::Plain {
+            source,
+            destination,
+        } => Some(format!("{source} -> {destination}")),
     }
-    link_pair.map(|(source, destination)| format!("{source} -> {destination}"))
 }
 
 fn layer_detail(layer: &Layer) -> Option<String> {

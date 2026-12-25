@@ -355,6 +355,72 @@ fn packet_summary_never_pairs_inner_addresses_with_outer_ports() {
 }
 
 #[test]
+fn packet_summary_prefers_inner_link_endpoints_over_outer_tunnel_ip() {
+    let tunneled_arp = packet(vec![
+        ipv4_layer([192, 0, 2, 1], [192, 0, 2, 2]),
+        layer(
+            BuiltinProtocol::Udp,
+            &[
+                ("source_port", Value::Unsigned(50000)),
+                ("destination_port", Value::Unsigned(4789)),
+            ],
+        ),
+        named_layer("vxlan"),
+        layer(
+            BuiltinProtocol::Ethernet,
+            &[
+                ("source", Value::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])),
+                ("destination", Value::Mac([0xff; 6])),
+            ],
+        ),
+        layer(
+            BuiltinProtocol::Arp,
+            &[
+                ("operation", Value::Unsigned(1)),
+                ("sender_protocol", Value::Ipv4(Ipv4Addr::new(10, 0, 0, 1))),
+                (
+                    "sender_hardware",
+                    Value::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+                ),
+                ("target_protocol", Value::Ipv4(Ipv4Addr::new(10, 0, 0, 2))),
+                ("target_hardware", Value::Mac([0; 6])),
+            ],
+        ),
+    ]);
+    assert_eq!(
+        summarize_packet(&tunneled_arp),
+        "10.0.0.1 -> 10.0.0.2 ARP request sender=00:11:22:33:44:55"
+    );
+
+    let tunneled_l2 = packet(vec![
+        ipv4_layer([192, 0, 2, 1], [192, 0, 2, 2]),
+        layer(
+            BuiltinProtocol::Udp,
+            &[
+                ("source_port", Value::Unsigned(50000)),
+                ("destination_port", Value::Unsigned(4789)),
+            ],
+        ),
+        named_layer("vxlan"),
+        layer(
+            BuiltinProtocol::Ethernet,
+            &[
+                ("source", Value::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])),
+                (
+                    "destination",
+                    Value::Mac([0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e]),
+                ),
+            ],
+        ),
+        named_layer("lldp"),
+    ]);
+    assert_eq!(
+        summarize_packet(&tunneled_l2),
+        "00:11:22:33:44:55 -> 01:80:c2:00:00:0e lldp"
+    );
+}
+
+#[test]
 fn tls_summary_labels_offered_selected_and_record_versions() {
     let client_hello = layer(
         BuiltinProtocol::Tls,

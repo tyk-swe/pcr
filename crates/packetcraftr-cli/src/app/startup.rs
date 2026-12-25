@@ -16,7 +16,26 @@ use crate::terminal::{
     terminal_document,
 };
 
+/// Unoptimized builds of the clap command tree use nearly all of the default
+/// 1 MiB Windows main thread stack, so the CLI runs on a thread with an explicit
+/// stack instead.
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn run() -> ExitCode {
+    std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(run_cli)
+        .map_or_else(
+            |_| run_cli(),
+            |cli| {
+                cli.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            },
+        )
+}
+
+fn run_cli() -> ExitCode {
     let arguments = std::env::args_os().collect::<Vec<_>>();
     let context = cli::error_context(&arguments);
     context.color.write_global();

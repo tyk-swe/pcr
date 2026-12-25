@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use packetcraftr_core::analysis;
-use packetcraftr_core::capture_file::Reader;
+use packetcraftr_core::capture_file::{Reader, TruncationNotice};
+use packetcraftr_core::diagnostic::Diagnostic as RuntimeDiagnostic;
 use packetcraftr_core::filter::Filter;
 use packetcraftr_core::registry::Registry;
 
@@ -158,7 +159,7 @@ pub(super) fn inspect<C: analysis::Collector>(
     inspection: Inspection<'_>,
     collector: C,
     publish: impl FnMut(&mut EventOutput<'_>, C::Event) -> Result<(), CliError>,
-) -> Result<analysis::Outcome<C>, CliError> {
+) -> Result<(analysis::Outcome<C>, Option<TruncationNotice>), CliError> {
     let budget = std::rc::Rc::new(std::cell::Cell::new(
         inspection.application.max_output_bytes(),
     ));
@@ -171,7 +172,7 @@ pub(super) fn inspect_with_budget<C: analysis::Collector>(
     budget: std::rc::Rc<std::cell::Cell<usize>>,
     collector: C,
     mut publish: impl FnMut(&mut EventOutput<'_>, C::Event) -> Result<(), CliError>,
-) -> Result<analysis::Outcome<C>, CliError> {
+) -> Result<(analysis::Outcome<C>, Option<TruncationNotice>), CliError> {
     let Inspection {
         path,
         limits,
@@ -196,7 +197,7 @@ pub(super) fn inspect_with_budget<C: analysis::Collector>(
             "selected stream is not present",
         ));
     }
-    Ok(outcome)
+    Ok((outcome, reader.truncation_notice()))
 }
 
 pub(super) fn require_tcp_stream(
@@ -217,6 +218,7 @@ pub(super) fn complete_application<C, R>(
     invocation: &crate::invocation::Invocation,
     command: Command,
     complete: C,
+    diagnostics: Vec<RuntimeDiagnostic>,
     report: impl FnOnce(C) -> R,
     render: impl FnOnce(&crate::invocation::Invocation, &C) -> Result<(), CliError>,
 ) -> Result<(), CliError>
@@ -228,13 +230,16 @@ where
         Format::Json => emit_published(
             invocation,
             command,
-            Published::new(report(complete), Vec::new()),
+            Published::new(report(complete), diagnostics),
         ),
         Format::Ndjson => invocation
             .output
-            .complete_published(Published::new(complete, Vec::new()))
+            .complete_published(Published::new(complete, diagnostics))
             .map_err(Into::into),
-        Format::Text => render(invocation, &complete),
+        Format::Text => {
+            render(invocation, &complete)?;
+            crate::terminal::render_diagnostics_stderr(&diagnostics)
+        }
         other => other.unreachable(),
     }
 }

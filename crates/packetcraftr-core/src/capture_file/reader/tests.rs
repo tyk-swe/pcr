@@ -443,3 +443,220 @@ fn selection_checks_metadata_runs_after_skipping_packets() {
     );
     assert!(copied.next_frame().unwrap().is_none());
 }
+
+#[test]
+fn recover_tail_handles_mid_header_and_mid_payload_eof_for_pcap_and_pcapng() {
+    use crate::capture_file::{TruncationNotice, TruncationPolicy};
+
+    let first = frame(1_700_002_000, 100, 0x11, 32);
+    let second = frame(1_700_002_001, 200, 0x22, 48);
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    for format in [Format::Pcap, Format::PcapNg] {
+        let one = capture(format, std::slice::from_ref(&first));
+        let two = capture(format, &[first.clone(), second.clone()]);
+        // Cut mid-header (3 bytes into the second record header) and mid-payload (5 bytes before EOF).
+        let cut_cases = [one.len() + 3, two.len() - 5];
+
+        for cut in cut_cases {
+            let truncated = two[..cut].to_vec();
+
+            // FailClosed (default) rejects with Error::Truncated and no truncation_notice.
+            let mut strict =
+                Reader::with_limits(Cursor::new(truncated.clone()), ReaderLimits::default())
+                    .unwrap();
+            let first_strict = strict.next_frame().unwrap().expect("first frame");
+            assert_eq!(first_strict.bytes(), first.bytes());
+            let error = strict.next_frame().unwrap_err();
+            let (expected_context, expected_bytes, actual_bytes) = match error {
+                Error::Truncated {
+                    context,
+                    expected,
+                    actual,
+                } => (context, expected, actual),
+                other => panic!("expected Error::Truncated for {format}, got {other:?}"),
+            };
+            assert!(strict.truncation_notice().is_none());
+            assert_eq!(strict.next_frame().unwrap(), None);
+
+            // RecoverTail returns the intact prefix, records TruncationNotice, and finishes cleanly.
+            let mut recovered = Reader::with_limits(Cursor::new(truncated), recover).unwrap();
+            assert_eq!(recovered.truncation_notice(), None);
+            assert_eq!(recovered.next_frame().unwrap(), Some(first_strict.clone()));
+            assert_eq!(recovered.next_frame().unwrap(), None);
+            assert_eq!(recovered.next_frame().unwrap(), None);
+            let notice = recovered
+                .truncation_notice()
+                .expect("expected truncation notice");
+            assert_eq!(
+                notice,
+                TruncationNotice {
+                    context: expected_context,
+                    expected: expected_bytes,
+                    actual: actual_bytes,
+                }
+            );
+            assert!(notice.to_string().contains(expected_context));
+            assert!(notice.to_string().contains(&expected_bytes.to_string()));
+            assert!(notice.to_string().contains(&actual_bytes.to_string()));
+
+            // Rewind clears the notice and replays deterministically.
+            recovered.rewind().unwrap();
+            assert_eq!(recovered.truncation_notice(), None);
+            assert_eq!(recovered.next_frame().unwrap(), Some(first_strict));
+            assert_eq!(recovered.next_frame().unwrap(), None);
+            assert_eq!(recovered.truncation_notice(), Some(notice));
+        }
+    }
+}
+
+#[test]
+fn recover_tail_still_fails_closed_on_header_corruption_limits_and_cancellation() {
+    use crate::capture_file::TruncationPolicy;
+
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    // Container header truncation must still fail closed.
+    for format in [Format::Pcap, Format::PcapNg] {
+        let header = capture(format, &[]);
+        assert!(matches!(
+            Reader::with_limits(Cursor::new(header[..10].to_vec()), recover),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    // Unrecognized magic must still fail closed.
+    let mut garbage = b"NOPE".to_vec();
+    garbage.extend_from_slice(&[0; 20]);
+    assert!(matches!(
+        Reader::with_limits(Cursor::new(garbage), recover),
+        Err(Error::UnrecognizedFormat { .. })
+    ));
+
+    // PCAPNG block length mismatch must still fail closed.
+    let written = frame(1_700_002_100, 0, 0x33, 40);
+    let mut mismatched = capture(Format::PcapNg, std::slice::from_ref(&written));
+    let footer = mismatched.len() - 4;
+    mismatched[footer] ^= 0x01;
+    let mut reader = Reader::with_limits(Cursor::new(mismatched), recover).unwrap();
+    assert!(matches!(
+        reader.next_frame(),
+        Err(Error::BlockLengthMismatch { .. })
+    ));
+    assert_eq!(reader.truncation_notice(), None);
+
+    // Size limit exceeded must still fail closed.
+    let small_limit = ReaderLimits {
+        max_size: 16,
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+    let mut reader = Reader::with_limits(
+        Cursor::new(capture(Format::Pcap, std::slice::from_ref(&written))),
+        small_limit,
+    )
+    .unwrap();
+    assert!(matches!(
+        reader.next_frame(),
+        Err(Error::SizeLimitExceeded { .. })
+    ));
+    assert_eq!(reader.truncation_notice(), None);
+
+    // Cancellation must still fail closed.
+    let cancellation = crate::budget::Cancellation::default();
+    let mut reader = Reader::with_limits(
+        Cursor::new(capture(Format::Pcap, std::slice::from_ref(&written))),
+        recover,
+    )
+    .unwrap()
+    .with_cancellation(cancellation.clone());
+    cancellation.cancel();
+    assert!(matches!(reader.next_frame(), Err(Error::Cancelled(_))));
+    assert_eq!(reader.truncation_notice(), None);
+}
+
+#[test]
+fn compressed_truncated_captures_recover_or_surface_cleanly() {
+    use crate::capture_file::TruncationPolicy;
+    use std::io::Write;
+
+    let first = frame(1_700_002_200, 0, 0x11, 32);
+    let second = frame(1_700_002_201, 0, 0x22, 32);
+    let mut raw_truncated = capture(Format::Pcap, &[first.clone(), second]);
+    raw_truncated.truncate(raw_truncated.len() - 7);
+
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    for format in [compression::Format::Gzip, compression::Format::Zstd] {
+        // Case 1: valid compressed stream wrapping a truncated PCAP recovers in RecoverTail.
+        let mut encoder = compression::Output::new(Vec::new(), format).unwrap();
+        encoder.write_all(&raw_truncated).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let input =
+            compression::Input::new(Cursor::new(encoded), compression::Limits::default()).unwrap();
+        let mut reader = Reader::with_limits(input, recover).unwrap();
+        assert_eq!(reader.next_frame().unwrap(), Some(first.clone()));
+        assert_eq!(reader.next_frame().unwrap(), None);
+        assert!(reader.truncation_notice().is_some());
+
+        // Case 2: compressed stream itself cut short mid-stream surfaces an error cleanly.
+        let full = capture(
+            Format::Pcap,
+            &[first.clone(), frame(1_700_002_202, 0, 0x33, 256)],
+        );
+        let mut encoder = compression::Output::new(Vec::new(), format).unwrap();
+        encoder.write_all(&full).unwrap();
+        let mut cut_compressed = encoder.finish().unwrap();
+        cut_compressed.truncate(cut_compressed.len() - 4);
+        let input =
+            compression::Input::new(Cursor::new(cut_compressed), compression::Limits::default())
+                .unwrap();
+        let mut saw_error = false;
+        let mut notice = None;
+        match Reader::with_limits(input, recover) {
+            Ok(mut reader) => {
+                for item in reader.by_ref() {
+                    if item.is_err() {
+                        saw_error = true;
+                        break;
+                    }
+                }
+                notice = reader.truncation_notice();
+            }
+            Err(_) => {
+                saw_error = true;
+            }
+        }
+        assert!(
+            saw_error || notice.is_some(),
+            "truncated {format:?} stream must surface an error or truncation notice"
+        );
+    }
+}
+
+#[test]
+fn truncated_error_remediation_mentions_allow_truncated() {
+    use crate::error::Classified;
+
+    let error = Error::Truncated {
+        context: "pcap packet data",
+        expected: 32,
+        actual: 10,
+    };
+    let classification = error.classification();
+    assert_eq!(classification.code, crate::error::Code::PacketCaptureFile);
+    assert!(
+        classification
+            .remediation
+            .is_some_and(|hint| hint.contains("--allow-truncated"))
+    );
+}

@@ -130,6 +130,12 @@ impl Capture {
             .insert("capture".into(), self.path.display().to_string().into());
         let mut bounds = self.bounds;
         bounds.max_result_bytes = bounds.max_result_bytes.min(application.max_output_bytes());
+        if let Some(notice) = reader.truncation_notice() {
+            report.completeness.note(notice.to_string());
+            if invocation.format == crate::output::contract::Format::Text {
+                crate::input::emit_truncation_warning_stderr(Some(notice))?;
+            }
+        }
         publish(invocation, command, report, bounds)
     }
 }

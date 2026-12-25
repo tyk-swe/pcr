@@ -172,6 +172,7 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
         Terminal {
             summary: state.summary,
         },
+        crate::input::truncation_diagnostics(reader.truncation_notice()),
         |terminal| Report {
             connections: state.connections,
             exchanges: state.exchanges,

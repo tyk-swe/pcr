@@ -111,7 +111,12 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
             }
         }
         let emitted = projector.emitted();
-        projector.finish(invocation, frames, bytes)?;
+        projector.finish_with_diagnostics(
+            invocation,
+            frames,
+            bytes,
+            crate::input::truncation_diagnostics(reader.truncation_notice()),
+        )?;
         if format == Format::Text && emitted == 0 {
             super::emit_empty_notice(frames)?;
         }

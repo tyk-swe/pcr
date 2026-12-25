@@ -119,6 +119,7 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         invocation,
         Command::Dedup,
         report,
+        crate::input::truncation_diagnostics(reader.truncation_notice()),
         |report| report,
         |invocation, report| {
             write_summary_line(

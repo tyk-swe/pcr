@@ -120,11 +120,17 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
     let _ = writer.into_inner().finish().map_err(CliError::classified)?;
     staged.sync()?;
     staged.persist()?;
+    let diagnostics = sources
+        .iter()
+        .filter_map(|source| source.reader.truncation_notice())
+        .map(crate::input::truncation_diagnostic)
+        .collect();
     let report = output::Report::from((args.write.display().to_string(), report));
     crate::commands::offline_analysis::complete_application(
         invocation,
         crate::output::contract::Command::Merge,
         report,
+        diagnostics,
         |report| report,
         |invocation, report| {
             crate::terminal::write_details(

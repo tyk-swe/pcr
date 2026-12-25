@@ -22,6 +22,7 @@ pub(super) fn render(
     report: &analysis::Report,
     arguments: &Args,
     sources: analysis::Sided<output::capture::CaptureSource>,
+    extra_diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
     match format {
         Format::Text => {
@@ -40,7 +41,7 @@ pub(super) fn render(
                     )?;
                 }
             }
-            Ok(())
+            crate::terminal::render_diagnostics_stderr(&extra_diagnostics)
         }
         Format::Json | Format::Ndjson => {
             let document = Report::try_from((
@@ -63,12 +64,13 @@ pub(super) fn render(
                 ))),
             ))
             .map_err(CliError::classified)?;
-            let diagnostics = omitted_diagnostic(
+            let mut diagnostics = omitted_diagnostic(
                 "verify_forwarding.details_omitted",
                 "report detail entries",
                 omitted_total(&report.omitted),
                 "--max-details / --max-detail-bytes",
             );
+            diagnostics.extend(extra_diagnostics);
             if format == Format::Json {
                 let envelope = invocation.decorate(output::envelope::Envelope::published(
                     output::contract::Command::VerifyForwarding,

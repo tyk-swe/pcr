@@ -146,10 +146,15 @@ pub(super) fn run(
 
     let (selected, omitted) = state.counts();
     let summary = output::Summary::from((outcome.summary, &outcome.run, selected, omitted));
+    let truncation = reader.truncation_notice();
+    let diagnostics = crate::input::truncation_diagnostics(truncation);
     match format {
-        Format::Text => rendering::render_text(invocation, &state, &summary, &prepared.registry),
-        Format::Json => rendering::render_aggregate(invocation, state, summary),
-        Format::Ndjson => rendering::render_stream(summary, stream),
+        Format::Text => {
+            rendering::render_text(invocation, &state, &summary, &prepared.registry)?;
+            crate::input::emit_truncation_warning_stderr(truncation)
+        }
+        Format::Json => rendering::render_aggregate(invocation, state, summary, diagnostics),
+        Format::Ndjson => rendering::render_stream(summary, stream, diagnostics),
         other => other.unreachable(),
     }
 }

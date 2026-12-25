@@ -336,6 +336,13 @@ impl Classified for Error {
                     "reduce the capture stream or deliberately raise its finite frame/byte budget",
                 ),
             ),
+            Self::Truncated { .. } => Classification::new(
+                crate::error::Code::PacketCaptureFile,
+                Kind::Packet,
+                Some(
+                    "repair the truncated capture file, or retry with --allow-truncated to recover complete preceding records",
+                ),
+            ),
             _ => Classification::new(
                 crate::error::Code::PacketCaptureFile,
                 Kind::Packet,

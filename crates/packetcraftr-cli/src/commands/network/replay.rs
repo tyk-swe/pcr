@@ -42,6 +42,7 @@ struct ReplayRun {
     request: Request<io::BufReader<std::fs::File>>,
     filtered: bool,
     plan: Option<crate::system::PlanSummary>,
+    truncation: Option<capture::TruncationNotice>,
 }
 
 use crate::output::contract::PublishedType;
@@ -98,6 +99,7 @@ pub(super) fn run(
         request,
         filtered,
         plan,
+        truncation,
     } = prepare(invocation, &arguments)?;
     if let Some(plan) = &plan
         && crate::system::enforce_plan_gate(invocation, &arguments.gate, "replay", Some(plan))?
@@ -111,9 +113,10 @@ pub(super) fn run(
             request,
             filtered,
             stream.presentation(),
+            truncation,
         ),
-        Format::Json => replay_aggregate(invocation, &client, request),
-        Format::Ndjson => replay_stream(invocation, &client, request),
+        Format::Json => replay_aggregate(invocation, &client, request, truncation),
+        Format::Ndjson => replay_stream(invocation, &client, request, truncation),
         Format::Pcap => replay_capture(
             invocation,
             &client,
@@ -122,6 +125,7 @@ pub(super) fn run(
                 format: capture::Format::Pcap,
                 compression,
             },
+            truncation,
         ),
         Format::PcapNg => replay_capture(
             invocation,
@@ -131,6 +135,7 @@ pub(super) fn run(
                 format: capture::Format::PcapNg,
                 compression,
             },
+            truncation,
         ),
         other => other.unreachable(),
     }
@@ -205,6 +210,7 @@ fn prepare(
             max_bytes: capture_limits.reader_bounds().max_decoded_bytes,
         },
     )?;
+    let truncation = input.truncation_notice();
     let filtered = filter.is_some();
     let mut reader = reader;
     let plan = if arguments.gate.plan_only || arguments.gate.plan_digest.is_some() {
@@ -225,6 +231,7 @@ fn prepare(
         request,
         filtered,
         plan,
+        truncation,
     })
 }
 
@@ -388,6 +395,7 @@ fn replay_text<P: PacketProviders, K: Clock, R: Read>(
     request: Request<R>,
     filtered: bool,
     presentation: crate::invocation::Presentation,
+    truncation: Option<capture::TruncationNotice>,
 ) -> Result<(), CliError> {
     let worker_invocation = invocation.clone();
     let runtime = invocation.output_writer_runtime();
@@ -399,13 +407,15 @@ fn replay_text<P: PacketProviders, K: Clock, R: Read>(
     })
     .map_err(CliError::classified)?;
     let report = drive(client, request, sink)?;
-    rendering::render_summary(invocation, &report, filtered)
+    rendering::render_summary(invocation, &report, filtered)?;
+    crate::input::emit_truncation_warning_stderr(truncation)
 }
 
 fn replay_aggregate<P: PacketProviders, K: Clock, R: Read>(
     invocation: &crate::invocation::Invocation,
     client: &packetcraftr::Client<P, K>,
     request: Request<R>,
+    truncation: Option<capture::TruncationNotice>,
 ) -> Result<(), CliError> {
     let started = SystemClock.now();
     let requested_interface = requested_interface(&request);
@@ -423,10 +433,11 @@ fn replay_aggregate<P: PacketProviders, K: Clock, R: Read>(
     let stats = output::stats(&report, started.elapsed());
     let result = output::Report::try_from((report, requested_interface, link_mode, frames))
         .map_err(CliError::classified)?;
+    let diagnostics = crate::input::truncation_diagnostics(truncation);
     emit_published(
         invocation,
         crate::output::contract::Command::Replay,
-        Published::new(result, Vec::new()).with_stats(stats),
+        Published::new(result, diagnostics).with_stats(stats),
     )
 }
 
@@ -434,6 +445,7 @@ fn replay_stream<P: PacketProviders, K: Clock, R: Read>(
     invocation: &crate::invocation::Invocation,
     client: &packetcraftr::Client<P, K>,
     request: Request<R>,
+    truncation: Option<capture::TruncationNotice>,
 ) -> Result<(), CliError> {
     let started = SystemClock.now();
     let stream = &invocation.output;
@@ -450,7 +462,8 @@ fn replay_stream<P: PacketProviders, K: Clock, R: Read>(
     let stats = output::stats(&report, started.elapsed());
     let result = output::Report::try_from((report, interface, link_mode, Vec::new()))
         .map_err(CliError::classified)?;
-    Ok(stream.complete_published(Published::new(result, Vec::new()).with_stats(stats))?)
+    let diagnostics = crate::input::truncation_diagnostics(truncation);
+    Ok(stream.complete_published(Published::new(result, diagnostics).with_stats(stats))?)
 }
 
 fn replay_capture<P: PacketProviders, K: Clock, R: Read>(
@@ -458,8 +471,10 @@ fn replay_capture<P: PacketProviders, K: Clock, R: Read>(
     client: &packetcraftr::Client<P, K>,
     request: Request<R>,
     settings: CaptureSettings,
+    truncation: Option<capture::TruncationNotice>,
 ) -> Result<(), CliError> {
-    replay_capture_to(invocation, client, request, settings, io::stdout())
+    replay_capture_to(invocation, client, request, settings, io::stdout())?;
+    crate::input::emit_truncation_warning_stderr(truncation)
 }
 
 struct Shared<T>(Arc<Mutex<Option<T>>>);

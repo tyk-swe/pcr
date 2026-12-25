@@ -124,7 +124,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
     .map_err(CliError::classified)?;
     let selector = require_tcp_stream(args.stream.as_ref(), "message")?;
     let (mut messages, mut issues) = (Vec::new(), Vec::new());
-    let outcome = inspect(
+    let (outcome, truncation) = inspect(
         invocation,
         Inspection {
             path: &args.path,
@@ -167,6 +167,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
         invocation,
         Command::Messages,
         complete,
+        crate::input::truncation_diagnostics(truncation),
         |complete| wire::Report {
             messages,
             issues,

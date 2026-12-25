@@ -41,5 +41,6 @@ pub(crate) fn read_frames(
             ));
         }
     }
+    crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
     Ok(frames)
 }

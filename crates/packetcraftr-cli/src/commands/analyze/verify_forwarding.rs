@@ -131,16 +131,21 @@ pub(super) fn run(
         limits: prepared.capture_limits,
         max_evidence_bytes: arguments.max_evidence_bytes,
     };
-    let (ingress, ingress_source) = collection.collect(
+    let (ingress, ingress_source, ingress_truncation) = collection.collect(
         forwarding::Side::Ingress,
         &arguments.ingress,
         ingress_filter.as_ref(),
     )?;
-    let (egress, egress_source) = collection.collect(
+    let (egress, egress_source, egress_truncation) = collection.collect(
         forwarding::Side::Egress,
         &arguments.egress,
         egress_filter.as_ref(),
     )?;
+    let truncation_diagnostics = [ingress_truncation, egress_truncation]
+        .into_iter()
+        .flatten()
+        .map(crate::input::truncation_diagnostic)
+        .collect::<Vec<_>>();
     let deadline = invocation.control.deadline.clone();
     let report = forwarding::verify_with_limits(
         &rules,
@@ -171,6 +176,7 @@ pub(super) fn run(
             ingress: ingress_source,
             egress: egress_source,
         },
+        truncation_diagnostics,
     )?;
     if arguments.profile_digest {
         let (digest, lines) = middlebox_profile(&report.violated_checks);
@@ -241,7 +247,14 @@ impl Collection<'_> {
         side: forwarding::Side,
         path: &Path,
         filter: Option<&Filter>,
-    ) -> Result<(forwarding::SideInput, CaptureSource), CliError> {
+    ) -> Result<
+        (
+            forwarding::SideInput,
+            CaptureSource,
+            Option<packetcraftr_core::capture_file::TruncationNotice>,
+        ),
+        CliError,
+    > {
         let Self {
             invocation,
             prepared,
@@ -279,6 +292,7 @@ impl Collection<'_> {
                 observations: collector.into_observations(),
             },
             fingerprint.finish(),
+            reader.truncation_notice(),
         ))
     }
 }

@@ -188,6 +188,7 @@ impl Generate for Scrub {
                 self.write.display(),
             ),
         )?;
+        crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
         Ok(CommandExit::SUCCESS)
     }
 }

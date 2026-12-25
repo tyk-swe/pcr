@@ -6947,3 +6947,197 @@ fn broken_pipe_exits_cleanly_for_text_and_fails_for_structured_output() {
         );
     }
 }
+
+#[test]
+fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Reader, ReaderLimits, Writer};
+    use packetcraftr_core::frame::Frame;
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_pcap = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    let mut sample_reader =
+        Reader::with_limits(Cursor::new(sample_pcap), ReaderLimits::default()).unwrap();
+    let dns_frame = sample_reader
+        .next_frame()
+        .unwrap()
+        .expect("sample dns frame");
+    let link_type = dns_frame.link_type;
+    let extra_frame = Frame::new(
+        Some(UNIX_EPOCH + Duration::new(1_700_000_002, 0)),
+        link_type,
+        vec![0xab; 64],
+    )
+    .unwrap();
+
+    for (label, format, out_flag) in [
+        ("pcap", CaptureFormat::Pcap, "pcap"),
+        ("pcapng", CaptureFormat::PcapNg, "pcapng"),
+    ] {
+        let write_capture = |frames: &[Frame]| {
+            let mut writer = Writer::new(Vec::new(), format, link_type).unwrap();
+            for frame in frames {
+                writer.write_frame(frame).unwrap();
+            }
+            writer.into_inner()
+        };
+        let one = write_capture(std::slice::from_ref(&dns_frame));
+        let two = write_capture(&[dns_frame.clone(), extra_frame.clone()]);
+
+        for (cut_name, cut_len) in [
+            ("mid_header", one.len() + 3),
+            ("mid_payload", two.len() - 7),
+        ] {
+            let path = dir
+                .path()
+                .join(format!("truncated-{label}-{cut_name}.{label}"));
+            std::fs::write(&path, &two[..cut_len]).unwrap();
+            let path_str = path.to_string_lossy().into_owned();
+
+            // 1. Default strict mode fails closed and hints --allow-truncated.
+            let strict = run(&["--output", "ndjson", "files", "read", &path_str]);
+            assert!(
+                !strict.status.success(),
+                "{label}/{cut_name} strict must fail"
+            );
+            let strict_lines: Vec<serde_json::Value> = stdout(&strict)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let err_event = strict_lines.last().expect("error event");
+            assert_eq!(err_event["event"], "error");
+            assert_eq!(err_event["error"]["code"], "packet.capture_file");
+            assert!(
+                err_event["error"]["remediation"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("--allow-truncated")),
+                "expected --allow-truncated hint in {err_event}"
+            );
+
+            // 2. files read --allow-truncated --output ndjson emits intact prefix + warning diagnostic.
+            let ndjson = run(&[
+                "--output",
+                "ndjson",
+                "files",
+                "read",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&ndjson, &["files", "read", "--allow-truncated", "ndjson"]);
+            let events: Vec<serde_json::Value> = stdout(&ndjson)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.len(), 2, "expected 1 frame + 1 complete event");
+            assert_eq!(events[0]["event"], "frame");
+            assert_eq!(events[1]["event"], "complete");
+            assert_eq!(events[1]["result"]["frames_read"], 1);
+            let diagnostics = events[1]["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"], "capture.truncated");
+            assert_eq!(diagnostics[0]["severity"], "warning");
+
+            // 3. files read --allow-truncated --output json --field frame.number
+            let json_proj = run(&[
+                "--output",
+                "json",
+                "files",
+                "read",
+                "--allow-truncated",
+                "--field",
+                "frame.number",
+                &path_str,
+            ]);
+            assert_success(&json_proj, &["files", "read", "--allow-truncated", "json"]);
+            let doc: serde_json::Value = serde_json::from_str(&stdout(&json_proj)).unwrap();
+            assert_eq!(doc["result"]["rows_written"], 1);
+            assert_eq!(doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(doc["diagnostics"][0]["severity"], "warning");
+
+            // 4. files read --allow-truncated --output text prints warning to stderr.
+            let text = run(&["files", "read", "--allow-truncated", &path_str]);
+            assert_success(&text, &["files", "read", "--allow-truncated", "text"]);
+            assert!(!stdout(&text).is_empty());
+            let stderr_text = String::from_utf8_lossy(&text.stderr);
+            assert!(
+                stderr_text.contains("capture.truncated"),
+                "expected stderr warning, got: {stderr_text}"
+            );
+
+            // 5. files read --allow-truncated --output pcap/pcapng writes valid intact prefix + stderr warning.
+            let exported = run(&[
+                "--output",
+                out_flag,
+                "files",
+                "read",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&exported, &["files", "read", "--allow-truncated", out_flag]);
+            let export_stderr = String::from_utf8_lossy(&exported.stderr);
+            assert!(
+                export_stderr.contains("capture.truncated"),
+                "expected stderr warning on capture export, got: {export_stderr}"
+            );
+            let mut reread =
+                Reader::with_limits(Cursor::new(exported.stdout), ReaderLimits::default())
+                    .expect("exported capture must be valid under strict reader");
+            let recovered = reread.next_frame().unwrap().expect("one intact frame");
+            assert_eq!(recovered.bytes(), dns_frame.bytes());
+            assert_eq!(reread.next_frame().unwrap(), None);
+
+            // 6. analyze dns --allow-truncated --output json analyzes intact prefix + warning diagnostic.
+            let dns_strict = run(&["--output", "json", "analyze", "dns", &path_str]);
+            assert!(!dns_strict.status.success());
+            let dns_recovered = run(&[
+                "--output",
+                "json",
+                "analyze",
+                "dns",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&dns_recovered, &["analyze", "dns", "--allow-truncated"]);
+            let dns_doc: serde_json::Value = serde_json::from_str(&stdout(&dns_recovered)).unwrap();
+            assert_eq!(dns_doc["result"]["frames_read"], 1);
+            assert_eq!(dns_doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(dns_doc["diagnostics"][0]["severity"], "warning");
+
+            // 7. analyze stats --allow-truncated --output json analyzes intact prefix + warning diagnostic.
+            let stats_recovered = run(&[
+                "--output",
+                "json",
+                "analyze",
+                "stats",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&stats_recovered, &["analyze", "stats", "--allow-truncated"]);
+            let stats_doc: serde_json::Value =
+                serde_json::from_str(&stdout(&stats_recovered)).unwrap();
+            assert_eq!(stats_doc["result"]["frames_read"], 1);
+            assert_eq!(stats_doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(stats_doc["diagnostics"][0]["severity"], "warning");
+
+            // 8. analyze capture-fidelity --allow-truncated (uses read_frames) recovers intact frames + warns on stderr.
+            let fidelity_strict = run(&["analyze", "capture-fidelity", &path_str, &path_str]);
+            assert!(!fidelity_strict.status.success());
+            let fidelity_recovered = run(&[
+                "analyze",
+                "capture-fidelity",
+                "--allow-truncated",
+                &path_str,
+                &path_str,
+            ]);
+            assert_success(
+                &fidelity_recovered,
+                &["analyze", "capture-fidelity", "--allow-truncated"],
+            );
+            assert!(stdout(&fidelity_recovered).contains("operator_frames=1 sensor_frames=1"));
+            assert!(
+                String::from_utf8_lossy(&fidelity_recovered.stderr).contains("capture.truncated")
+            );
+        }
+    }
+}

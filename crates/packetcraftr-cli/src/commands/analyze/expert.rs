@@ -105,10 +105,15 @@ pub(super) fn run(
         .map_err(CliError::classified)?;
     let summary = outcome.run;
 
+    let truncation = reader.truncation_notice();
+    let diagnostics = crate::input::truncation_diagnostics(truncation);
     match format {
-        Format::Text => rendering::render_text(invocation, &summary, &state),
-        Format::Json => rendering::render_aggregate(invocation, &summary, state),
-        Format::Ndjson => rendering::render_stream(&summary, state, stream),
+        Format::Text => {
+            rendering::render_text(invocation, &summary, &state)?;
+            crate::input::emit_truncation_warning_stderr(truncation)
+        }
+        Format::Json => rendering::render_aggregate(invocation, &summary, state, diagnostics),
+        Format::Ndjson => rendering::render_stream(&summary, state, stream, diagnostics),
         other => other.unreachable(),
     }
 }

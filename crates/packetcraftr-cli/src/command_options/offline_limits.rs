@@ -81,6 +81,9 @@ pub(crate) struct CaptureReaderBoundsArgs {
     /// With read --normalize, this also limits the selected output interfaces.
     #[arg(long, default_value_t = capture::DEFAULT_MAX_INTERFACES_PER_SECTION)]
     pub(crate) max_interfaces: usize,
+    /// Recover complete preceding records when a capture ends mid-record instead of failing.
+    #[arg(long)]
+    pub(crate) allow_truncated: bool,
 }
 
 impl CaptureReaderBoundsArgs {

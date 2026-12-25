@@ -6,7 +6,31 @@ use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 
 use packetcraftr_core as core;
-use packetcraftr_core::capture_file::{Reader, ReaderLimits};
+use packetcraftr_core::capture_file::{Reader, ReaderLimits, TruncationNotice, TruncationPolicy};
+use packetcraftr_core::diagnostic::{Diagnostic, Severity};
+
+pub(crate) const TRUNCATION_DIAGNOSTIC_CODE: &str = "capture.truncated";
+
+pub(crate) fn truncation_diagnostic(notice: TruncationNotice) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Warning,
+        TRUNCATION_DIAGNOSTIC_CODE,
+        notice.to_string(),
+    )
+}
+
+pub(crate) fn truncation_diagnostics(notice: Option<TruncationNotice>) -> Vec<Diagnostic> {
+    notice.into_iter().map(truncation_diagnostic).collect()
+}
+
+pub(crate) fn emit_truncation_warning_stderr(
+    notice: Option<TruncationNotice>,
+) -> Result<(), CliError> {
+    if let Some(notice) = notice {
+        crate::terminal::render_diagnostics_stderr(&[truncation_diagnostic(notice)])?;
+    }
+    Ok(())
+}
 
 use super::bounded::{InputKind, open_file, redirected_stdin};
 use super::fingerprint::{self, Fingerprint};
@@ -157,11 +181,17 @@ fn bounded_reader<R: Read>(
     limits: OfflineCaptureLimits,
 ) -> Result<Reader<R>, CliError> {
     let bounds = limits.reader_bounds();
+    let truncation = if bounds.allow_truncated {
+        TruncationPolicy::RecoverTail
+    } else {
+        TruncationPolicy::FailClosed
+    };
     Reader::with_control(
         source,
         ReaderLimits {
             max_size: bounds.max_frame_bytes,
             max_interfaces_per_section: bounds.max_interfaces,
+            truncation,
             ..ReaderLimits::default()
         },
         Some(control.io_control()),
@@ -187,6 +217,7 @@ mod tests {
                 max_decoded_bytes: 1_000_000,
                 max_frame_bytes: 100_000,
                 max_interfaces: 16,
+                allow_truncated: false,
             },
         }
         .limits()

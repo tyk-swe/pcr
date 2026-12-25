@@ -227,6 +227,7 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         invocation,
         Command::Rewrite,
         report,
+        crate::input::truncation_diagnostics(reader.truncation_notice()),
         |report| report,
         |invocation, report| {
             crate::terminal::write_details(

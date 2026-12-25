@@ -166,6 +166,7 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         invocation,
         Command::Split,
         report,
+        crate::input::truncation_diagnostics(reader.truncation_notice()),
         |report| report,
         |invocation, report| {
             for file in &report.files {

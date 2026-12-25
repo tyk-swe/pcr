@@ -67,8 +67,10 @@ impl Generate for CaptureDiff {
         let inventory = |path: &Path| -> Result<analysis::inventory::Report, CliError> {
             let mut reader = prepared.open(invocation, path)?;
             let options = prepared.options(invocation);
-            analysis::inventory::run(&mut reader, prepared.registry.clone(), &options)
-                .map_err(CliError::classified)
+            let report = analysis::inventory::run(&mut reader, prepared.registry.clone(), &options)
+                .map_err(CliError::classified)?;
+            crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
+            Ok(report)
         };
         let before = inventory(&self.before)?;
         let after = inventory(&self.after)?;

@@ -76,7 +76,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
     let collector = Collector::new(application.core(), ports, args.decode.registry()?)
         .map_err(CliError::classified)?;
     let (mut messages, mut transactions, mut issues) = (Vec::new(), Vec::new(), Vec::new());
-    let outcome = inspect(
+    let (outcome, truncation) = inspect(
         invocation,
         Inspection {
             path: &args.path,
@@ -117,6 +117,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
         invocation,
         Command::DnsRead,
         complete,
+        crate::input::truncation_diagnostics(truncation),
         |complete| wire::Report::from((messages, transactions, issues, complete)),
         rendering::render_complete,
     )

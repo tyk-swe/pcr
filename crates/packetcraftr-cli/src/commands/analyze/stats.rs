@@ -97,7 +97,7 @@ pub(super) fn run(
     let mut report = outcome.summary;
     let frames_read = outcome.run.frames_read;
     invocation.check()?;
-    let diagnostics = analysis::stats::select(
+    let mut diagnostics = analysis::stats::select(
         &mut report,
         aggregation,
         top,
@@ -105,17 +105,22 @@ pub(super) fn run(
         arguments.min_frames,
     );
     invocation.check()?;
+    let truncation = reader.truncation_notice();
 
     match format {
-        Format::Text => rendering::render_text(
-            invocation,
-            table,
-            &report,
-            frames_read,
-            &diagnostics,
-            presentation,
-        ),
+        Format::Text => {
+            rendering::render_text(
+                invocation,
+                table,
+                &report,
+                frames_read,
+                &diagnostics,
+                presentation,
+            )?;
+            crate::input::emit_truncation_warning_stderr(truncation)
+        }
         Format::Json => {
+            diagnostics.extend(crate::input::truncation_diagnostics(truncation));
             let result = output::Report::try_from((table, report, frames_read))
                 .map_err(CliError::classified)?;
             emit_published(
@@ -125,6 +130,7 @@ pub(super) fn run(
             )
         }
         Format::Csv => {
+            diagnostics.extend(crate::input::truncation_diagnostics(truncation));
             let result = output::Report::try_from((table, report, frames_read))
                 .map_err(CliError::classified)?;
             csv::render(invocation, &result)?;

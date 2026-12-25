@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fmt;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use super::classic::{PcapState, pcap_layout, read_next_pcap_record, read_pcap_he
 use super::error::Error;
 use super::format::{Endianness, Format};
 use super::header::{CaptureHeader, Interface, PcapNgOption, Section};
-use super::limits::ReaderLimits;
+use super::limits::{ReaderLimits, TruncationPolicy};
 use super::pcapng::{PcapNgState, read_next_pcapng_record, read_section_header_after_type};
 use super::record::{CaptureRecord, MetadataBlockKind, RecordKind};
 use super::wire::{PCAPNG_SECTION_HEADER, Subnanosecond, read_exact_or_eof};
@@ -21,6 +22,24 @@ pub(super) const DECLARED_FCS: &str = "declared frame check sequence";
 pub(super) enum ReaderState {
     Pcap(PcapState),
     PcapNg(PcapNgState),
+}
+
+/// Details recorded when a reader recovers from a truncated trailing record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TruncationNotice {
+    pub context: &'static str,
+    pub expected: usize,
+    pub actual: usize,
+}
+
+impl fmt::Display for TruncationNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "truncated {}: expected {} bytes, found {}; recovered preceding complete records",
+            self.context, self.expected, self.actual
+        )
+    }
 }
 
 /// Streaming capture reader; construction consumes only the container header.
@@ -33,6 +52,7 @@ pub struct Reader<R> {
     limits: ReaderLimits,
     scratch: Vec<u8>,
     finished: bool,
+    truncation_notice: Option<TruncationNotice>,
     cancellation: Option<Cancellation>,
     deadline: Option<Arc<Deadline>>,
 }
@@ -121,6 +141,7 @@ impl<R: Read> Reader<R> {
             limits,
             scratch,
             finished: false,
+            truncation_notice: None,
             cancellation: None,
             deadline,
         })
@@ -177,6 +198,11 @@ impl<R: Read> Reader<R> {
         &self.header
     }
 
+    #[must_use]
+    pub fn truncation_notice(&self) -> Option<TruncationNotice> {
+        self.truncation_notice
+    }
+
     /// Fails with [`Error::TransformMetadata`] when a record read so far
     /// declares a frame check sequence that frames still carry, which a PCAPNG re-encoding
     /// without that declaration would expose as payload.
@@ -210,6 +236,19 @@ impl<R: Read> Reader<R> {
                     self.finished = true;
                 }
                 Ok(record)
+            }
+            Err(Error::Truncated {
+                context,
+                expected,
+                actual,
+            }) if self.limits.truncation == TruncationPolicy::RecoverTail => {
+                self.truncation_notice = Some(TruncationNotice {
+                    context,
+                    expected,
+                    actual,
+                });
+                self.finished = true;
+                Ok(None)
             }
             Err(error) => {
                 self.finished = true;
@@ -317,6 +356,7 @@ impl<R: Read + Seek> Reader<R> {
         self.interfaces = fresh.interfaces;
         self.declares_fcs = fresh.declares_fcs;
         self.scratch = fresh.scratch;
+        self.truncation_notice = None;
         self.check_interrupted()?;
         self.finished = false;
         Ok(())

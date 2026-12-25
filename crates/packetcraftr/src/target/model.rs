@@ -467,7 +467,12 @@ mod tests {
     fn absolute_hostname_and_resolver_spelling() {
         struct Recording;
         impl Resolver for Recording {
-            fn resolve(&self, host: &Hostname, _: usize) -> Result<Vec<IpAddr>, TargetError> {
+            fn resolve(
+                &self,
+                host: &Hostname,
+                _: usize,
+                _: &Deadline,
+            ) -> Result<Vec<IpAddr>, TargetError> {
                 assert_eq!(host.as_str(), "example.test.");
                 Ok(vec!["127.0.0.1".parse().unwrap()])
             }

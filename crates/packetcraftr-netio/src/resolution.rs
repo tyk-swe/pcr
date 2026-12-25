@@ -49,7 +49,7 @@ fn failure_with_source(
 /// input it needs; abandoning its result never releases unfinished admission.
 /// Both admissions are finite and nonblocking. Replacing cached executor threads
 /// may wait under the same effective deadline while actual retirement completes.
-pub fn blocking_lookup(
+fn blocking_lookup(
     deadline: &Deadline,
     lookup: impl FnOnce() -> Result<Vec<IpAddr>, BoundaryError> + Send + 'static,
 ) -> Result<Vec<IpAddr>, BoundaryError> {

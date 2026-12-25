@@ -86,7 +86,11 @@ pub(super) fn run(
              choose --direction client or --direction server",
         ));
     }
-    let prepared = prepare(arguments.limits, None, &arguments.decode)?;
+    let prepared = prepare(
+        arguments.limits,
+        arguments.filter.as_deref(),
+        &arguments.decode,
+    )?;
     let max_output_bytes = crate::command_options::OutputBytes::new(
         arguments.max_application_output_bytes,
         "--max-application-output-bytes",

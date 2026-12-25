@@ -14,8 +14,14 @@ direction. `--write DIR` atomically stages `TRANSPORT-INDEX-client.bin` and
 If a later file cannot be published, earlier files are retained and named in
 the error.
 
+--filter runs per frame before TCP reassembly and combines with --stream as
+logical AND while keeping stream indices capture-global. One-sided filters
+such as `ip.src == 192.0.2.1` exclude return-direction TCP segments before
+reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
+
 Examples:
   packetcraftr analyze follow capture.pcapng --stream tcp:0
+  packetcraftr analyze follow capture.pcapng --stream tcp:0 --filter 'ip.addr == 192.0.2.1'
   packetcraftr analyze follow capture.pcapng --stream tcp:0 --direction client --output raw > client.bin
   mkdir -p ./directions && packetcraftr analyze follow capture.pcapng --stream tcp:0 --write ./directions
   packetcraftr --output json analyze follow capture.pcapng --stream udp:2
@@ -36,6 +42,12 @@ pub(crate) enum Direction {
 pub(crate) struct Args {
     /// Classic PCAP or PCAPNG input path; - reads redirected stdin.
     pub(crate) path: PathBuf,
+    /// Keep only frames matching a display filter before TCP reassembly; use
+    /// bidirectional expressions (such as `ip.addr == ...`) so both TCP
+    /// directions are retained. Combines with --stream as logical AND while
+    /// keeping stream indices capture-global.
+    #[arg(long, value_name = "EXPR")]
+    pub(crate) filter: Option<String>,
     /// Conversation to follow, as `tcp:INDEX` or `udp:INDEX`, using the
     /// same indices stats reports and stream filters match.
     #[arg(long, value_name = "TRANSPORT:INDEX", value_parser = crate::command_options::stream_selector)]

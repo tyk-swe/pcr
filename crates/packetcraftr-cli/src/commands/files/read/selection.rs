@@ -5,16 +5,24 @@ use std::sync::Arc;
 
 use packetcraftr_core as core;
 use packetcraftr_core::capture_file as capture;
-use packetcraftr_core::filter::FrameDecoder;
+use packetcraftr_core::filter::{Filter, FrameDecoder};
 use packetcraftr_core::registry::Registry;
 
-use crate::command_options::FrameSelection;
+use crate::command_options::{FrameSelection, OfflineCaptureLimits};
 use crate::errors::CliError;
-use crate::filtering;
+use crate::filtering::{self, Capabilities};
+use crate::invocation::Control;
 
-pub(super) struct Decoding {
-    pub(super) frames: FrameDecoder,
-    pub(super) publish_layers: bool,
+pub(super) enum Decoding {
+    Frames {
+        frames: FrameDecoder,
+        publish_layers: bool,
+    },
+    Stream {
+        filter: Filter,
+        registry: Arc<Registry>,
+        publish_layers: bool,
+    },
 }
 
 pub(super) fn prepare_decoding(
@@ -23,13 +31,44 @@ pub(super) fn prepare_decoding(
     registry: &Arc<Registry>,
     max_frame_bytes: usize,
 ) -> Result<Option<Decoding>, CliError> {
-    if filter.is_none() && !dissect {
-        return Ok(None);
+    let compiled = filter
+        .map(|source| filtering::compile(source, registry, Capabilities::stream_capable()))
+        .transpose()?;
+    match compiled {
+        Some(filter) if filter.requirements().stream_index => Ok(Some(Decoding::Stream {
+            filter,
+            registry: Arc::clone(registry),
+            publish_layers: dissect,
+        })),
+        None if !dissect => Ok(None),
+        filter => {
+            let frames = FrameDecoder::new(Arc::clone(registry), filter, max_frame_bytes)
+                .map_err(CliError::classified)?;
+            Ok(Some(Decoding::Frames {
+                frames,
+                publish_layers: dissect,
+            }))
+        }
     }
-    Ok(Some(Decoding {
-        frames: filtering::frame_decoder(registry, filter, max_frame_bytes)?,
-        publish_layers: dissect,
-    }))
+}
+
+pub(super) fn observation_options(
+    control: &Control,
+    bounds: Option<core::frame::TimeBounds>,
+    limits: OfflineCaptureLimits,
+) -> core::analysis::Options<'static> {
+    core::analysis::Options {
+        deadline: control.deadline.clone(),
+        time_bounds: bounds,
+        cancellation: Some(control.cancellation.clone()),
+        limits: core::analysis::Limits {
+            max_frames: limits.max_frames(),
+            max_bytes: limits.max_bytes(),
+            max_frame_bytes: limits.reader_bounds().max_frame_bytes,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// Which source frames a run keeps, before any frame is decoded for display.
@@ -53,19 +92,19 @@ impl Selection<'_> {
         self.decoding.is_none() && self.bounds.is_none() && self.frames.is_unrestricted()
     }
 
-    pub(super) fn matches(
+    pub(super) fn matches_frame(
         &self,
         number: u64,
         frame: &core::frame::Frame,
+        decoder: Option<&FrameDecoder>,
     ) -> Result<bool, CliError> {
         if !self.keeps(number, frame) {
             return Ok(false);
         }
-        let Some(decoding) = self.decoding else {
+        let Some(decoder) = decoder else {
             return Ok(true);
         };
-        decoding
-            .frames
+        decoder
             .keep(number, frame)
             .map_err(|error| filtering::frame_error(number, error))
     }
@@ -81,4 +120,61 @@ pub(super) fn account_frame(
         .charge(frame.captured_length())
         .map_err(CliError::classified)?;
     Ok(budget.frames())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decoding, prepare_decoding};
+    use crate::command_options::DecodeArgs;
+
+    #[test]
+    fn prepare_decoding_keeps_frame_decoder_for_header_filters_and_upgrades_stream_filters() {
+        let registry = DecodeArgs::default().registry().unwrap();
+        assert!(
+            prepare_decoding(None, false, &registry, 65_535)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            prepare_decoding(None, true, &registry, 65_535).unwrap(),
+            Some(Decoding::Frames {
+                publish_layers: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_decoding(Some("tcp.port == 80"), false, &registry, 65_535).unwrap(),
+            Some(Decoding::Frames {
+                publish_layers: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_decoding(Some("tcp.port == 80"), true, &registry, 65_535).unwrap(),
+            Some(Decoding::Frames {
+                publish_layers: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_decoding(Some("tcp.stream == 0"), false, &registry, 65_535).unwrap(),
+            Some(Decoding::Stream {
+                publish_layers: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prepare_decoding(
+                Some("udp.stream == 1 && udp.port == 53"),
+                true,
+                &registry,
+                65_535
+            )
+            .unwrap(),
+            Some(Decoding::Stream {
+                publish_layers: true,
+                ..
+            })
+        ));
+    }
 }

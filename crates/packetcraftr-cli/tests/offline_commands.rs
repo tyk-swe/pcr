@@ -5769,15 +5769,16 @@ fn display_filter_syntax_errors_point_to_runnable_filter_reference() {
 }
 
 #[test]
-fn files_read_stream_filter_without_field_mentions_files_read_field() {
+fn frame_only_stream_filter_mentions_files_read() {
     let capture = capture_path("dns-response.pcap");
     let capture_str = capture.to_string_lossy();
     let args = [
         "--output",
-        "ndjson",
-        "files",
-        "read",
-        capture_str.as_ref(),
+        "json",
+        "packet",
+        "dissect",
+        "--hex",
+        "00",
         "--filter",
         "tcp.stream == 0",
     ];
@@ -5789,7 +5790,16 @@ fn files_read_stream_filter_without_field_mentions_files_read_field() {
     let remediation = report["error"]["remediation"]
         .as_str()
         .expect("remediation string");
-    assert!(remediation.contains("files read --field"), "{report}");
+    assert!(remediation.contains("files read"), "{report}");
+
+    let without_field = run(&[
+        "files",
+        "read",
+        capture_str.as_ref(),
+        "--filter",
+        "udp.stream == 0",
+    ]);
+    assert_success(&without_field, &["files read --filter udp.stream == 0"]);
 
     let with_field = run(&[
         "files",
@@ -5841,14 +5851,16 @@ fn files_read_text_reports_empty_capture_and_zero_matches_on_stderr() {
     let dns = capture_path("dns-response.pcap");
     let dns_path = dns.to_str().unwrap();
 
-    let output = run(&["files", "read", dns_path, "--filter", "tcp"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert!(output.stdout.is_empty(), "{}", stdout(&output));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("0 of 1 frame") && stderr.contains("--filter"),
-        "{stderr}"
-    );
+    for filter in ["tcp", "tcp.stream == 0"] {
+        let output = run(&["files", "read", dns_path, "--filter", filter]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty(), "{}", stdout(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("0 of 1 frame") && stderr.contains("--filter"),
+            "{filter}: {stderr}"
+        );
+    }
 
     for field in ["frame.number", "tcp.stream"] {
         let output = run(&[
@@ -5974,5 +5986,489 @@ fn absent_stream_and_quic_selectors_include_remediation() {
     assert!(
         remediation.contains("--connection") && remediation.contains("--stream"),
         "{remediation}"
+    );
+}
+
+#[test]
+fn files_read_supports_stream_filters_across_all_output_modes() {
+    use packetcraftr_core::capture_file::{Format, Reader, Writer};
+    use packetcraftr_core::frame::{Frame, LinkType};
+    use std::io::{Cursor, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let http_capture = capture_path("http-stream.pcap");
+    let text = assert_success(
+        &run(&[
+            "files".as_ref(),
+            "read".as_ref(),
+            http_capture.as_os_str(),
+            "--filter".as_ref(),
+            "tcp.stream == 0".as_ref(),
+        ]),
+        &["files read text"],
+    );
+    assert_eq!(text.lines().count(), 7);
+    assert!(text.lines().next().unwrap().starts_with("1: "));
+
+    let dissect = assert_success(
+        &run(&[
+            "files".as_ref(),
+            "read".as_ref(),
+            http_capture.as_os_str(),
+            "--filter".as_ref(),
+            "tcp.stream == 0".as_ref(),
+            "--dissect".as_ref(),
+        ]),
+        &["files read --dissect"],
+    );
+    assert!(dissect.contains("layers=ipv4/tcp"));
+
+    let tree = assert_success(
+        &run(&[
+            "files".as_ref(),
+            "read".as_ref(),
+            http_capture.as_os_str(),
+            "--filter".as_ref(),
+            "tcp.stream == 0".as_ref(),
+            "--dissect".as_ref(),
+            "--tree".as_ref(),
+        ]),
+        &["files read --dissect --tree"],
+    );
+    assert!(tree.contains("1: 0: ipv4"));
+
+    let ndjson = assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "ndjson".as_ref(),
+            "files".as_ref(),
+            "read".as_ref(),
+            http_capture.as_os_str(),
+            "--filter".as_ref(),
+            "tcp.stream == 0".as_ref(),
+        ]),
+        &["files read ndjson"],
+    );
+    let ndjson_records: Vec<serde_json::Value> = ndjson
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(ndjson_records.len(), 8);
+    assert_eq!(ndjson_records[0]["result"]["source_frame"], 1);
+    assert_eq!(ndjson_records[7]["event"], "complete");
+    assert_eq!(ndjson_records[7]["result"]["frames_read"], 7);
+    assert_eq!(ndjson_records[7]["result"]["frames_matched"], 7);
+
+    let normalized_pcapng = run(&[
+        "--output".as_ref(),
+        "pcapng".as_ref(),
+        "files".as_ref(),
+        "read".as_ref(),
+        http_capture.as_os_str(),
+        "--filter".as_ref(),
+        "tcp.stream == 0".as_ref(),
+        "--normalize".as_ref(),
+    ]);
+    assert!(normalized_pcapng.status.success());
+    let reader = Reader::with_limits(Cursor::new(&normalized_pcapng.stdout), Default::default())
+        .expect("normalized pcapng");
+    assert_eq!(reader.format(), Format::PcapNg);
+    assert_eq!(reader.count(), 7);
+
+    let dir = tempfile::tempdir().unwrap();
+    let multi_stream_path = dir.path().join("multi-stream.pcapng");
+    let mut writer = Writer::new(
+        std::fs::File::create(&multi_stream_path).unwrap(),
+        Format::PcapNg,
+        LinkType::IPV4,
+    )
+    .unwrap();
+    let http_frames = capture_frames(&http_capture);
+    for (index, raw) in http_frames.iter().enumerate() {
+        let mut altered = raw.clone();
+        // Flip stream 1 client IP from 192.0.2.1 to 192.0.2.9 and fix IPv4 header checksum.
+        let frame_0 = Frame::new(
+            Some(UNIX_EPOCH + Duration::from_secs((index * 2 + 1) as u64)),
+            LinkType::IPV4,
+            raw.clone(),
+        )
+        .unwrap();
+        writer.write_frame(&frame_0).unwrap();
+
+        if altered[12..16] == [192, 0, 2, 1] {
+            altered[15] = 9;
+        } else if altered[16..20] == [192, 0, 2, 1] {
+            altered[19] = 9;
+        }
+        altered[10] = 0;
+        altered[11] = 0;
+        let mut sum: u32 = altered[..20]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u32::from(u16::from_be_bytes(*pair)))
+            .sum();
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !(sum as u16);
+        altered[10..12].copy_from_slice(&checksum.to_be_bytes());
+        let frame_1 = Frame::new(
+            Some(UNIX_EPOCH + Duration::from_secs((index * 2 + 2) as u64)),
+            LinkType::IPV4,
+            altered,
+        )
+        .unwrap();
+        writer.write_frame(&frame_1).unwrap();
+    }
+    drop(writer);
+
+    let stream_1_ndjson = assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "ndjson".as_ref(),
+            "files".as_ref(),
+            "read".as_ref(),
+            multi_stream_path.as_os_str(),
+            "--filter".as_ref(),
+            "tcp.stream == 1".as_ref(),
+            "--dissect".as_ref(),
+        ]),
+        &["files read multi-stream ndjson"],
+    );
+    let stream_1_records: Vec<serde_json::Value> = stream_1_ndjson
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let frame_numbers: Vec<u64> = stream_1_records
+        .iter()
+        .filter(|entry| entry["event"] == "frame")
+        .map(|entry| entry["result"]["source_frame"].as_u64().unwrap())
+        .collect();
+    assert_eq!(frame_numbers, vec![2, 4, 6, 8, 10, 12, 14]);
+    assert_eq!(
+        stream_1_records.last().unwrap()["result"]["frames_read"],
+        14
+    );
+    assert_eq!(
+        stream_1_records.last().unwrap()["result"]["frames_matched"],
+        7
+    );
+
+    let verbatim_pcapng = run(&[
+        "--output".as_ref(),
+        "pcapng".as_ref(),
+        "files".as_ref(),
+        "read".as_ref(),
+        multi_stream_path.as_os_str(),
+        "--filter".as_ref(),
+        "tcp.stream == 1".as_ref(),
+    ]);
+    assert!(verbatim_pcapng.status.success());
+    let reader = Reader::with_limits(Cursor::new(&verbatim_pcapng.stdout), Default::default())
+        .expect("verbatim pcapng");
+    assert_eq!(reader.format(), Format::PcapNg);
+    assert_eq!(reader.count(), 7);
+
+    let raw_bytes = std::fs::read(&multi_stream_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args([
+            "--output",
+            "pcapng",
+            "files",
+            "read",
+            "-",
+            "--filter",
+            "tcp.stream == 1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&raw_bytes).unwrap();
+    let stdin_output = child.wait_with_output().unwrap();
+    assert!(
+        stdin_output.status.success(),
+        "stdin pcapng failed: {}",
+        String::from_utf8_lossy(&stdin_output.stderr)
+    );
+    let stdin_reader = Reader::with_limits(Cursor::new(&stdin_output.stdout), Default::default())
+        .expect("stdin pcapng");
+    assert_eq!(stdin_reader.format(), Format::PcapNg);
+    assert_eq!(stdin_reader.count(), 7);
+}
+
+#[test]
+fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
+    let http = capture_path("http-stream.pcap");
+    let dns = capture_path("dns-response.pcap");
+    let http2 = capture_path("http2-multiplexed.pcapng");
+    let tls = capture_path("tls-handshake.pcapng");
+    let mqtt = capture_path("protocol-mqtt-stream.pcap");
+
+    let http_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "http".as_ref(),
+            http.as_os_str(),
+            "--stream".as_ref(),
+            "tcp:0".as_ref(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze http --stream --filter match"],
+    ))
+    .unwrap();
+    assert_eq!(
+        http_match["result"]["messages"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(http_match["result"]["messages"][0]["stream"], 0);
+
+    let http_miss: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "http".as_ref(),
+            http.as_os_str(),
+            "--filter".as_ref(),
+            "ip.addr == 203.0.113.99".as_ref(),
+        ]),
+        &["analyze http --filter miss"],
+    ))
+    .unwrap();
+    assert_eq!(http_miss["result"]["messages"].as_array().unwrap().len(), 0);
+
+    let http_and_mismatch = run(&[
+        "--output".as_ref(),
+        "json".as_ref(),
+        "analyze".as_ref(),
+        "http".as_ref(),
+        http.as_os_str(),
+        "--stream".as_ref(),
+        "tcp:0".as_ref(),
+        "--filter".as_ref(),
+        "ip.addr == 203.0.113.99".as_ref(),
+    ]);
+    assert!(!http_and_mismatch.status.success());
+
+    let dns_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "dns".as_ref(),
+            dns.as_os_str(),
+            "--stream".as_ref(),
+            "udp:0".as_ref(),
+            "--filter".as_ref(),
+            "udp.port == 53".as_ref(),
+        ]),
+        &["analyze dns --stream --filter match"],
+    ))
+    .unwrap();
+    assert_eq!(dns_match["result"]["messages"].as_array().unwrap().len(), 1);
+
+    let dns_miss: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "dns".as_ref(),
+            dns.as_os_str(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze dns --filter miss"],
+    ))
+    .unwrap();
+    assert_eq!(dns_miss["result"]["messages"].as_array().unwrap().len(), 0);
+
+    let http2_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "http2".as_ref(),
+            http2.as_os_str(),
+            "--stream".as_ref(),
+            "tcp:0".as_ref(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze http2 --stream --filter match"],
+    ))
+    .unwrap();
+    assert!(
+        !http2_match["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let http2_miss: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "http2".as_ref(),
+            http2.as_os_str(),
+            "--filter".as_ref(),
+            "ip.addr == 203.0.113.99".as_ref(),
+        ]),
+        &["analyze http2 --filter miss"],
+    ))
+    .unwrap();
+    assert!(
+        http2_miss["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let tls_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "tls".as_ref(),
+            tls.as_os_str(),
+            "--stream".as_ref(),
+            "tcp:0".as_ref(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze tls --stream --filter match"],
+    ))
+    .unwrap();
+    assert_eq!(tls_match["result"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(tls_match["result"]["sessions"][0]["tcp_stream"], 0);
+
+    let tls_miss: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "tls".as_ref(),
+            tls.as_os_str(),
+            "--filter".as_ref(),
+            "ip.addr == 203.0.113.99".as_ref(),
+        ]),
+        &["analyze tls --filter miss"],
+    ))
+    .unwrap();
+    assert_eq!(tls_miss["result"]["sessions"].as_array().unwrap().len(), 0);
+
+    let follow_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "follow".as_ref(),
+            http.as_os_str(),
+            "--stream".as_ref(),
+            "tcp:0".as_ref(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze follow --stream --filter match"],
+    ))
+    .unwrap();
+    assert_eq!(follow_match["result"]["stream"], 0);
+    assert!(
+        !follow_match["result"]["chunks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let follow_miss = run(&[
+        "--output".as_ref(),
+        "json".as_ref(),
+        "analyze".as_ref(),
+        "follow".as_ref(),
+        http.as_os_str(),
+        "--stream".as_ref(),
+        "tcp:0".as_ref(),
+        "--filter".as_ref(),
+        "ip.addr == 203.0.113.99".as_ref(),
+    ]);
+    assert!(!follow_miss.status.success());
+
+    let messages_match: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "messages".as_ref(),
+            mqtt.as_os_str(),
+            "--stream".as_ref(),
+            "tcp:0".as_ref(),
+            "--filter".as_ref(),
+            "ip.addr == 192.0.2.1".as_ref(),
+        ]),
+        &["analyze messages --stream --filter match"],
+    ))
+    .unwrap();
+    assert_eq!(
+        messages_match["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let messages_miss: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&[
+            "--output".as_ref(),
+            "json".as_ref(),
+            "analyze".as_ref(),
+            "messages".as_ref(),
+            mqtt.as_os_str(),
+            "--filter".as_ref(),
+            "ip.addr == 203.0.113.99".as_ref(),
+        ]),
+        &["analyze messages --filter miss"],
+    ))
+    .unwrap();
+    assert_eq!(
+        messages_miss["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn reference_topics_filters_documents_unified_filter_support() {
+    let text = assert_success(
+        &run(&["reference", "topics", "filters"]),
+        &["reference topics filters"],
+    );
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "analyze http",
+        "analyze dns",
+        "analyze http2",
+        "analyze tls",
+        "analyze follow",
+        "analyze messages",
+        "before TCP reassembly",
+        "ip.addr == 192.0.2.1",
+    ] {
+        assert!(
+            normalized.contains(expected),
+            "reference topics filters should mention {expected}"
+        );
+    }
+    assert!(
+        !normalized.contains("files read without --field"),
+        "files read should no longer be listed as frame-only"
     );
 }

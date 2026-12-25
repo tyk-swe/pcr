@@ -100,7 +100,11 @@ pub(super) fn run(
     };
     let collector = Collector::new(tls_limits).map_err(CliError::classified)?;
 
-    let prepared = prepare(arguments.limits, None, &arguments.decode)?;
+    let prepared = prepare(
+        arguments.limits,
+        arguments.filter.as_deref(),
+        &arguments.decode,
+    )?;
     let session = prepared.session(
         invocation,
         collector,

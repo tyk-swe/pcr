@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod diagnostics;
+mod format;
 mod sanitize;
 mod stderr;
 mod stdout;
@@ -18,9 +19,9 @@ pub(crate) use stderr::{
     report_structured_error,
 };
 pub(crate) use stdout::{
-    WriteError, batched, batched_raw, emit_stdout_document, push_stdout_line,
-    try_write_stdout_line, write_details, write_raw_line, write_stdout_block, write_stdout_line,
-    write_summary_line, write_warning,
+    WriteError, batched, batched_raw, emit_stdout_document, push_stdout_line, try_write_hex_dump,
+    try_write_stdout_line, write_details, write_hex_dump, write_labeled_value, write_raw_line,
+    write_stdout_block, write_stdout_line, write_summary_line, write_warning,
 };
 pub(crate) use table::table_row;
 pub(crate) use text::{comma_separated, duration_text, render_optional};

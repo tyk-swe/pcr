@@ -34,7 +34,7 @@ use crate::invocation::StreamEncoder;
 use crate::output::envelope::source_causes;
 use crate::output::{contract::Format, stream::EncodeError};
 use crate::publication::emit_published;
-use crate::terminal::{WriteError, try_write_stdout_line};
+use crate::terminal::WriteError;
 use conversion::{max_gap, timing};
 
 struct ReplayRun {
@@ -377,8 +377,8 @@ fn replay_text<P: PacketProviders, K: Clock, R: Read>(
     let runtime = invocation.output_writer_runtime();
     let sink = packetcraftr::Isolated::new(&runtime, move |(event, _)| {
         let Event::Frame(evidence) = event;
-        text_record_with(evidence, presentation, |args| {
-            try_write_stdout_line(&worker_invocation, args)
+        text_record_with(evidence, presentation, |frame, presentation| {
+            rendering::write_frame_text(&worker_invocation, frame, presentation)
         })
     })
     .map_err(CliError::classified)?;
@@ -557,14 +557,10 @@ fn output_frame(evidence: FrameEvidence) -> Result<output::Frame, BoundaryError>
 fn text_record_with(
     evidence: FrameEvidence,
     presentation: crate::invocation::Presentation,
-    write_line: impl FnOnce(std::fmt::Arguments<'_>) -> Result<(), WriteError>,
+    write_record: impl FnOnce(&output::Frame, crate::invocation::Presentation) -> Result<(), WriteError>,
 ) -> Result<(), BoundaryError> {
     let result = output_frame(evidence)?;
-    write_line(format_args!(
-        "{}",
-        rendering::frame_line(&result, presentation)
-    ))
-    .map_err(|source| match source {
+    write_record(&result, presentation).map_err(|source| match source {
         WriteError::Interrupted(interrupted) => BoundaryError::from_error(interrupted),
         WriteError::Write(source) => output_failure("write stdout failed", source),
     })

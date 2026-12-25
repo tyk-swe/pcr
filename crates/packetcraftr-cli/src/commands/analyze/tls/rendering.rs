@@ -81,16 +81,7 @@ pub(super) fn render_text(
             None => render_empty(invocation, summary, registry)?,
         }
     }
-    write_stdout_line(
-        invocation,
-        format_args!(
-            "{} clock_regressions={} max_rollback={} max_forward_step={}",
-            summary_line(summary),
-            summary.clock.regressions,
-            duration_text(summary.clock.max_regression),
-            duration_text(summary.clock.max_forward_step)
-        ),
-    )
+    write_summary(invocation, summary)
 }
 
 pub(super) fn render_aggregate(
@@ -268,28 +259,57 @@ fn session_line(session: &Session) -> String {
     line
 }
 
-fn summary_line(summary: &Summary) -> String {
+fn write_summary(
+    invocation: &crate::invocation::Invocation,
+    summary: &Summary,
+) -> Result<(), CliError> {
     let counts = summary.by_status;
-    format!(
-        "tls sessions={} selected={} omitted={} evicted={} complete={} client_only={} retry={} \
-         alert={} malformed={} gap={} truncated={} tcp_streams={} buffer_limit_hits={} \
-         udp_443_frames={} frames_matched={} frames_read={}",
-        summary.sessions,
-        summary.sessions_selected,
-        summary.sessions_omitted,
-        summary.sessions_evicted,
-        counts.complete,
-        counts.client_only,
-        counts.retry,
-        counts.alert,
-        counts.malformed,
-        counts.gap,
-        counts.truncated,
-        summary.tcp_streams,
-        summary.buffer_limit_hits,
-        summary.udp_443_frames,
-        summary.frames_matched,
-        summary.frames_read,
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "tls: sessions={} selected={} omitted={} evicted={}",
+            summary.sessions,
+            summary.sessions_selected,
+            summary.sessions_omitted,
+            summary.sessions_evicted,
+        ),
+    )?;
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "  status: complete={} client_only={} retry={} alert={}",
+            counts.complete, counts.client_only, counts.retry, counts.alert,
+        ),
+    )?;
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "  issues: malformed={} gap={} truncated={}",
+            counts.malformed, counts.gap, counts.truncated,
+        ),
+    )?;
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "  traffic: tcp_streams={} buffer_limit_hits={} udp_443_frames={}",
+            summary.tcp_streams, summary.buffer_limit_hits, summary.udp_443_frames,
+        ),
+    )?;
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "  frames: frames_matched={} frames_read={}",
+            summary.frames_matched, summary.frames_read,
+        ),
+    )?;
+    write_stdout_line(
+        invocation,
+        format_args!(
+            "  clock: regressions={} max_rollback={} max_forward_step={}",
+            summary.clock.regressions,
+            duration_text(summary.clock.max_regression),
+            duration_text(summary.clock.max_forward_step),
+        ),
     )
 }
 

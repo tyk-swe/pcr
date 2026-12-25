@@ -10,7 +10,7 @@ use packetcraftr_core::error::Kind;
 use crate::output;
 
 use crate::errors::CliError;
-use crate::packet_text::{CapturedFrameText, render_dns_record, render_undecoded};
+use crate::packet_text::{render_dns_record, render_undecoded, write_captured_frame};
 use crate::terminal::{
     comma_separated, duration_text, render_diagnostics_text, render_optional, write_stdout_line,
 };
@@ -107,10 +107,7 @@ pub(super) fn render_text(
         if let Some(frame) = &attempt.frame
             && presentation.verbose
         {
-            write_stdout_line(
-                invocation,
-                format_args!("  frame {}", CapturedFrameText(frame)),
-            )?;
+            write_captured_frame(invocation, format_args!("  frame "), frame, "    ")?;
         }
     }
     for (section, records) in [

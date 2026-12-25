@@ -10,11 +10,10 @@ use super::field_tree::FieldTree;
 use crate::errors::CliError;
 use crate::invocation::{Invocation, Presentation};
 use crate::output::frame::{Captured, SourceFrame, Stack};
-use crate::output::hex::SpacedHex;
-use crate::terminal::{render_diagnostics_text, write_details, write_stdout_line};
+use crate::terminal::{render_diagnostics_text, write_details, write_hex_dump, write_stdout_line};
 
 pub(crate) enum Layers<'a> {
-    /// Every field as a tree, with the frame bytes on the summary line.
+    /// Every field as a tree, with the frame bytes rendered as a hex dump.
     Tree(&'a mut FieldTree),
     /// DNS records, and with verbose presentation the frame bytes and decoded fields.
     Fields(Presentation),
@@ -41,16 +40,14 @@ pub(crate) fn render_frame(
     layers: Layers<'_>,
 ) -> Result<(), CliError> {
     let Some(decoded) = decoded else {
+        write_stdout_line(
+            invocation,
+            format_args!("{source_frame}: {}", FrameHeader(frame)),
+        )?;
         return if layers.shows_bytes() {
-            write_stdout_line(
-                invocation,
-                format_args!("{source_frame}: {}", CapturedFrameText(frame)),
-            )
+            write_hex_dump(invocation, frame.bytes(), "  ")
         } else {
-            write_stdout_line(
-                invocation,
-                format_args!("{source_frame}: {}", FrameHeader(frame)),
-            )
+            Ok(())
         };
     };
     let protocols = decoded
@@ -60,18 +57,13 @@ pub(crate) fn render_frame(
         .map(|layer| layer.protocol.as_str())
         .collect::<Vec<_>>()
         .join("/");
-    let bytes = if layers.shows_bytes() {
-        SpacedHex(frame.bytes()).to_string()
-    } else {
-        String::new()
-    };
     write_stdout_line(
         invocation,
-        format_args!(
-            "{source_frame}: {} layers={protocols} {bytes}",
-            FrameHeader(frame)
-        ),
+        format_args!("{source_frame}: {} layers={protocols}", FrameHeader(frame)),
     )?;
+    if layers.shows_bytes() {
+        write_hex_dump(invocation, frame.bytes(), "  ")?;
+    }
     match layers {
         Layers::Tree(tree) => {
             tree.render_layers(invocation, &decoded.packet, |index, protocol| {
@@ -102,30 +94,23 @@ pub(crate) fn render_undecoded<'a>(
 ) -> Result<(), CliError> {
     for (label, frame) in rows {
         match label {
-            Some(label) => write_stdout_line(
-                invocation,
-                format_args!("undecoded {label} {}", CapturedFrameText(frame)),
-            )?,
-            None => write_stdout_line(
-                invocation,
-                format_args!("undecoded {}", CapturedFrameText(frame)),
-            )?,
+            Some(label) => {
+                write_captured_frame(invocation, format_args!("undecoded {label} "), frame, "  ")?;
+            }
+            None => write_captured_frame(invocation, format_args!("undecoded "), frame, "  ")?,
         }
     }
     Ok(())
 }
 
-pub(crate) struct CapturedFrameText<'a>(pub(crate) &'a Captured);
-
-impl fmt::Display for CapturedFrameText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} {}",
-            FrameHeader(self.0),
-            SpacedHex(self.0.bytes())
-        )
-    }
+pub(crate) fn write_captured_frame(
+    invocation: &Invocation,
+    prefix: fmt::Arguments<'_>,
+    frame: &Captured,
+    indent: &str,
+) -> Result<(), CliError> {
+    write_stdout_line(invocation, format_args!("{prefix}{}", FrameHeader(frame)))?;
+    write_hex_dump(invocation, frame.bytes(), indent)
 }
 
 struct FrameHeader<'a>(&'a Captured);

@@ -36,6 +36,7 @@ macro_rules! reflective_layer {
                 }
             ),* $(,)?
         }
+        $(has_any_field |$has_layer:pat_param| $has_any_field:expr_2021 ;)?
         $(serialize_field $serialize_field:ident ;)?
         $(layout $vis:vis fn $layout:ident($($layout_arg:ident: $layout_ty:ty),* $(,)?) ;)?
     ) => {
@@ -110,6 +111,12 @@ macro_rules! reflective_layer {
             }
 
             $crate::layer::reflective_layer!(
+                @has_any_field_impl
+                [$(( $(reflect $member)? $(reflect_bounded $bounded_member)? $(explicit $getter => $get)? ))*]
+                $(, custom $has_layer => $has_any_field)?
+            );
+
+            $crate::layer::reflective_layer!(
                 @serialize_field_impl $ty,
                 [$(($field, $(reflect $member)? $(reflect_bounded $bounded_member)? $(explicit $getter => $get)?)),*]
                 $(, custom $serialize_field)?
@@ -146,6 +153,26 @@ macro_rules! reflective_layer {
             }
             fields
         }
+    };
+    (@has_any_field_impl [$($entry:tt)*], custom $has_layer:pat_param => $has_any_field:expr_2021) => {
+        fn has_any_field(&self) -> bool {
+            let $has_layer = self;
+            $has_any_field
+        }
+    };
+    (@has_any_field_impl []) => {};
+    (@has_any_field_impl [(reflect $member:ident) $($rest:tt)*]) => {
+        fn has_any_field(&self) -> bool {
+            true
+        }
+    };
+    (@has_any_field_impl [(reflect_bounded $member:ident) $($rest:tt)*]) => {
+        fn has_any_field(&self) -> bool {
+            true
+        }
+    };
+    (@has_any_field_impl [(explicit $getter:ident => $get:expr_2021) $($rest:tt)*]) => {
+        $crate::layer::reflective_layer!(@has_any_field_impl [$($rest)*]);
     };
     (@serialize_field_impl $ty:ty, [$($entry:tt),* $(,)?], custom $serialize_field:ident) => {
         fn serialize_field_entry(

@@ -55,6 +55,7 @@ reflective_layer! {
         "qclass" => { kind: List, derived: false, required: false, description: "Question qclass values", get |layer| Some(field::Value::List(layer.questions.iter().map(|q| (q.class).into()).collect())), set |_layer, _value, name| read_only(dns_schema(), name) },
         "wire" => { kind: Bytes, derived: false, required: false, description: "Retained original message; explicit field edits invalidate it", get |layer| (!layer.wire.is_empty()).then(|| layer.wire.clone().into()), set |_layer, _value, name| read_only(dns_schema(), name) }
     }
+    has_any_field |_| true;
     serialize_field serialize_dns_field;
     layout pub(super) fn dns_layout();
 }

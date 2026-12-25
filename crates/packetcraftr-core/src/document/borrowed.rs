@@ -323,18 +323,22 @@ impl<S: Serializer> FieldValueSink for ValueAdapter<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
 
     use super::BorrowedPacket;
     use crate::document::Packet as DocumentPacket;
     use crate::field;
-    use crate::layer::{Id, Layer, Schema};
+    use crate::layer::{FieldSchema, Id, Layer, Schema, reflective_layer};
     use crate::packet::Packet;
     use crate::protocol::application::dns::{
         Dns, Edns, EdnsOption, Name, Question, Record, RecordValue,
     };
+    use crate::protocol::application::tls::{Extension, Hello, Tls};
     use crate::protocol::link::Ethernet;
     use crate::protocol::network::Ipv4;
     use crate::protocol::transport::{Tcp, Udp};
@@ -673,5 +677,239 @@ mod tests {
         assert_matches_document(&packet);
         let json = serde_json::to_string(&BorrowedPacket::new(&packet)).unwrap();
         assert!(json.contains(r#"{"protocol":"empty_test"}"#));
+    }
+
+    #[test]
+    fn borrowed_packet_matches_document_for_tls_with_and_without_hello() {
+        let hello = Hello {
+            extensions: vec![
+                Extension::server_name("example.com").unwrap(),
+                Extension::alpn(&[Bytes::from_static(b"h2")]).unwrap(),
+            ],
+            ..Hello::default()
+        };
+        let client_hello = Tls::try_from(hello).unwrap();
+        assert!(client_hello.hello.is_some());
+        assert!(client_hello.has_any_field());
+
+        let app_data = Tls::try_from(&[23, 3, 3, 0, 1, 0xaa][..]).unwrap();
+        assert!(app_data.hello.is_none());
+        assert!(app_data.has_any_field());
+
+        let mut hello_packet = Packet::default();
+        hello_packet.push(Ethernet::default());
+        hello_packet.push(Ipv4::default());
+        hello_packet.push(Tcp {
+            source_port: 51515,
+            destination_port: 443,
+            ..Tcp::default()
+        });
+        hello_packet.push(client_hello);
+        assert_matches_document(&hello_packet);
+
+        let mut app_packet = Packet::default();
+        app_packet.push(app_data);
+        assert_matches_document(&app_packet);
+    }
+
+    #[derive(Clone, Debug)]
+    struct ReflectWithExplicitFirst {
+        object_reads: Arc<AtomicUsize>,
+        count: u16,
+    }
+
+    reflective_layer! {
+        fn reflect_with_explicit_first_schema() => {
+            protocol: Id::new("reflect_explicit_first_test"),
+            name: "ReflectExplicitFirstTest"
+        }
+        impl ReflectWithExplicitFirst {
+            "expensive" => {
+                kind: Object,
+                derived: false,
+                required: false,
+                description: "counted object field",
+                get |layer| {
+                    layer.object_reads.fetch_add(1, Ordering::Relaxed);
+                    Some(field::Value::Object(BTreeMap::from([(
+                        "ok".to_owned(),
+                        field::Value::Bool(true),
+                    )])))
+                },
+                set |_layer, _value, _name| Ok(())
+            },
+            "count" => {
+                kind: Unsigned,
+                derived: false,
+                required: false,
+                description: "reflected scalar",
+                reflect: count
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ExplicitWithCustomPresence {
+        object_reads: Arc<AtomicUsize>,
+        code: u8,
+    }
+
+    reflective_layer! {
+        fn explicit_with_custom_presence_schema() => {
+            protocol: Id::new("explicit_custom_presence_test"),
+            name: "ExplicitCustomPresenceTest"
+        }
+        impl ExplicitWithCustomPresence {
+            "expensive" => {
+                kind: Object,
+                derived: false,
+                required: false,
+                description: "counted object field",
+                get |layer| {
+                    layer.object_reads.fetch_add(1, Ordering::Relaxed);
+                    Some(field::Value::Object(BTreeMap::from([(
+                        "ok".to_owned(),
+                        field::Value::Bool(true),
+                    )])))
+                },
+                set |_layer, _value, _name| Ok(())
+            },
+            "code" => {
+                kind: Unsigned,
+                derived: false,
+                required: false,
+                description: "always-present explicit scalar",
+                get |layer| Some(field::Value::from(layer.code)),
+                set |_layer, _value, _name| Ok(())
+            }
+        }
+        has_any_field |_| true;
+    }
+
+    #[derive(Clone, Debug)]
+    struct DefaultPresenceLayer {
+        object_reads: Arc<AtomicUsize>,
+        present: bool,
+    }
+
+    impl Layer for DefaultPresenceLayer {
+        fn schema(&self) -> &'static Schema {
+            static FIELDS: [FieldSchema; 2] = [
+                FieldSchema {
+                    name: "expensive",
+                    aliases: &[],
+                    kind: field::Kind::Object,
+                    derived: false,
+                    required: false,
+                    description: "counted object field",
+                    children: &[],
+                },
+                FieldSchema {
+                    name: "scalar",
+                    aliases: &[],
+                    kind: field::Kind::Unsigned,
+                    derived: false,
+                    required: false,
+                    description: "scalar field",
+                    children: &[],
+                },
+            ];
+            static SCHEMA: Schema = Schema {
+                protocol: Id::new("default_presence_test"),
+                name: "DefaultPresenceTest",
+                fields: &FIELDS,
+            };
+            &SCHEMA
+        }
+
+        fn clone_box(&self) -> Box<dyn Layer> {
+            Box::new(self.clone())
+        }
+
+        fn field_by_index(&self, index: usize) -> Option<field::Value> {
+            if !self.present {
+                return None;
+            }
+            match index {
+                0 => {
+                    self.object_reads.fetch_add(1, Ordering::Relaxed);
+                    Some(field::Value::Object(BTreeMap::from([(
+                        "ok".to_owned(),
+                        field::Value::Bool(true),
+                    )])))
+                }
+                1 => Some(field::Value::Unsigned(7)),
+                _ => None,
+            }
+        }
+
+        fn set_field_by_index(
+            &mut self,
+            _index: usize,
+            _value: field::Value,
+        ) -> Result<(), field::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn borrowed_layer_does_not_double_evaluate_object_field_when_detecting_presence() {
+        let reflect_reads = Arc::new(AtomicUsize::new(0));
+        let reflect_layer = ReflectWithExplicitFirst {
+            object_reads: Arc::clone(&reflect_reads),
+            count: 3,
+        };
+        assert!(reflect_layer.has_any_field());
+        assert_eq!(reflect_reads.load(Ordering::Relaxed), 0);
+        let mut reflect_packet = Packet::default();
+        reflect_packet.push(reflect_layer);
+        let reflect_borrowed =
+            serde_json::to_string(&BorrowedPacket::new(&reflect_packet)).unwrap();
+        assert_eq!(reflect_reads.load(Ordering::Relaxed), 1);
+        let reflect_owned =
+            serde_json::to_string(&DocumentPacket::from_packet(&reflect_packet)).unwrap();
+        assert_eq!(reflect_borrowed, reflect_owned);
+
+        let custom_reads = Arc::new(AtomicUsize::new(0));
+        let custom_layer = ExplicitWithCustomPresence {
+            object_reads: Arc::clone(&custom_reads),
+            code: 22,
+        };
+        assert!(custom_layer.has_any_field());
+        assert_eq!(custom_reads.load(Ordering::Relaxed), 0);
+        let mut custom_packet = Packet::default();
+        custom_packet.push(custom_layer);
+        let custom_borrowed = serde_json::to_string(&BorrowedPacket::new(&custom_packet)).unwrap();
+        assert_eq!(custom_reads.load(Ordering::Relaxed), 1);
+        let custom_owned =
+            serde_json::to_string(&DocumentPacket::from_packet(&custom_packet)).unwrap();
+        assert_eq!(custom_borrowed, custom_owned);
+
+        let default_reads = Arc::new(AtomicUsize::new(0));
+        let default_layer = DefaultPresenceLayer {
+            object_reads: Arc::clone(&default_reads),
+            present: true,
+        };
+        assert!(default_layer.has_any_field());
+        assert_eq!(default_reads.load(Ordering::Relaxed), 0);
+        let mut default_packet = Packet::default();
+        default_packet.push(default_layer);
+        let default_borrowed =
+            serde_json::to_string(&BorrowedPacket::new(&default_packet)).unwrap();
+        assert_eq!(default_reads.load(Ordering::Relaxed), 1);
+        let default_owned =
+            serde_json::to_string(&DocumentPacket::from_packet(&default_packet)).unwrap();
+        assert_eq!(default_borrowed, default_owned);
+
+        let absent_layer = DefaultPresenceLayer {
+            object_reads: Arc::new(AtomicUsize::new(0)),
+            present: false,
+        };
+        assert!(!absent_layer.has_any_field());
+        let mut absent_packet = Packet::default();
+        absent_packet.push(absent_layer);
+        assert_matches_document(&absent_packet);
+        let absent_json = serde_json::to_string(&BorrowedPacket::new(&absent_packet)).unwrap();
+        assert!(absent_json.contains(r#"{"protocol":"default_presence_test"}"#));
     }
 }

@@ -178,7 +178,25 @@ pub trait Layer: Any + Send + Sync + fmt::Debug {
     }
 
     fn has_any_field(&self) -> bool {
-        (0..self.schema().fields.len()).any(|index| self.field_by_index(index).is_some())
+        let fields = self.schema().fields;
+        let is_scalar = |kind: field::Kind| {
+            matches!(
+                kind,
+                field::Kind::Bool
+                    | field::Kind::Unsigned
+                    | field::Kind::Signed
+                    | field::Kind::Ipv4
+                    | field::Kind::Ipv6
+                    | field::Kind::Mac
+            )
+        };
+        fields
+            .iter()
+            .enumerate()
+            .any(|(index, field)| is_scalar(field.kind) && self.field_by_index(index).is_some())
+            || fields.iter().enumerate().any(|(index, field)| {
+                !is_scalar(field.kind) && self.field_by_index(index).is_some()
+            })
     }
 
     fn serialize_field_entry(

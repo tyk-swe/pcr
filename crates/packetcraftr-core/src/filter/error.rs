@@ -38,8 +38,13 @@ pub enum Error {
     InvalidSetMemberLimit { value: usize, maximum: usize },
     #[error("display filter syntax error at byte {offset}: {message}")]
     Syntax { offset: usize, message: String },
-    #[error("unknown display filter field {path} at byte {offset}")]
-    UnknownField { offset: usize, path: String },
+    #[error("{}", format_unknown_field(path, *offset, suggestions, *protocol))]
+    UnknownField {
+        offset: usize,
+        path: String,
+        suggestions: Vec<String>,
+        protocol: Option<crate::layer::Id>,
+    },
     #[error("field {path} at byte {offset} is not a byte sequence, so it cannot be sliced")]
     UnsliceableField { offset: usize, path: String },
     #[error("field {path} at byte {offset} holds {kind}, which cannot be compared to {literal}")]
@@ -143,7 +148,7 @@ impl Classified for Error {
                 ),
             ),
             Self::UnknownField { .. } | Self::UnresolvableProtocol { .. } => cli_filter(
-                "run `packetcraftr reference protocols <PROTOCOL>` to list the fields a protocol exposes",
+                "run `packetcraftr reference protocols` to list registered protocols and their fields",
             ),
             Self::IncompatibleLiteral { .. }
             | Self::OrderedPrefixComparison { .. }
@@ -184,4 +189,53 @@ fn cli_filter(remediation: &'static str) -> Classification {
         Kind::Usage,
         Some(remediation),
     )
+}
+
+fn format_unknown_field(
+    path: &str,
+    offset: usize,
+    suggestions: &[String],
+    protocol: Option<crate::layer::Id>,
+) -> String {
+    let mut message = format!("unknown display filter field {path} at byte {offset}");
+    if !suggestions.is_empty() {
+        message.push_str("; did you mean ");
+        match suggestions {
+            [only] => {
+                message.push('`');
+                message.push_str(only);
+                message.push('`');
+            }
+            [first, second] => {
+                message.push('`');
+                message.push_str(first);
+                message.push_str("` or `");
+                message.push_str(second);
+                message.push('`');
+            }
+            [prefix @ .., last] => {
+                for item in prefix {
+                    message.push('`');
+                    message.push_str(item);
+                    message.push_str("`, ");
+                }
+                message.push_str("or `");
+                message.push_str(last);
+                message.push('`');
+            }
+            [] => {}
+        }
+        message.push('?');
+    }
+    if let Some(protocol) = protocol {
+        if suggestions.is_empty() {
+            message.push_str("; ");
+        } else {
+            message.push(' ');
+        }
+        message.push_str("run `packetcraftr reference protocols ");
+        message.push_str(protocol.as_str());
+        message.push_str("` to list its fields");
+    }
+    message
 }

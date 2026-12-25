@@ -242,3 +242,137 @@ fn an_empty_selected_list_projects_as_an_empty_list_and_a_missing_one_as_absent(
         vec![None]
     );
 }
+
+#[test]
+fn unknown_protocol_field_errors_suggest_close_matches_and_protocol_reference() {
+    use crate::error::{Classified, Code};
+
+    let registry = builtin::registry();
+
+    for (source, expected_protocol, expected_first) in [
+        ("tcp.srcprot == 80", "tcp", "tcp.srcport"),
+        ("ipv4.sorce == 10.0.0.1", "ipv4", "ipv4.source"),
+        ("tcp.strem == 0", "tcp", "tcp.stream"),
+        ("udp.strem == 0", "udp", "udp.stream"),
+        ("dns.answers[*].tyep == 1", "dns", "dns.answers[*].type"),
+        ("tcp.FLAGS == 2", "tcp", "tcp.flags"),
+    ] {
+        let error = Filter::compile(source, &registry, Default::default()).unwrap_err();
+        let Error::UnknownField {
+            suggestions,
+            protocol,
+            ..
+        } = &error
+        else {
+            panic!("expected UnknownField for {source}, got {error:?}");
+        };
+        assert_eq!(
+            protocol.map(crate::layer::Id::as_str),
+            Some(expected_protocol),
+            "{source}"
+        );
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some(expected_first),
+            "{source}: {suggestions:?}"
+        );
+        let rendered = error.to_string();
+        assert!(rendered.contains("did you mean"), "{source}: {rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "packetcraftr reference protocols {expected_protocol}"
+            )),
+            "{source}: {rendered}"
+        );
+        let classification = error.classification();
+        assert_eq!(classification.code, Code::CliFilter);
+        assert!(
+            !classification
+                .remediation
+                .is_some_and(|text| text.contains("<PROTOCOL>")),
+            "static remediation must not contain <PROTOCOL>: {:?}",
+            classification.remediation
+        );
+    }
+}
+
+#[test]
+fn unknown_frame_and_bare_protocol_errors_suggest_without_protocol_suffix() {
+    let registry = builtin::registry();
+
+    for (source, expected) in [
+        ("frame.lne > 64", "frame.len"),
+        ("frame.tim_epoch > 0", "frame.time_epoch"),
+        ("tpc", "tcp"),
+        ("fram", "frame"),
+        ("tpc.srcport == 80", "tcp.srcport"),
+    ] {
+        let error = Filter::compile(source, &registry, Default::default()).unwrap_err();
+        let Error::UnknownField {
+            suggestions,
+            protocol,
+            ..
+        } = &error
+        else {
+            panic!("expected UnknownField for {source}, got {error:?}");
+        };
+        assert!(protocol.is_none(), "{source}: {protocol:?}");
+        assert!(
+            suggestions.iter().any(|candidate| candidate == expected),
+            "{source}: expected {expected} in {suggestions:?}"
+        );
+        let rendered = error.to_string();
+        assert!(rendered.contains("did you mean"), "{source}: {rendered}");
+        assert!(
+            !rendered.contains("reference protocols"),
+            "{source}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn unrelated_and_overlong_unknown_fields_omit_suggestions_and_cap_at_three() {
+    let registry = builtin::registry();
+
+    let long_field = format!("tcp.{} == 1", "a".repeat(70));
+    for (source, expected_protocol) in [
+        ("zzzzzzzz == 1", None),
+        ("frame.zzzzzzzz == 1", None),
+        ("tcp.zzzzzzzz == 1", Some("tcp")),
+        (long_field.as_str(), Some("tcp")),
+    ] {
+        let error = Filter::compile(source, &registry, Default::default()).unwrap_err();
+        let Error::UnknownField {
+            suggestions,
+            protocol,
+            ..
+        } = &error
+        else {
+            panic!("expected UnknownField for {source}, got {error:?}");
+        };
+        assert!(suggestions.is_empty(), "{source}: {suggestions:?}");
+        assert_eq!(protocol.map(crate::layer::Id::as_str), expected_protocol);
+        let rendered = error.to_string();
+        assert!(!rendered.contains("did you mean"), "{source}: {rendered}");
+        assert_eq!(
+            rendered.contains("packetcraftr reference protocols"),
+            expected_protocol.is_some(),
+            "{source}: {rendered}"
+        );
+    }
+
+    let capped = Filter::compile("tcp.flags.xxx", &registry, Default::default()).unwrap_err();
+    let Error::UnknownField { suggestions, .. } = &capped else {
+        panic!("expected UnknownField, got {capped:?}");
+    };
+    assert_eq!(
+        suggestions,
+        &["tcp.flags.ack", "tcp.flags.ae", "tcp.flags.cwr"]
+    );
+    assert!(
+        capped
+            .to_string()
+            .contains("did you mean `tcp.flags.ack`, `tcp.flags.ae`, or `tcp.flags.cwr`?"),
+        "{capped}"
+    );
+}

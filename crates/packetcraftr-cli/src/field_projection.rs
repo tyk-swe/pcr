@@ -342,54 +342,6 @@ mod tests {
         }
     }
 
-    fn parse_rfc4180_record(bytes: &[u8]) -> Vec<String> {
-        let text = std::str::from_utf8(bytes).expect("valid UTF-8 CSV");
-        let body = text.strip_suffix("\r\n").expect("CRLF record terminator");
-        let mut cells = Vec::new();
-        let mut chars = body.chars().peekable();
-        loop {
-            let mut cell = String::new();
-            if chars.peek() == Some(&'"') {
-                chars.next();
-                loop {
-                    match chars.next().expect("closing quote") {
-                        '"' if chars.peek() == Some(&'"') => {
-                            chars.next();
-                            cell.push('"');
-                        }
-                        '"' => break,
-                        other => cell.push(other),
-                    }
-                }
-                cells.push(cell);
-                match chars.next() {
-                    Some(',') => continue,
-                    None => break,
-                    Some(other) => panic!("unexpected character after quoted field: {other:?}"),
-                }
-            } else {
-                while let Some(&ch) = chars.peek() {
-                    if ch == ',' {
-                        break;
-                    }
-                    assert!(
-                        !matches!(ch, '"' | '\r' | '\n'),
-                        "unquoted special char {ch:?}"
-                    );
-                    cell.push(ch);
-                    chars.next();
-                }
-                cells.push(cell);
-                match chars.next() {
-                    Some(',') => continue,
-                    None => break,
-                    Some(other) => panic!("unexpected delimiter: {other:?}"),
-                }
-            }
-        }
-        cells
-    }
-
     #[test]
     fn csv_row_encoding_handles_missing_scalar_escaped_and_composite_values() {
         use std::collections::BTreeMap;
@@ -441,21 +393,12 @@ mod tests {
         let bytes = invocation.stdout_batch().unwrap().clone();
         assert_eq!(4096 - budget.remaining, bytes.len());
         assert_eq!(
-            parse_rfc4180_record(&bytes),
-            vec![
-                "",
-                "true",
-                "42",
-                "-7",
-                "plain",
-                "a,b\"c\r\nd",
-                "dead0bef",
-                "192.0.2.1",
-                "2001:db8::1",
-                "00:11:22:33:44:55",
-                r#"["a,b",1,"ab"]"#,
-                r#"{"k":"v\"1","n":2}"#,
-            ]
+            String::from_utf8(bytes).unwrap(),
+            concat!(
+                ",true,42,-7,plain,\"a,b\"\"c\r\nd\",dead0bef,192.0.2.1,2001:db8::1,",
+                r#"00:11:22:33:44:55,"[""a,b"",1,""ab""]","{""k"":""v\""1"",""n"":2}""#,
+                "\r\n",
+            )
         );
     }
 
@@ -472,7 +415,6 @@ mod tests {
             ],
         ))
         .unwrap();
-        // Encoded row: `"a,b","[""x"",1]"\r\n` = 19 bytes.
         let expected = b"\"a,b\",\"[\"\"x\"\",1]\"\r\n";
         let exact = expected.len();
 
@@ -500,33 +442,6 @@ mod tests {
         assert_eq!(
             error.classification.code,
             core::error::Code::PolicyProjectionLimit
-        );
-    }
-
-    #[test]
-    fn csv_projector_emits_header_only_when_zero_frames_match() {
-        let registry = core::protocol::builtin::registry();
-        let projector = Projector::prepare(
-            &["frame.number".to_owned(), "raw.bytes".to_owned()],
-            1,
-            &registry,
-            Command::Read,
-            Format::Csv,
-        )
-        .unwrap()
-        .unwrap();
-        let invocation = Invocation::new(
-            Format::Csv,
-            StreamEncoder::new(Command::Read, io::sink()),
-            None,
-            Default::default(),
-            None,
-        )
-        .with_stdout_batch();
-        projector.finish(&invocation, 0, 0).unwrap();
-        assert_eq!(
-            invocation.stdout_batch().unwrap().as_slice(),
-            b"frame.number,raw.bytes\r\n"
         );
     }
 

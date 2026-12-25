@@ -13,8 +13,10 @@ use super::{
 use crate::{
     error::BoundaryError,
     protocol::{
+        BuiltinProtocol,
         application::dns::{self, Dns},
         transport::Udp,
+        typed_layer,
     },
     registry::Registry,
 };
@@ -174,10 +176,41 @@ impl Collector {
                     adapter::udp_payload(view.decoded, view.layer).ok_or(Error::Sources {
                         number: record.number,
                     })?;
+                let payload = &view.decoded.frame.bytes()[range];
+                let status = if payload.len() == expected {
+                    Status::Complete
+                } else {
+                    Status::Incomplete
+                };
                 // The emitted wire and every decoded name/rdata slice derived
                 // from it must own their bytes; slicing the record would pin
                 // the entire frame allocation behind a few DNS bytes.
-                let wire = Bytes::copy_from_slice(&view.decoded.frame.bytes()[range]);
+                let (wire, dns) = if status == Status::Complete
+                    && let Some(decoded) = view
+                        .decoded
+                        .packet
+                        .layer(view.layer.saturating_add(1))
+                        .filter(|layer| BuiltinProtocol::Dns.identifies(*layer))
+                        .and_then(|layer| {
+                            typed_layer::<Dns>(BuiltinProtocol::Dns.as_str(), layer).ok()
+                        })
+                    && decoded.wire().as_ref() == payload
+                    && decoded.is_mdns()
+                        == dns::is_mdns_datagram(
+                            &self.registry,
+                            &Udp {
+                                source_port: flow.flow.source_port,
+                                destination_port: flow.flow.destination_port,
+                                ..Udp::default()
+                            },
+                            payload,
+                        ) {
+                    let detached = decoded.detach_wire();
+                    let wire = detached.wire().clone();
+                    (wire, Some(detached))
+                } else {
+                    (Bytes::copy_from_slice(payload), None)
+                };
                 let sources = record
                     .udp_sources()
                     .ok_or(Error::Sources {
@@ -191,15 +224,11 @@ impl Collector {
                         stream: conversation.index,
                         generation: 0,
                         flow: flow.clone(),
-                        status: if wire.len() == expected {
-                            Status::Complete
-                        } else {
-                            Status::Incomplete
-                        },
+                        status,
                         wire,
                         declared_length: Some(u16::try_from(expected).unwrap_or(u16::MAX)),
                         framing_bytes: Bytes::new(),
-                        dns: None,
+                        dns,
                         error: None,
                         sources,
                     },
@@ -415,21 +444,25 @@ impl Collector {
         self.summary.messages += 1;
         message.index = self.summary.messages;
         if message.status == Status::Complete {
-            let udp = Udp {
-                source_port: message.flow.flow.source_port,
-                destination_port: message.flow.flow.destination_port,
-                ..Udp::default()
-            };
-            let mdns = message.transport == StreamTransport::Udp
-                && dns::is_mdns_datagram(&self.registry, &udp, &message.wire);
-            match Dns::from_wire_with_mdns(message.wire.clone(), dns::Limits::default(), mdns) {
-                Ok(dns) => {
-                    self.summary.complete_messages += 1;
-                    message.dns = Some(dns);
-                }
-                Err(error) => {
-                    message.error = Some(error);
-                    message.status = Status::Malformed;
+            if message.dns.is_some() {
+                self.summary.complete_messages += 1;
+            } else {
+                let udp = Udp {
+                    source_port: message.flow.flow.source_port,
+                    destination_port: message.flow.flow.destination_port,
+                    ..Udp::default()
+                };
+                let mdns = message.transport == StreamTransport::Udp
+                    && dns::is_mdns_datagram(&self.registry, &udp, &message.wire);
+                match Dns::from_wire_with_mdns(message.wire.clone(), dns::Limits::default(), mdns) {
+                    Ok(dns) => {
+                        self.summary.complete_messages += 1;
+                        message.dns = Some(dns);
+                    }
+                    Err(error) => {
+                        message.error = Some(error);
+                        message.status = Status::Malformed;
+                    }
                 }
             }
         }
@@ -440,3 +473,141 @@ impl Collector {
 }
 
 session::application_collector!(udp_stream: true,);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::{FramePipeline, Options as PipelineOptions},
+        build::Builder,
+        frame::{Frame, LinkType},
+        layer::Raw,
+        packet::Packet,
+        protocol::{
+            application::dns::{Name, Question, Record, RecordValue},
+            builtin,
+            link::Ethernet,
+            network::Ipv4,
+            transport::Udp,
+        },
+    };
+    use std::net::Ipv4Addr;
+
+    fn build_udp_frame(source_port: u16, destination_port: u16, payload: Vec<u8>) -> Bytes {
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Ipv4 {
+            source: Ipv4Addr::new(192, 0, 2, 1),
+            destination: Ipv4Addr::new(192, 0, 2, 2),
+            ..Ipv4::default()
+        });
+        packet.push(Udp {
+            source_port,
+            destination_port,
+            ..Udp::default()
+        });
+        packet.push(Raw::new(payload));
+        let built = Builder::new(builtin::registry())
+            .build(
+                packet,
+                Default::default(),
+                crate::build::Options {
+                    mode: crate::codec::Mode::Permissive,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut padded = built.bytes.to_vec();
+        padded.resize(padded.len() + 512, 0);
+        Bytes::from(padded)
+    }
+
+    fn sample_dns_wire() -> Vec<u8> {
+        let mut dns = Dns::default();
+        dns.id = 0x4242;
+        dns.response = true;
+        dns.questions = vec![Question {
+            name: Name::from_labels([Bytes::from_static(b"example"), Bytes::from_static(b"com")])
+                .unwrap(),
+            query_type: 1,
+            class: 1,
+        }];
+        dns.answers = vec![Record {
+            owner: Name::from_labels([Bytes::from_static(b"example"), Bytes::from_static(b"com")])
+                .unwrap(),
+            class: 1,
+            ttl: 60,
+            value: RecordValue::A(Ipv4Addr::new(192, 0, 2, 9)),
+        }];
+        dns.to_wire().unwrap().to_vec()
+    }
+
+    fn collect_single(ports: &[u16], frame_bytes: Bytes) -> (Message, bool) {
+        let registry = builtin::registry();
+        let options = PipelineOptions {
+            track_sources: true,
+            ..PipelineOptions::default()
+        };
+        let mut pipeline = FramePipeline::new(registry.clone(), options).unwrap();
+        let mut collector =
+            Collector::new(Limits::default(), ports.iter().copied(), registry).unwrap();
+        let frame = Frame::new(
+            Some(std::time::UNIX_EPOCH),
+            LinkType::ETHERNET,
+            frame_bytes.clone(),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        pipeline
+            .push(
+                1,
+                frame,
+                |_| Ok(()),
+                |record| {
+                    events.extend(collector.observe(&record).unwrap());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        drop(pipeline);
+        let unpinned = frame_bytes.try_into_mut().is_ok();
+        let message = events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Message(message) => Some(*message),
+                _ => None,
+            })
+            .expect("expected a DNS message");
+        (message, unpinned)
+    }
+
+    #[test]
+    fn collector_reuses_decoded_udp_layer_without_pinning_frame_buffer() {
+        let wire = sample_dns_wire();
+        let frame_bytes = build_udp_frame(53, 40000, wire.clone());
+        let (message, unpinned) = collect_single(&[53], frame_bytes);
+        assert!(unpinned);
+        assert_eq!(message.status, Status::Complete);
+        assert_eq!(message.wire.as_ref(), wire.as_slice());
+        let dns = message.dns.expect("decoded DNS layer");
+        assert_eq!(dns.id, 0x4242);
+        assert_eq!(dns.wire().as_ptr(), message.wire.as_ptr());
+    }
+
+    #[test]
+    fn collector_falls_back_on_custom_port_and_malformed_payload() {
+        let wire = sample_dns_wire();
+        let custom_frame = build_udp_frame(5354, 40000, wire.clone());
+        let (custom, unpinned) = collect_single(&[5354], custom_frame);
+        assert!(unpinned);
+        assert_eq!(custom.status, Status::Complete);
+        assert_eq!(custom.dns.expect("custom port DNS").id, 0x4242);
+
+        let malformed_frame = build_udp_frame(53, 40000, vec![0x00, 0x01, 0x02]);
+        let (malformed, unpinned) = collect_single(&[53], malformed_frame);
+        assert!(unpinned);
+        assert_eq!(malformed.status, Status::Malformed);
+        assert!(malformed.dns.is_none());
+        assert!(malformed.error.is_some());
+    }
+}

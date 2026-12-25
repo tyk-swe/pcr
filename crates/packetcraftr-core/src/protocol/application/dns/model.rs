@@ -42,6 +42,50 @@ impl Dns {
         &self.wire
     }
 
+    pub(crate) fn is_mdns(&self) -> bool {
+        self.mdns
+    }
+
+    pub fn detach_wire(&self) -> Self {
+        let old_wire = self.wire.as_ref();
+        let new_wire = if old_wire.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(old_wire)
+        };
+        Self {
+            id: self.id,
+            response: self.response,
+            opcode: self.opcode,
+            authoritative_answer: self.authoritative_answer,
+            truncated: self.truncated,
+            recursion_desired: self.recursion_desired,
+            recursion_available: self.recursion_available,
+            authenticated_data: self.authenticated_data,
+            checking_disabled: self.checking_disabled,
+            rcode: self.rcode,
+            question_count: rebase_wire_value(old_wire, &new_wire, &self.question_count),
+            answer_count: rebase_wire_value(old_wire, &new_wire, &self.answer_count),
+            authority_count: rebase_wire_value(old_wire, &new_wire, &self.authority_count),
+            additional_count: rebase_wire_value(old_wire, &new_wire, &self.additional_count),
+            questions: self
+                .questions
+                .iter()
+                .map(|question| Question {
+                    name: question.name.rebase(old_wire, &new_wire),
+                    query_type: question.query_type,
+                    class: question.class,
+                })
+                .collect(),
+            reserved: self.reserved,
+            answers: rebase_records(old_wire, &new_wire, &self.answers),
+            authorities: rebase_records(old_wire, &new_wire, &self.authorities),
+            additionals: rebase_records(old_wire, &new_wire, &self.additionals),
+            wire: new_wire,
+            mdns: self.mdns,
+        }
+    }
+
     pub fn edit(&mut self, edit: impl FnOnce(&mut Self)) {
         self.wire = Bytes::new();
         self.mdns = false;
@@ -51,6 +95,46 @@ impl Dns {
         self.additional_count = WireValue::Auto;
         edit(self);
     }
+}
+
+fn rebase_bytes(old_wire: &[u8], new_wire: &Bytes, slice: &Bytes) -> Bytes {
+    if slice.is_empty() {
+        return Bytes::new();
+    }
+    let old_start = old_wire.as_ptr() as usize;
+    let old_end = old_start.saturating_add(old_wire.len());
+    let slice_start = slice.as_ptr() as usize;
+    let slice_end = slice_start.saturating_add(slice.len());
+    if slice_start >= old_start && slice_end <= old_end {
+        let offset = slice_start - old_start;
+        new_wire.slice(offset..offset + slice.len())
+    } else {
+        Bytes::copy_from_slice(slice)
+    }
+}
+
+fn rebase_wire_value<T: Copy>(
+    old_wire: &[u8],
+    new_wire: &Bytes,
+    value: &WireValue<T>,
+) -> WireValue<T> {
+    match value {
+        WireValue::Auto => WireValue::Auto,
+        WireValue::Exact(exact) => WireValue::Exact(*exact),
+        WireValue::Raw(raw) => WireValue::Raw(rebase_bytes(old_wire, new_wire, raw)),
+    }
+}
+
+fn rebase_records(old_wire: &[u8], new_wire: &Bytes, records: &[Record]) -> Vec<Record> {
+    records
+        .iter()
+        .map(|record| Record {
+            owner: record.owner.rebase(old_wire, new_wire),
+            class: record.class,
+            ttl: record.ttl,
+            value: record.value.rebase(old_wire, new_wire),
+        })
+        .collect()
 }
 
 /// Labels retain their exact octets; DNS semantic equality folds ASCII letters only.
@@ -95,6 +179,16 @@ impl Name {
 
     pub fn is_root(&self) -> bool {
         self.labels.is_empty()
+    }
+
+    fn rebase(&self, old_wire: &[u8], new_wire: &Bytes) -> Self {
+        Self {
+            labels: self
+                .labels
+                .iter()
+                .map(|label| rebase_bytes(old_wire, new_wire, label))
+                .collect(),
+        }
     }
 }
 
@@ -282,6 +376,81 @@ impl RecordValue {
             Self::Unknown { type_code, .. } => *type_code,
         }
     }
+
+    fn rebase(&self, old_wire: &[u8], new_wire: &Bytes) -> Self {
+        match self {
+            Self::A(address) => Self::A(*address),
+            Self::Aaaa(address) => Self::Aaaa(*address),
+            Self::Caa { flags, tag, value } => Self::Caa {
+                flags: *flags,
+                tag: rebase_bytes(old_wire, new_wire, tag),
+                value: rebase_bytes(old_wire, new_wire, value),
+            },
+            Self::Cname(name) => Self::Cname(name.rebase(old_wire, new_wire)),
+            Self::Mx {
+                preference,
+                exchange,
+            } => Self::Mx {
+                preference: *preference,
+                exchange: exchange.rebase(old_wire, new_wire),
+            },
+            Self::Ns(name) => Self::Ns(name.rebase(old_wire, new_wire)),
+            Self::Ptr(name) => Self::Ptr(name.rebase(old_wire, new_wire)),
+            Self::Soa {
+                primary_name_server,
+                responsible_mailbox,
+                serial,
+                refresh,
+                retry,
+                expire,
+                minimum,
+            } => Self::Soa {
+                primary_name_server: primary_name_server.rebase(old_wire, new_wire),
+                responsible_mailbox: responsible_mailbox.rebase(old_wire, new_wire),
+                serial: *serial,
+                refresh: *refresh,
+                retry: *retry,
+                expire: *expire,
+                minimum: *minimum,
+            },
+            Self::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => Self::Srv {
+                priority: *priority,
+                weight: *weight,
+                port: *port,
+                target: target.rebase(old_wire, new_wire),
+            },
+            Self::Txt(strings) => Self::Txt(
+                strings
+                    .iter()
+                    .map(|string| rebase_bytes(old_wire, new_wire, string))
+                    .collect(),
+            ),
+            Self::Opt(edns) => Self::Opt(Edns {
+                udp_payload_size: edns.udp_payload_size,
+                extended_response_code: edns.extended_response_code,
+                version: edns.version,
+                dnssec_ok: edns.dnssec_ok,
+                flags: edns.flags,
+                options: edns
+                    .options
+                    .iter()
+                    .map(|option| EdnsOption {
+                        code: option.code,
+                        data: rebase_bytes(old_wire, new_wire, &option.data),
+                    })
+                    .collect(),
+            }),
+            Self::Unknown { type_code, rdata } => Self::Unknown {
+                type_code: *type_code,
+                rdata: rebase_bytes(old_wire, new_wire, rdata),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,5 +469,126 @@ impl Record {
             ttl: edns.record_ttl(),
             value: RecordValue::Opt(edns),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::application::dns::Limits;
+
+    #[test]
+    fn detach_wire_rebases_slices_and_releases_parent_buffer() {
+        let mut frame = vec![0xaa; 1024];
+        let mut dns = Dns {
+            id: 0x1234,
+            response: true,
+            questions: vec![Question {
+                name: "www.example.com.".parse().unwrap(),
+                query_type: 1,
+                class: 1,
+            }],
+            answers: vec![
+                Record {
+                    owner: "www.example.com.".parse().unwrap(),
+                    class: 1,
+                    ttl: 60,
+                    value: RecordValue::Cname("alias.example.com.".parse().unwrap()),
+                },
+                Record {
+                    owner: "alias.example.com.".parse().unwrap(),
+                    class: 1,
+                    ttl: 60,
+                    value: RecordValue::Txt(vec![Bytes::from_static(b"hello")]),
+                },
+                Record {
+                    owner: "alias.example.com.".parse().unwrap(),
+                    class: 1,
+                    ttl: 60,
+                    value: RecordValue::Caa {
+                        flags: 0,
+                        tag: Bytes::from_static(b"issue"),
+                        value: Bytes::from_static(b"ca.example"),
+                    },
+                },
+                Record {
+                    owner: "alias.example.com.".parse().unwrap(),
+                    class: 1,
+                    ttl: 60,
+                    value: RecordValue::Unknown {
+                        type_code: 99,
+                        rdata: Bytes::from_static(&[1, 2, 3, 4]),
+                    },
+                },
+            ],
+            additionals: vec![Record::opt(Edns {
+                udp_payload_size: 1232,
+                extended_response_code: 0,
+                version: 0,
+                dnssec_ok: false,
+                flags: 0,
+                options: vec![EdnsOption {
+                    code: 10,
+                    data: Bytes::from_static(&[9, 8, 7]),
+                }],
+            })],
+            ..Dns::default()
+        };
+        let encoded = dns.to_wire().unwrap();
+        let offset = 64;
+        frame[offset..offset + encoded.len()].copy_from_slice(&encoded);
+        let frame_bytes = Bytes::from(frame);
+        let decoded = Dns::from_wire_with_limits(
+            frame_bytes.slice(offset..offset + encoded.len()),
+            Limits::default(),
+        )
+        .unwrap();
+
+        let detached = decoded.detach_wire();
+        drop(decoded);
+        assert!(frame_bytes.try_into_mut().is_ok());
+
+        assert_eq!(detached.wire().as_ref(), encoded.as_ref());
+        let wire_start = detached.wire().as_ptr() as usize;
+        let wire_end = wire_start + detached.wire().len();
+        let in_compact_wire = |slice: &Bytes| {
+            let start = slice.as_ptr() as usize;
+            start >= wire_start && start + slice.len() <= wire_end
+        };
+        for label in detached.questions[0].name.labels() {
+            assert!(in_compact_wire(label));
+        }
+        for record in &detached.answers {
+            for label in record.owner.labels() {
+                assert!(in_compact_wire(label));
+            }
+            match &record.value {
+                RecordValue::Cname(name) => {
+                    for label in name.labels() {
+                        assert!(in_compact_wire(label));
+                    }
+                }
+                RecordValue::Txt(strings) => {
+                    for string in strings {
+                        assert!(in_compact_wire(string));
+                    }
+                }
+                RecordValue::Caa { tag, value, .. } => {
+                    assert!(in_compact_wire(tag));
+                    assert!(in_compact_wire(value));
+                }
+                RecordValue::Unknown { rdata, .. } => assert!(in_compact_wire(rdata)),
+                _ => {}
+            }
+        }
+        if let RecordValue::Opt(edns) = &detached.additionals[0].value {
+            assert!(in_compact_wire(&edns.options[0].data));
+        } else {
+            panic!("expected OPT record");
+        }
+        dns.wire = Bytes::new();
+        assert_eq!(detached.questions, dns.questions);
+        assert_eq!(detached.answers, dns.answers);
+        assert_eq!(detached.additionals, dns.additionals);
     }
 }

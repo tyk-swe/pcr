@@ -26,7 +26,7 @@ pub use common::{
     IGMP_CHECKSUM, IPV4_CHECKSUM, SCTP_CHECKSUM, TCP_CHECKSUM, UDP_CHECKSUM, VRRP_CHECKSUM,
     checksum_parts,
 };
-pub(crate) use common::{network_from_addresses, transport_checksum_parts};
+pub(crate) use common::{network_from_addresses, transport_checksum_parts, typed_layer};
 pub use framing::Framing;
 
 pub use matcher::{

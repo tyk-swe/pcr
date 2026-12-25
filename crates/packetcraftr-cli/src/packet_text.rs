@@ -5,6 +5,6 @@ mod dns;
 mod field_tree;
 mod frame;
 
-pub(crate) use dns::{render_dns_fields, render_dns_record};
+pub(crate) use dns::{render_dns_message, render_dns_record};
 pub(crate) use field_tree::FieldTree;
 pub(crate) use frame::{CapturedFrameText, Layers, render_fields, render_frame, render_undecoded};

@@ -261,6 +261,44 @@ fn text_broken_pipe_exits_cleanly_without_stderr() {
     );
     assert!(*reported.borrow());
     assert_eq!(code, ExitCode::from(5));
+
+    let combined = CliError::text_stdout("write stdout failed", &broken_pipe).with_secondary(
+        "output finalization",
+        CliError::new(Kind::Io, "capture output finalization was not confirmed"),
+    );
+    let secondary_reported = RefCell::new(false);
+    let code = command_failure_with(
+        &invocation,
+        Command::Capture,
+        combined,
+        |_, _| panic!("text format must not emit JSON"),
+        |error| {
+            assert_eq!(error.classification.code, crate::code::IoRuntime);
+            assert!(
+                error
+                    .message
+                    .contains("capture output finalization was not confirmed")
+            );
+            *secondary_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*secondary_reported.borrow());
+    assert_eq!(code, ExitCode::from(5));
+
+    let generated_combined = CliError::text_stdout("write stdout failed", &broken_pipe)
+        .with_secondary(
+            "output finalization",
+            CliError::new(Kind::Io, "capture output finalization was not confirmed"),
+        );
+    let generated_reported = RefCell::new(false);
+    let generated = generation_exit(&invocation, Err(generated_combined), |error| {
+        assert_eq!(error.classification.code, crate::code::IoRuntime);
+        *generated_reported.borrow_mut() = true;
+        Ok(())
+    });
+    assert!(*generated_reported.borrow());
+    assert_eq!(generated, ExitCode::from(5));
 }
 
 #[test]

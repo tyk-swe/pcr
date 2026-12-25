@@ -5978,14 +5978,14 @@ fn absent_stream_and_quic_selectors_include_remediation() {
 }
 
 fn run_with_closed_stdout(args: &[impl AsRef<OsStr> + Debug]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
         .args(args)
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(writer))
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .unwrap_or_else(|error| panic!("failed to spawn packetcraftr {args:?}: {error}"));
-    drop(child.stdout.take());
-    child
+        .unwrap_or_else(|error| panic!("failed to spawn packetcraftr {args:?}: {error}"))
         .wait_with_output()
         .unwrap_or_else(|error| panic!("failed to wait on packetcraftr {args:?}: {error}"))
 }

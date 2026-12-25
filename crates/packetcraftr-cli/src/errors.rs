@@ -150,6 +150,12 @@ impl CliError {
     }
 
     pub(crate) fn with_secondary(mut self, phase: &'static str, secondary: Self) -> Self {
+        if self.is_broken_pipe() && !secondary.is_broken_pipe() {
+            self.classification = secondary.classification;
+            if self.context.is_none() {
+                self.context = secondary.context;
+            }
+        }
         let primary = self.message.clone();
         self.message = format!("{primary}; {phase} also failed: {}", secondary.message);
         if self.causes.is_empty() {
@@ -360,5 +366,22 @@ mod tests {
             ),
         };
         assert!(!CliError::classified(foreign_sink).is_broken_pipe());
+
+        let combined = CliError::text_stdout("write stdout failed", &broken_pipe).with_secondary(
+            "output finalization",
+            CliError::new(Kind::Io, "capture output finalization was not confirmed")
+                .with_context(Some(Coordinate::SourceFrame(4))),
+        );
+        assert!(!combined.is_broken_pipe());
+        assert_eq!(combined.classification.code, crate::code::IoRuntime);
+        assert_eq!(combined.context(), Some(Coordinate::SourceFrame(4)));
+        assert_eq!(combined.exit_code(), 5);
+
+        let double_broken = CliError::text_stdout("write stdout failed", &broken_pipe)
+            .with_secondary(
+                "output finalization",
+                CliError::text_stdout("flush stdout failed", &broken_pipe),
+            );
+        assert!(double_broken.is_broken_pipe());
     }
 }

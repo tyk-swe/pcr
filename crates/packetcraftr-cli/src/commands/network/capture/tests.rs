@@ -325,7 +325,7 @@ fn capture_csv_zero_match_emits_only_header_to_stdout() {
 }
 
 #[test]
-fn capture_tree_implies_dissect_in_text_mode_and_rejects_non_text() {
+fn capture_tree_validates_without_dissect_and_rejects_non_text() {
     use clap::Parser;
 
     #[derive(Parser)]
@@ -343,15 +343,4 @@ fn capture_tree_implies_dissect_in_text_mode_and_rejects_non_text() {
         non_text.classification.code,
         crate::code::CliTreeUnsupportedFormat
     );
-
-    let registry = Arc::new(Registry::default());
-    let decoding = Decoding::prepare(
-        parsed.args.dissect || parsed.args.tree.tree,
-        false,
-        None,
-        &registry,
-        65535,
-    )
-    .unwrap();
-    assert!(decoding.is_some());
 }

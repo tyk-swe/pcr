@@ -464,44 +464,28 @@ fn files_read_text_defaults_to_dissected_summaries_and_supports_tree_and_no_diss
 fn packet_dissect_text_appends_concise_layer_summaries() {
     let build_args = [
         "--output",
-        "raw",
+        "hex",
         "packet",
         "build",
         "--packet",
         "ipv4(src=192.0.2.1,dst=198.51.100.2,ttl=64)/icmpv4(type=8,code=0,identifier=42,sequence=7)",
     ];
-    let built = run(&build_args);
+    let hex = assert_success(&run(&build_args), &build_args);
+    let dissect_args = [
+        "packet",
+        "dissect",
+        "--link-type",
+        "ipv4",
+        "--hex",
+        hex.trim(),
+    ];
+    let text = assert_success(&run(&dissect_args), &dissect_args);
     assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-
-    let dissect_args = ["packet", "dissect", "--link-type", "ipv4"];
-    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
-        .args(dissect_args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn packetcraftr packet dissect");
-    {
-        use std::io::Write as _;
-        child
-            .stdin
-            .take()
-            .expect("stdin pipe")
-            .write_all(&built.stdout)
-            .expect("write packet bytes");
-    }
-    let output = child.wait_with_output().expect("wait for packet dissect");
-    let text = assert_success(&output, &dissect_args);
-    assert!(
-        text.contains("0: ipv4 192.0.2.1 -> 198.51.100.2 ttl=64"),
+        text.contains("\n0: ipv4 192.0.2.1 -> 198.51.100.2 ttl=64 len=28\n"),
         "{text}"
     );
     assert!(
-        text.contains("1: icmpv4 echo-request type=8 code=0 id=42 seq=7"),
+        text.contains("\n1: icmpv4 echo-request type=8 code=0 id=42 seq=7\n"),
         "{text}"
     );
 }

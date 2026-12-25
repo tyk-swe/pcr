@@ -258,13 +258,13 @@ fn styled_stdout() -> anstream::AutoStream<io::StdoutLock<'static>> {
     anstream::AutoStream::new(io::stdout(), stdout_color_choice()).lock()
 }
 
+/// Buffers below the style stripper, which writes each unstyled span separately.
 fn buffered_styled_stdout() -> anstream::AutoStream<Box<dyn Write>> {
-    let choice = anstream::AutoStream::new(io::stdout(), stdout_color_choice()).current_choice();
     let writer: Box<dyn Write> = Box::new(io::BufWriter::with_capacity(
         BATCH_BYTES * 2,
         io::stdout().lock(),
     ));
-    anstream::AutoStream::new(writer, choice)
+    anstream::AutoStream::new(writer, stdout_color_choice())
 }
 
 pub(super) fn write_terminated(writer: &mut impl Write, rendered: &str) -> io::Result<()> {

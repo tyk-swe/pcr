@@ -21,7 +21,8 @@ use crate::protocol::application::tls::{
 };
 
 use super::crypto::{
-    TLS_VERSION_12, TLS_VERSION_13, Tls12Cipher, Tls12Suite, Tls13Cipher, Tls13Suite,
+    MAX_ECH_TRIAL_RECORDS_PER_SIDE, TLS_VERSION_12, TLS_VERSION_13, Tls12Cipher, Tls12Suite,
+    Tls13Cipher, Tls13Suite, resolve_tls13_ech_random,
 };
 use super::decrypting::{
     DecryptingState, SourceSpanQueue, event_charge, event_flow, event_payload_len, is_terminal,
@@ -492,6 +493,8 @@ struct DetectingState {
     pending: Vec<PendingDecryptEvent>,
     pending_bytes: usize,
     client_side: Option<Side>,
+    client_ech: bool,
+    ech_probe_state: Option<(u64, usize, usize)>,
     client_random: Option<[u8; 32]>,
     server_random: Option<[u8; 32]>,
     selected_version: Option<u16>,
@@ -511,6 +514,8 @@ impl DetectingState {
             pending: Vec::new(),
             pending_bytes: 0,
             client_side: None,
+            client_ech: false,
+            ech_probe_state: None,
             client_random: None,
             server_random: None,
             selected_version: None,
@@ -711,6 +716,7 @@ impl DetectingState {
                             match value {
                                 Handshake::ClientHello(hello) => {
                                     self.client_side.get_or_insert(side);
+                                    self.client_ech |= hello.ech;
                                     self.client_random.get_or_insert(hello.random);
                                 }
                                 Handshake::ServerHello(hello) => {
@@ -760,33 +766,83 @@ impl DetectingState {
                 let Some(suite) = Tls13Suite::from_cipher_suite(cipher_suite) else {
                     return Some(self.passthrough_transition());
                 };
-                let c_early = keylog
-                    .get(&client_random, Label::Early)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok());
-                let c_hs = keylog
-                    .get(&client_random, Label::ClientHandshake)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok());
-                let s_hs = keylog
-                    .get(&client_random, Label::ServerHandshake)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok());
-                let c_app = keylog
-                    .get(&client_random, Label::ClientTraffic)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok());
-                let s_app = keylog
-                    .get(&client_random, Label::ServerTraffic)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                let lookup_tls13 = |random: &[u8; 32]| {
+                    let c_early = keylog
+                        .get(random, Label::Early)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                    let c_hs = keylog
+                        .get(random, Label::ClientHandshake)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                    let s_hs = keylog
+                        .get(random, Label::ServerHandshake)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                    let c_app = keylog
+                        .get(random, Label::ClientTraffic)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                    let s_app = keylog
+                        .get(random, Label::ServerTraffic)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok());
+                    (c_early, c_hs, s_hs, c_app, s_app)
+                };
+                let mut active_random = client_random;
+                let (mut c_early, mut c_hs, mut s_hs, mut c_app, mut s_app) =
+                    lookup_tls13(&active_random);
                 if c_early.is_none()
                     && c_app.is_none()
                     && s_app.is_none()
                     && c_hs.is_none()
                     && s_hs.is_none()
                 {
-                    return None;
+                    if !self.client_ech || keylog.is_empty() {
+                        return None;
+                    }
+                    let mut client_records = Vec::new();
+                    let mut server_records = Vec::new();
+                    for item in &self.pending {
+                        let PendingDecryptEvent::Record { side, record, .. } = item else {
+                            continue;
+                        };
+                        if record.content_type != CONTENT_TYPE_APPLICATION_DATA {
+                            continue;
+                        }
+                        if *side == client_side {
+                            if client_records.len() < MAX_ECH_TRIAL_RECORDS_PER_SIDE {
+                                client_records.push(record);
+                            }
+                        } else if server_records.len() < MAX_ECH_TRIAL_RECORDS_PER_SIDE {
+                            server_records.push(record);
+                        }
+                    }
+                    if client_records.is_empty() && server_records.is_empty() {
+                        return None;
+                    }
+                    let probe_state = (
+                        keylog.revision(),
+                        client_records.len(),
+                        server_records.len(),
+                    );
+                    if self.ech_probe_state == Some(probe_state) {
+                        return None;
+                    }
+                    self.ech_probe_state = Some(probe_state);
+                    let inner_random =
+                        resolve_tls13_ech_random(keylog, suite, &client_records, &server_records)?;
+                    self.client_random = Some(inner_random);
+                    active_random = inner_random;
+                    (c_early, c_hs, s_hs, c_app, s_app) = lookup_tls13(&active_random);
+                    if c_early.is_none()
+                        && c_app.is_none()
+                        && s_app.is_none()
+                        && c_hs.is_none()
+                        && s_hs.is_none()
+                    {
+                        return None;
+                    }
                 }
                 (
                     DirectionCipher::Tls13(Box::new(Tls13Direction::new(
                         suite,
-                        client_random,
+                        active_random,
                         true,
                         c_early,
                         c_hs,
@@ -794,7 +850,7 @@ impl DetectingState {
                     ))),
                     DirectionCipher::Tls13(Box::new(Tls13Direction::new(
                         suite,
-                        client_random,
+                        active_random,
                         false,
                         None,
                         s_hs,

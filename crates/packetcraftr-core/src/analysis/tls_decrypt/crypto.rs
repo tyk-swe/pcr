@@ -9,8 +9,8 @@ use std::fmt;
 use bytes::Bytes;
 use ring::{aead, hkdf, hmac};
 
-use crate::analysis::keylog::Secret;
-use crate::protocol::application::tls::{Record, extension};
+use crate::analysis::keylog::{KeyLog, Label, Secret};
+use crate::protocol::application::tls::{CONTENT_TYPE_APPLICATION_DATA, Record, extension};
 
 pub(crate) const TLS_VERSION_12: u16 = 0x0303;
 pub(crate) const TLS_VERSION_13: u16 = 0x0304;
@@ -22,6 +22,58 @@ pub(crate) const HANDSHAKE_KEY_UPDATE: u8 = 24;
 
 const AEAD_TAG_LEN: usize = 16;
 const TLS12_EXPLICIT_NONCE_LEN: usize = 8;
+pub(crate) const MAX_ECH_TRIAL_RECORDS_PER_SIDE: usize = 8;
+
+/// Resolves the RFC 9850 §2.1 ECH inner `client_random` from `keylog` by trial
+/// decrypting buffered TLS 1.3 encrypted records against candidate secrets.
+pub(crate) fn resolve_tls13_ech_random(
+    keylog: &KeyLog,
+    suite: Tls13Suite,
+    client_records: &[&Record],
+    server_records: &[&Record],
+) -> Option<[u8; 32]> {
+    let client_app: Vec<&Record> = client_records
+        .iter()
+        .copied()
+        .filter(|record| record.content_type == CONTENT_TYPE_APPLICATION_DATA)
+        .take(MAX_ECH_TRIAL_RECORDS_PER_SIDE)
+        .collect();
+    let server_app: Vec<&Record> = server_records
+        .iter()
+        .copied()
+        .filter(|record| record.content_type == CONTENT_TYPE_APPLICATION_DATA)
+        .take(MAX_ECH_TRIAL_RECORDS_PER_SIDE)
+        .collect();
+    if client_app.is_empty() && server_app.is_empty() {
+        return None;
+    }
+
+    let try_label = |label: Label, records: &[&Record]| -> Option<[u8; 32]> {
+        if records.is_empty() {
+            return None;
+        }
+        for (random, secret) in keylog.entries_for_label(label) {
+            let Ok(mut cipher) = Tls13Cipher::new(suite, secret) else {
+                continue;
+            };
+            for record in records {
+                if cipher.decrypt_record(record).is_ok() {
+                    return Some(*random);
+                }
+            }
+        }
+        None
+    };
+
+    try_label(
+        Label::ServerHandshake,
+        &server_app[..server_app.len().min(1)],
+    )
+    .or_else(|| try_label(Label::ClientHandshake, &client_app))
+    .or_else(|| try_label(Label::Early, &client_app[..client_app.len().min(1)]))
+    .or_else(|| try_label(Label::ServerTraffic, &server_app))
+    .or_else(|| try_label(Label::ClientTraffic, &client_app))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecryptError {

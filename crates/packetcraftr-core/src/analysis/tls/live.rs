@@ -12,9 +12,9 @@ use crate::analysis::Endpoint;
 use crate::analysis::ScopedFlowKey;
 use crate::analysis::keylog::{KeyLog, Label};
 use crate::analysis::tls_decrypt::crypto::{
-    HANDSHAKE_ENCRYPTED_EXTENSIONS, HANDSHAKE_FINISHED, HANDSHAKE_KEY_UPDATE, TLS_VERSION_12,
-    TLS_VERSION_13, Tls12Cipher, Tls12Suite, Tls13Cipher, Tls13Suite,
-    parse_encrypted_extensions_alpn,
+    HANDSHAKE_ENCRYPTED_EXTENSIONS, HANDSHAKE_FINISHED, HANDSHAKE_KEY_UPDATE,
+    MAX_ECH_TRIAL_RECORDS_PER_SIDE, TLS_VERSION_12, TLS_VERSION_13, Tls12Cipher, Tls12Suite,
+    Tls13Cipher, Tls13Suite, parse_encrypted_extensions_alpn, resolve_tls13_ech_random,
 };
 use crate::protocol::application::tls::{
     CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC,
@@ -134,6 +134,7 @@ pub(super) struct Live {
     server_random: Option<[u8; 32]>,
     server_time: Option<SystemTime>,
     crypto: Option<LiveCrypto>,
+    ech_probe_state: Option<(u64, usize, usize)>,
     pending_post_hello: Vec<(Side, Record)>,
     pending_post_hello_bytes: usize,
     hello_retry: bool,
@@ -183,6 +184,7 @@ impl Live {
             server_random: None,
             server_time: None,
             crypto: None,
+            ech_probe_state: None,
             pending_post_hello: Vec::new(),
             pending_post_hello_bytes: 0,
             hello_retry: false,
@@ -522,7 +524,16 @@ impl Live {
             if record.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
                 self.side_mut(direction).change_cipher_spec_skipped = true;
             }
-            return self.buffer_post_hello_record(direction, record, ceiling);
+            let is_app_data = record.content_type == CONTENT_TYPE_APPLICATION_DATA;
+            let verdict = self.buffer_post_hello_record(direction, record, ceiling);
+            if matches!(verdict, Verdict::Open)
+                && is_app_data
+                && self.client.as_ref().is_some_and(|c| c.ech)
+                && !keylog.is_empty()
+            {
+                return self.retry_activate_crypto(keylog, ceiling, limit_hits);
+            }
+            return verdict;
         }
         match record.content_type {
             CONTENT_TYPE_HANDSHAKE => {
@@ -987,28 +998,75 @@ impl Live {
                 let Some(suite) = Tls13Suite::from_cipher_suite(server.cipher_suite) else {
                     return false;
                 };
-                let client_hs = keylog
-                    .get(&client_random, Label::ClientHandshake)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok())
-                    .map(Box::new);
-                let server_hs = keylog
-                    .get(&client_random, Label::ServerHandshake)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok())
-                    .map(Box::new);
-                let client_app = keylog
-                    .get(&client_random, Label::ClientTraffic)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok())
-                    .map(Box::new);
-                let server_app = keylog
-                    .get(&client_random, Label::ServerTraffic)
-                    .and_then(|s| Tls13Cipher::new(suite, s).ok())
-                    .map(Box::new);
+                let lookup_tls13 = |random: &[u8; 32]| {
+                    let client_hs = keylog
+                        .get(random, Label::ClientHandshake)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok())
+                        .map(Box::new);
+                    let server_hs = keylog
+                        .get(random, Label::ServerHandshake)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok())
+                        .map(Box::new);
+                    let client_app = keylog
+                        .get(random, Label::ClientTraffic)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok())
+                        .map(Box::new);
+                    let server_app = keylog
+                        .get(random, Label::ServerTraffic)
+                        .and_then(|s| Tls13Cipher::new(suite, s).ok())
+                        .map(Box::new);
+                    (client_hs, server_hs, client_app, server_app)
+                };
+                let (mut client_hs, mut server_hs, mut client_app, mut server_app) =
+                    lookup_tls13(&client_random);
                 if client_hs.is_none()
                     && server_hs.is_none()
                     && client_app.is_none()
                     && server_app.is_none()
                 {
-                    return false;
+                    if !self.client.as_ref().is_some_and(|c| c.ech) {
+                        return false;
+                    }
+                    let mut client_records = Vec::new();
+                    let mut server_records = Vec::new();
+                    for (side, record) in &self.pending_post_hello {
+                        if record.content_type != CONTENT_TYPE_APPLICATION_DATA {
+                            continue;
+                        }
+                        if self.role(*side) == Role::Client {
+                            if client_records.len() < MAX_ECH_TRIAL_RECORDS_PER_SIDE {
+                                client_records.push(record);
+                            }
+                        } else if server_records.len() < MAX_ECH_TRIAL_RECORDS_PER_SIDE {
+                            server_records.push(record);
+                        }
+                    }
+                    if client_records.is_empty() && server_records.is_empty() {
+                        return false;
+                    }
+                    let probe_state = (
+                        keylog.revision(),
+                        client_records.len(),
+                        server_records.len(),
+                    );
+                    if self.ech_probe_state == Some(probe_state) {
+                        return false;
+                    }
+                    self.ech_probe_state = Some(probe_state);
+                    let Some(inner_random) =
+                        resolve_tls13_ech_random(keylog, suite, &client_records, &server_records)
+                    else {
+                        return false;
+                    };
+                    self.client_random = Some(inner_random);
+                    (client_hs, server_hs, client_app, server_app) = lookup_tls13(&inner_random);
+                    if client_hs.is_none()
+                        && server_hs.is_none()
+                        && client_app.is_none()
+                        && server_app.is_none()
+                    {
+                        return false;
+                    }
                 }
                 self.crypto = Some(LiveCrypto::Tls13 {
                     client_hs,

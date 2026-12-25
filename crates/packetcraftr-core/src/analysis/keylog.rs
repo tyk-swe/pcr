@@ -209,6 +209,16 @@ impl KeyLog {
         self.secrets.get(&(*random, label))
     }
 
+    pub(crate) fn entries_for_label(
+        &self,
+        label: Label,
+    ) -> impl Iterator<Item = (&[u8; 32], &Secret)> {
+        self.secrets
+            .iter()
+            .filter(move |((_, entry_label), _)| *entry_label == label)
+            .map(|((random, _), secret)| (random, secret))
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }

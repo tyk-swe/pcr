@@ -3357,3 +3357,300 @@ fn one_sided_keylog_preserves_cross_direction_order_in_follow_after_late_dsb() {
         ]
     );
 }
+
+fn client_hello_ech_wire(random: [u8; 32], suites: Vec<u16>) -> Vec<u8> {
+    let hello = Hello {
+        kind: HelloKind::Client,
+        record_version: TLS_VERSION_12,
+        legacy_version: TLS_VERSION_12,
+        random,
+        session_id: Bytes::new(),
+        cipher_suites: suites,
+        compression: vec![0],
+        extensions: vec![
+            Extension {
+                kind: extension::SUPPORTED_VERSIONS,
+                data: Bytes::from_static(&[0x02, 0x03, 0x04]),
+            },
+            Extension {
+                kind: extension::ENCRYPTED_CLIENT_HELLO,
+                // Outer ECH payload placeholder (client_hello_type = outer (0))
+                data: Bytes::from_static(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
+            },
+        ],
+    };
+    let tls = crate::protocol::application::tls::Tls::try_from(hello).unwrap();
+    tls.wire().to_vec()
+}
+
+fn encrypted_extensions_with_alpn(alpn: &[u8]) -> Vec<u8> {
+    let mut alpn_ext = Vec::with_capacity(3 + alpn.len());
+    alpn_ext.extend_from_slice(&((1 + alpn.len()) as u16).to_be_bytes());
+    alpn_ext.push(alpn.len() as u8);
+    alpn_ext.extend_from_slice(alpn);
+
+    let mut exts = Vec::with_capacity(4 + alpn_ext.len());
+    exts.extend_from_slice(&extension::ALPN.to_be_bytes());
+    exts.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&alpn_ext);
+
+    let mut body = Vec::with_capacity(2 + exts.len());
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &body)
+}
+
+#[test]
+fn tls13_ech_session_resolves_inner_random_for_http_follow_and_tls() {
+    let suite = Tls13Suite::Aes128GcmSha256;
+    let outer_random = [0x11; 32];
+    let inner_random = [0x22; 32];
+    let decoy_random = [0x33; 32];
+    let server_random = [0x44; 32];
+
+    let c_hs_secret = Secret(vec![0x51; 32]);
+    let s_hs_secret = Secret(vec![0x52; 32]);
+    let c_app_secret = Secret(vec![0x53; 32]);
+    let s_app_secret = Secret(vec![0x54; 32]);
+    let decoy_secret = Secret(vec![0x99; 32]);
+
+    let keylog_text = format!(
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}\n\
+         CLIENT_TRAFFIC_SECRET_0 {} {}\n\
+         SERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&decoy_random),
+        hex(&decoy_secret.0),
+        hex(&decoy_random),
+        hex(&decoy_secret.0),
+        hex(&inner_random),
+        hex(&c_hs_secret.0),
+        hex(&inner_random),
+        hex(&s_hs_secret.0),
+        hex(&inner_random),
+        hex(&c_app_secret.0),
+        hex(&inner_random),
+        hex(&s_app_secret.0),
+    );
+
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut cap = TcpCaptureBuilder::new(50443, 443);
+    cap.client_data(&client_hello_ech_wire(outer_random, vec![0x1301]));
+    cap.server_data(&server_hello_wire(server_random, 0x1301, true));
+
+    let mut server_hs_payload = encrypted_extensions_with_alpn(b"http/1.1");
+    server_hs_payload.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0xaa; 32]));
+    cap.server_data(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &server_hs_payload,
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0xbb; 32]),
+        0,
+    )));
+
+    let req = b"GET /ech HTTP/1.1\r\nHost: inner.example\r\n\r\n";
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nech-ok";
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        req,
+        0,
+    )));
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        resp,
+        0,
+    )));
+    cap.fin();
+
+    let pcapng = cap.to_pcapng(Some(keylog_text.as_bytes()));
+
+    // HTTP/1.1 analysis decrypts using the resolved inner random.
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        HttpCollector::new(AppLimits::default(), [80, 8080], 1024 * 1024).unwrap(),
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut http_events = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |ev| {
+                http_events.push(ev);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(http_events.len(), 2);
+    assert!(matches!(
+        &http_events[0],
+        HttpEvent::Message(msg) if msg.header_wire.starts_with(b"GET /ech HTTP/1.1")
+    ));
+    assert!(matches!(
+        &http_events[1],
+        HttpEvent::Message(msg) if msg.header_wire.starts_with(b"HTTP/1.1 200 OK") && msg.body_bytes == 6
+    ));
+
+    // Follow analysis yields decrypted plaintext for both directions.
+    let selector = StreamRef {
+        transport: StreamTransport::Tcp,
+        index: 0,
+    };
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            stream: Some(selector),
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        FollowCollector::new(selector),
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut chunks = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |chunk| {
+                chunks.push((chunk.direction, chunk.bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        chunks,
+        vec![
+            (PeerDirection::ClientToServer, req.to_vec()),
+            (PeerDirection::ServerToClient, resp.to_vec()),
+        ]
+    );
+
+    // TLS analysis resolves the inner random and extracts encrypted ALPN.
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions::default(),
+        TlsCollector::new(TlsLimits::default()).unwrap(),
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut sessions = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |s| {
+                sessions.push(s);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session.status, TlsStatus::Complete);
+    assert!(sessions[0].session.client.as_ref().is_some_and(|c| c.ech));
+    assert_eq!(
+        sessions[0]
+            .session
+            .server
+            .as_ref()
+            .and_then(|s| s.alpn.as_deref()),
+        Some("http/1.1")
+    );
+}
+
+#[test]
+fn tls13_ech_session_resolves_inner_random_with_app_only_keylog() {
+    let suite = Tls13Suite::Aes128GcmSha256;
+    let outer_random = [0x61; 32];
+    let inner_random = [0x62; 32];
+    let server_random = [0x63; 32];
+
+    let c_hs_secret = Secret(vec![0x71; 32]);
+    let s_hs_secret = Secret(vec![0x72; 32]);
+    let c_app_secret = Secret(vec![0x73; 32]);
+    let s_app_secret = Secret(vec![0x74; 32]);
+
+    // App-only keylog keyed by inner_random (no handshake secrets).
+    let keylog_text = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&inner_random),
+        hex(&c_app_secret.0),
+        hex(&inner_random),
+        hex(&s_app_secret.0),
+    );
+
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut cap = TcpCaptureBuilder::new(50444, 443);
+    cap.client_data(&client_hello_ech_wire(outer_random, vec![0x1301]));
+    cap.server_data(&server_hello_wire(server_random, 0x1301, true));
+    cap.server_data(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0xcc; 32]),
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0xdd; 32]),
+        0,
+    )));
+
+    let req = b"GET /ech-app-only HTTP/1.1\r\nHost: inner.example\r\n\r\n";
+    let resp = b"HTTP/1.1 204 No Content\r\n\r\n";
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        req,
+        0,
+    )));
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        resp,
+        0,
+    )));
+    cap.fin();
+
+    let pcapng = cap.to_pcapng(Some(keylog_text.as_bytes()));
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        HttpCollector::new(AppLimits::default(), [80, 8080], 1024 * 1024).unwrap(),
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut http_events = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |ev| {
+                http_events.push(ev);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(http_events.len(), 2);
+    assert!(matches!(
+        &http_events[0],
+        HttpEvent::Message(msg) if msg.header_wire.starts_with(b"GET /ech-app-only HTTP/1.1")
+    ));
+    assert!(matches!(
+        &http_events[1],
+        HttpEvent::Message(msg) if msg.header_wire.starts_with(b"HTTP/1.1 204 No Content")
+    ));
+}

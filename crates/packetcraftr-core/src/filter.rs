@@ -54,7 +54,7 @@ mod path;
 mod plan;
 mod projection;
 mod requirements;
-pub use projection::Projection;
+pub use projection::{CellMeter, Projection};
 
 pub use error::Error;
 pub use eval::{Context, DerivedPacket};

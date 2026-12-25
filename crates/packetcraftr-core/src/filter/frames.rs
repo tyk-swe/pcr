@@ -8,7 +8,7 @@ use crate::frame::Frame;
 use crate::registry::Registry;
 
 use super::eval::Evaluation;
-use super::{Context, Error, Filter, Projection, Requirements};
+use super::{CellMeter, Context, Error, Filter, Projection, Requirements};
 use crate::field::Value;
 
 impl<'a> Context<'a> {
@@ -116,8 +116,21 @@ impl FrameEvaluation<'_> {
         projection: &Projection,
         max_bytes: usize,
     ) -> Result<Vec<Option<Value>>, Error> {
+        self.values_metered(projection, max_bytes, CellMeter::Json)
+    }
+
+    pub fn values_metered(
+        &self,
+        projection: &Projection,
+        max_bytes: usize,
+        meter: CellMeter,
+    ) -> Result<Vec<Option<Value>>, Error> {
         let mut remaining = max_bytes;
-        projection.evaluate(&self.context(projection.requirements())?, &mut remaining)
+        projection.evaluate(
+            &self.context(projection.requirements())?,
+            &mut remaining,
+            meter,
+        )
     }
 
     fn context(&self, requirements: Requirements) -> Result<Evaluation<'_>, Error> {

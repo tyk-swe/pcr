@@ -16,7 +16,7 @@ use crate::{
 };
 use packetcraftr_core::{
     self as core,
-    filter::{Context, FrameEvaluation, Projection, Requirements},
+    filter::{CellMeter, Context, FrameEvaluation, Projection, Requirements},
 };
 
 pub(crate) const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -36,6 +36,15 @@ enum Sink {
     Csv { header_written: bool },
     Json { rows: Vec<Row> },
     Ndjson,
+}
+
+impl Sink {
+    fn meter(&self) -> CellMeter {
+        match self {
+            Self::Csv { .. } => CellMeter::Csv,
+            Self::Text { .. } | Self::Json { .. } | Self::Ndjson => CellMeter::Json,
+        }
+    }
 }
 
 struct Budget {
@@ -204,7 +213,7 @@ impl Projector {
     ) -> Result<(), CliError> {
         let values = self
             .projection
-            .values(context, self.budget.remaining)
+            .values_metered(context, self.budget.remaining, self.sink.meter())
             .map_err(CliError::classified)?;
         self.emit_values(source_frame, values, invocation)
     }
@@ -216,7 +225,7 @@ impl Projector {
         invocation: &Invocation,
     ) -> Result<(), CliError> {
         let values = evaluation
-            .values(&self.projection, self.budget.remaining)
+            .values_metered(&self.projection, self.budget.remaining, self.sink.meter())
             .map_err(|error| crate::filtering::frame_error(source_frame, error))?;
         self.emit_values(source_frame, values, invocation)
     }
@@ -443,6 +452,68 @@ mod tests {
             error.classification.code,
             core::error::Code::PolicyProjectionLimit
         );
+    }
+
+    #[test]
+    fn csv_projector_emit_allows_missing_and_unquoted_columns_at_exact_encoded_budget() {
+        let registry = core::protocol::builtin::registry();
+        let frame = core::frame::Frame::new(
+            None,
+            core::frame::LinkType::IPV4,
+            vec![
+                0x45, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x8e, 0xaa, 0xc0, 0x00,
+                0x02, 0x01, 0xc6, 0x33, 0x64, 0x02, 0x08, 0x00, 0xf7, 0xff, 0x00, 0x00, 0x00, 0x00,
+            ],
+        )
+        .unwrap();
+        let decoder = core::filter::FrameDecoder::new(registry.clone(), None, 4096).unwrap();
+        let decoded = decoder.decode(&frame).unwrap();
+        let context = Context::frame(&decoded, 1);
+
+        let run = |columns: &[String], maximum: usize, via_frame: bool| {
+            let mut projector =
+                Projector::prepare(columns, maximum, &registry, Command::Read, Format::Csv)
+                    .unwrap()
+                    .unwrap();
+            let invocation = Invocation::new(
+                Format::Csv,
+                StreamEncoder::new(Command::Read, io::sink()),
+                None,
+                Default::default(),
+                None,
+            )
+            .with_stdout_batch();
+            let result = if via_frame {
+                let evaluation = decoder.evaluate(1, &frame);
+                projector.emit_frame(1, &evaluation, &invocation)
+            } else {
+                projector.emit(1, &context, &invocation)
+            };
+            result.map(|()| invocation.stdout_batch().unwrap().clone())
+        };
+
+        let missing = ["tcp.dstport".to_owned()];
+        for via_frame in [false, true] {
+            let output = run(&missing, 2, via_frame).unwrap();
+            assert_eq!(output, b"tcp.dstport\r\n\r\n");
+            let error = run(&missing, 1, via_frame).unwrap_err();
+            assert_eq!(
+                error.classification.code,
+                core::error::Code::PolicyProjectionLimit
+            );
+        }
+
+        let ips = ["ip.src".to_owned(), "ip.dst".to_owned()];
+        let expected_row = b"192.0.2.1,198.51.100.2\r\n";
+        for via_frame in [false, true] {
+            let output = run(&ips, expected_row.len(), via_frame).unwrap();
+            assert_eq!(output, b"ip.src,ip.dst\r\n192.0.2.1,198.51.100.2\r\n");
+            let error = run(&ips, expected_row.len() - 1, via_frame).unwrap_err();
+            assert_eq!(
+                error.classification.code,
+                core::error::Code::PolicyProjectionLimit
+            );
+        }
     }
 
     #[test]

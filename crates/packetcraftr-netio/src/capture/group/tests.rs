@@ -685,66 +685,121 @@ fn wakeup_signal_skips_the_wait_after_a_missed_notification_and_otherwise_sleeps
 
 #[test]
 fn shared_wakeup_cancellation_stays_within_poll_slice() {
-    const SAMPLES: usize = 5;
     let blocking_polls = Arc::new(AtomicUsize::new(0));
-    let mut latencies = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        let q0 = Arc::new(SignalingQueue::new());
-        let q1 = Arc::new(SignalingQueue::new());
-        let mut group = Group::new(&GroupRequest::new(
-            vec![
-                Id {
-                    index: 1,
-                    name: "idle0".into(),
-                },
-                Id {
-                    index: 2,
-                    name: "idle1".into(),
-                },
-            ],
-            Limits {
-                snap_length: 64,
-                ..Default::default()
+    let q0 = Arc::new(SignalingQueue::new());
+    let q1 = Arc::new(SignalingQueue::new());
+    let mut group = Group::new(&GroupRequest::new(
+        vec![
+            Id {
+                index: 1,
+                name: "idle0".into(),
             },
-        ))
+            Id {
+                index: 2,
+                name: "idle1".into(),
+            },
+        ],
+        Limits {
+            snap_length: 64,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let deadline = Deadline::new(Duration::from_secs(5));
+    group
+        .arm(
+            &SignalingProvider {
+                queues: vec![(Arc::clone(&q0), true), (Arc::clone(&q1), true)],
+                blocking_polls: Arc::clone(&blocking_polls),
+            },
+            &deadline,
+        )
         .unwrap();
-        let deadline = Deadline::new(Duration::from_secs(5));
-        group
-            .arm(
-                &SignalingProvider {
-                    queues: vec![(Arc::clone(&q0), true), (Arc::clone(&q1), true)],
-                    blocking_polls: Arc::clone(&blocking_polls),
-                },
-                &deadline,
-            )
-            .unwrap();
-        group.wait_ready(&deadline).unwrap();
+    group.wait_ready(&deadline).unwrap();
 
-        let cancellation = Cancellation::default();
-        let caller =
-            Deadline::new(Duration::from_secs(5)).with_cancellation(Some(cancellation.clone()));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let cancel_handle = std::thread::spawn(move || {
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
-            let cancelled_at = Instant::now();
-            cancellation.cancel();
-            cancelled_at
-        });
-        entered_tx.send(()).unwrap();
+    let wakeup = Arc::clone(&group.wakeup);
+    let cancellation = Cancellation::default();
+    let caller =
+        Deadline::new(Duration::from_secs(5)).with_cancellation(Some(cancellation.clone()));
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
         let result = group.next_captured_frame(&caller);
-        let returned_at = Instant::now();
-        let cancelled_at = cancel_handle.join().unwrap();
-        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
-        latencies.push(returned_at.saturating_duration_since(cancelled_at));
+        done_tx.send(result).unwrap();
+    });
+
+    let wait_guard = Instant::now() + Duration::from_secs(5);
+    while wakeup.wait_observations().count == 0 {
+        match done_rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            other => panic!("receiver ended before waiting on shared wakeup: {other:?}"),
+        }
+        assert!(
+            Instant::now() < wait_guard,
+            "receiver never entered shared wakeup wait"
+        );
+        std::thread::yield_now();
     }
 
+    cancellation.cancel();
+    let result = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    waiter.join().unwrap();
+
+    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
     assert_eq!(blocking_polls.load(Ordering::SeqCst), 0);
-    latencies.sort();
-    let median = latencies[SAMPLES / 2];
-    let max_median = POLL_SLICE * 4;
+    let observations = wakeup.wait_observations();
+    assert!(observations.count >= 1);
+    let min_wait = observations.min_timeout.unwrap();
+    let max_wait = observations.max_timeout.unwrap();
+    assert!(!min_wait.is_zero(), "shared wakeup wait was zero");
     assert!(
-        median < max_median,
-        "shared wakeup cancellation median {median:?} exceeded {max_median:?}; expected bounded by POLL_SLICE ({POLL_SLICE:?}) (all: {latencies:?})"
+        max_wait <= POLL_SLICE,
+        "shared wakeup wait {max_wait:?} exceeded POLL_SLICE ({POLL_SLICE:?})"
+    );
+
+    let short_budget = Duration::from_millis(50);
+    let mut short_group = Group::new(&GroupRequest::new(
+        vec![
+            Id {
+                index: 1,
+                name: "idle0".into(),
+            },
+            Id {
+                index: 2,
+                name: "idle1".into(),
+            },
+        ],
+        Limits {
+            snap_length: 64,
+            ..Default::default()
+        },
+    ))
+    .unwrap()
+    .with_poll_slice(Duration::from_millis(500));
+    short_group
+        .arm(
+            &SignalingProvider {
+                queues: vec![
+                    (Arc::new(SignalingQueue::new()), true),
+                    (Arc::new(SignalingQueue::new()), true),
+                ],
+                blocking_polls: Arc::clone(&blocking_polls),
+            },
+            &deadline,
+        )
+        .unwrap();
+    short_group.wait_ready(&deadline).unwrap();
+
+    let short_result = short_group
+        .next_captured_frame(&Deadline::new(short_budget))
+        .unwrap();
+    assert!(short_result.is_none());
+    assert_eq!(blocking_polls.load(Ordering::SeqCst), 0);
+    let short_observations = short_group.wakeup.wait_observations();
+    assert!(
+        short_observations
+            .max_timeout
+            .is_none_or(|wait| wait <= short_budget),
+        "short-deadline shared wakeup wait {:?} exceeded budget ({short_budget:?})",
+        short_observations.max_timeout
     );
 }

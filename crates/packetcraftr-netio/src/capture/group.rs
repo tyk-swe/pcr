@@ -18,11 +18,21 @@ use std::{
 
 mod source;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WaitObservations {
+    pub(crate) count: usize,
+    pub(crate) min_timeout: Option<Duration>,
+    pub(crate) max_timeout: Option<Duration>,
+}
+
 #[doc(hidden)]
 #[derive(Default)]
 pub struct WakeupSignal {
     generation: Mutex<u64>,
     changed: Condvar,
+    #[cfg(test)]
+    waits: Mutex<WaitObservations>,
 }
 
 impl WakeupSignal {
@@ -39,11 +49,23 @@ impl WakeupSignal {
     }
 
     pub(crate) fn wait_timeout(&self, observed: u64, timeout: Duration) {
+        #[cfg(test)]
+        {
+            let mut waits = crate::workers::lock(&self.waits);
+            waits.count = waits.count.saturating_add(1);
+            waits.min_timeout = Some(waits.min_timeout.map_or(timeout, |min| min.min(timeout)));
+            waits.max_timeout = Some(waits.max_timeout.map_or(timeout, |max| max.max(timeout)));
+        }
         let generation = crate::workers::lock(&self.generation);
         let _ = self
             .changed
             .wait_timeout_while(generation, timeout, |current| *current == observed)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_observations(&self) -> WaitObservations {
+        *crate::workers::lock(&self.waits)
     }
 }
 

@@ -3,8 +3,6 @@
 
 //! Presentation metadata layered over command-owned argument definitions.
 
-use std::fmt::Write as _;
-
 use super::{ANALYZE_CATEGORIES, Command, Entry, INVENTORY, NETWORK_CATEGORIES};
 
 const SHORT_HELP_HIDDEN: &[&str] = &[
@@ -110,19 +108,19 @@ pub(super) fn group(command: clap::Command, group: &str) -> clap::Command {
     let sections = categories
         .iter()
         .map(|category| {
-            let mut section = format!("{}:", category.heading());
-            for entry in INVENTORY
+            let rows = INVENTORY
                 .iter()
                 .filter(|entry| entry.group == group && entry.category == Some(*category))
-            {
-                let about = command
-                    .find_subcommand(entry.name)
-                    .and_then(clap::Command::get_about)
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
-                let _ = write!(section, "\n  {:<width$}  {about}", entry.name);
-            }
-            section
+                .map(|entry| {
+                    let about = command
+                        .find_subcommand(entry.name)
+                        .and_then(clap::Command::get_about)
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    format!("\n  {:<width$}  {about}", entry.name)
+                })
+                .collect::<String>();
+            format!("{}:{rows}", category.heading())
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -357,146 +355,136 @@ mod tests {
             .collect()
     }
 
+    fn assert_group_categories(group: &str, expected: &[(&str, &[&str])]) -> (String, String) {
+        let long = rendered_group_help(group, true);
+        let short = rendered_group_help(group, false);
+        for rendered in [&long, &short] {
+            assert!(
+                !rendered.contains("\nCommands:\n"),
+                "unexpected flat list:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("--force-binary-stdout") == (rendered == &long),
+                "only long {group} help should list every global option:\n{rendered}"
+            );
+        }
+        let positions: Vec<usize> = expected
+            .iter()
+            .map(|(heading, _)| {
+                long.find(&format!("{heading}:\n"))
+                    .unwrap_or_else(|| panic!("missing heading `{heading}`"))
+            })
+            .collect();
+        assert!(
+            positions.is_sorted(),
+            "{group} headings out of order: {positions:?}"
+        );
+        for (heading, commands) in expected {
+            assert_eq!(
+                section_commands(&long, heading),
+                *commands,
+                "mismatch under `{heading}`"
+            );
+            assert_eq!(section_commands(&short, heading), *commands);
+        }
+        let listed: usize = expected.iter().map(|(_, commands)| commands.len()).sum();
+        let visible = super::INVENTORY
+            .iter()
+            .filter(|entry| entry.group == group)
+            .count();
+        assert_eq!(
+            listed, visible,
+            "{group} categories must list every command"
+        );
+        (long, short)
+    }
+
     #[test]
     fn analyze_help_groups_subcommands_into_workflow_categories_and_hides_scrub() {
-        let long = rendered_group_help("analyze", true);
-        let short = rendered_group_help("analyze", false);
-
-        assert!(
-            !long.contains("\nCommands:\n"),
-            "unexpected flat list:\n{long}"
+        let (long, short) = assert_group_categories(
+            "analyze",
+            &[
+                (
+                    "Capture overview and comparison",
+                    &[
+                        "stats",
+                        "inventory",
+                        "expert",
+                        "follow",
+                        "capture-diff",
+                        "capture-fidelity",
+                        "verify-forwarding",
+                        "tcp-vantage",
+                    ],
+                ),
+                (
+                    "Protocol inspection",
+                    &["dns", "http", "http2", "http3", "messages", "quic", "tls"],
+                ),
+                (
+                    "Security hunting",
+                    &[
+                        "hunt",
+                        "beacons",
+                        "dns-anomalies",
+                        "first-hop",
+                        "defender-view",
+                    ],
+                ),
+                (
+                    "Engagement governance",
+                    &[
+                        "report",
+                        "journal-build",
+                        "journal-verify",
+                        "bundle-verify",
+                        "retest-plan",
+                        "findings-diff",
+                        "scan-diff",
+                    ],
+                ),
+            ],
         );
-        assert!(
-            !short.contains("\nCommands:\n"),
-            "unexpected flat list:\n{short}"
-        );
-
-        let expected: &[(&str, &[&str])] = &[
-            (
-                "Capture overview and comparison",
-                &[
-                    "stats",
-                    "inventory",
-                    "expert",
-                    "follow",
-                    "capture-diff",
-                    "capture-fidelity",
-                    "verify-forwarding",
-                    "tcp-vantage",
-                ],
-            ),
-            (
-                "Protocol inspection",
-                &["dns", "http", "http2", "http3", "messages", "quic", "tls"],
-            ),
-            (
-                "Security hunting",
-                &[
-                    "hunt",
-                    "beacons",
-                    "dns-anomalies",
-                    "first-hop",
-                    "defender-view",
-                ],
-            ),
-            (
-                "Engagement governance",
-                &[
-                    "report",
-                    "journal-build",
-                    "journal-verify",
-                    "bundle-verify",
-                    "retest-plan",
-                    "findings-diff",
-                    "scan-diff",
-                ],
-            ),
-        ];
-
-        let mut last_pos = 0;
-        let mut total = 0;
-        for (heading, commands) in expected {
-            let pos = long
-                .find(&format!("{heading}:\n"))
-                .unwrap_or_else(|| panic!("missing heading `{heading}`"));
-            assert!(pos >= last_pos, "heading `{heading}` out of order");
-            last_pos = pos;
-            let actual = section_commands(&long, heading);
-            let expected_names: Vec<String> = commands.iter().map(|s| (*s).to_owned()).collect();
-            assert_eq!(actual, expected_names, "mismatch under `{heading}`");
-            assert_eq!(section_commands(&short, heading), expected_names);
-            total += actual.len();
-        }
-        assert_eq!(total, 27);
         assert!(!long.contains("\n  scrub "));
         assert!(!short.contains("\n  scrub "));
-        assert!(!short.contains("--force-binary-stdout"));
-        assert!(long.contains("--force-binary-stdout"));
     }
 
     #[test]
     fn network_help_groups_subcommands_into_workflow_categories() {
-        let long = rendered_group_help("network", true);
-        let short = rendered_group_help("network", false);
-
-        assert!(
-            !long.contains("\nCommands:\n"),
-            "unexpected flat list:\n{long}"
+        assert_group_categories(
+            "network",
+            &[
+                (
+                    "Passive inspection and readiness",
+                    &["preflight", "interfaces", "routes", "plan"],
+                ),
+                (
+                    "Live packet I/O",
+                    &["capture", "send", "exchange", "replay"],
+                ),
+                (
+                    "Active discovery and auditing",
+                    &[
+                        "scan",
+                        "identify",
+                        "identify-os",
+                        "traceroute",
+                        "dns",
+                        "audit-http",
+                        "audit-tls",
+                    ],
+                ),
+                (
+                    "Differential campaigns",
+                    &[
+                        "differential",
+                        "differential-responder",
+                        "differential-join",
+                        "nat-mapping",
+                    ],
+                ),
+            ],
         );
-        assert!(
-            !short.contains("\nCommands:\n"),
-            "unexpected flat list:\n{short}"
-        );
-
-        let expected: &[(&str, &[&str])] = &[
-            (
-                "Passive inspection and readiness",
-                &["preflight", "interfaces", "routes", "plan"],
-            ),
-            (
-                "Live packet I/O",
-                &["capture", "send", "exchange", "replay"],
-            ),
-            (
-                "Active discovery and auditing",
-                &[
-                    "scan",
-                    "identify",
-                    "identify-os",
-                    "traceroute",
-                    "dns",
-                    "audit-http",
-                    "audit-tls",
-                ],
-            ),
-            (
-                "Differential campaigns",
-                &[
-                    "differential",
-                    "differential-responder",
-                    "differential-join",
-                    "nat-mapping",
-                ],
-            ),
-        ];
-
-        let mut last_pos = 0;
-        let mut total = 0;
-        for (heading, commands) in expected {
-            let pos = long
-                .find(&format!("{heading}:\n"))
-                .unwrap_or_else(|| panic!("missing heading `{heading}`"));
-            assert!(pos >= last_pos, "heading `{heading}` out of order");
-            last_pos = pos;
-            let actual = section_commands(&long, heading);
-            let expected_names: Vec<String> = commands.iter().map(|s| (*s).to_owned()).collect();
-            assert_eq!(actual, expected_names, "mismatch under `{heading}`");
-            assert_eq!(section_commands(&short, heading), expected_names);
-            total += actual.len();
-        }
-        assert_eq!(total, 19);
-        assert!(!short.contains("--force-binary-stdout"));
-        assert!(long.contains("--force-binary-stdout"));
     }
 
     #[test]

@@ -5657,10 +5657,7 @@ fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
     ]);
     assert!(hex_build.status.success());
 
-    let hex_without_flag = run_with_stdin(
-        &["packet", "dissect", "--link-type", "ipv4"],
-        &hex_build.stdout,
-    );
+    let hex_without_flag = run_with_stdin(&["packet", "dissect"], &hex_build.stdout);
     assert_eq!(
         hex_without_flag.status.code(),
         Some(2),
@@ -5668,6 +5665,25 @@ fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
     );
     let stderr = String::from_utf8_lossy(&hex_without_flag.stderr);
     assert!(stderr.contains("--hex -"), "{stderr}");
+
+    let hex_as_raw = run_with_stdin(
+        &[
+            "--output",
+            "json",
+            "packet",
+            "dissect",
+            "--link-type",
+            "ipv4",
+        ],
+        &hex_build.stdout,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&hex_as_raw.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {hex_as_raw:?}"));
+    assert_eq!(
+        report["result"]["dissection"]["length"].as_u64(),
+        Some(hex_build.stdout.len() as u64),
+        "explicit --link-type should decode stdin bytes literally: {report}"
+    );
 
     let hex_with_flag = run_with_stdin(
         &["packet", "dissect", "--link-type", "ipv4", "--hex", "-"],
@@ -5685,7 +5701,7 @@ fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
         "packet",
         "build",
         "--packet",
-        "ipv4()/icmpv4(identifier=1)",
+        "ipv4(src=192.0.2.1,dst=198.51.100.2)/icmpv4(identifier=1)",
     ]);
     assert!(raw_ipv4.status.success());
 
@@ -5697,6 +5713,7 @@ fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
     );
     let stderr = String::from_utf8_lossy(&raw_without_link_type.stderr);
     assert!(stderr.contains("--link-type ipv4"), "{stderr}");
+    assert!(stderr.contains("files read -"), "{stderr}");
 
     let raw_explicit_eth = run_with_stdin(
         &["packet", "dissect", "--link-type", "ethernet"],

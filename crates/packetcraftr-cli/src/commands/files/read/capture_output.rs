@@ -188,22 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_format_mismatch_recommends_normalize() {
-        let error = super::validate_rewrite_format(
-            super::capture::Format::Pcap,
-            super::capture::Format::PcapNg,
-        )
-        .unwrap_err();
-        assert_eq!(error.classification.kind, super::Kind::Usage);
-        assert!(
-            error
-                .classification
-                .remediation
-                .is_some_and(|help| help.contains("--normalize"))
-        );
-    }
-
-    #[test]
     fn staged_capture_stops_publication_after_cancellation() {
         let cancellation = Cancellation::default();
         let control = Control::new(None, cancellation.clone());

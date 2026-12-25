@@ -133,7 +133,7 @@ pub(super) fn run(
         )?,
         (None, None, None) => {
             let bytes = read_stdin_bounded(&invocation.control, max_packet_size, InputKind::Frame)?;
-            if looks_like_hex_text(&bytes) {
+            if !explicit_link_type && looks_like_hex_text(&bytes) {
                 return Err(CliError::new(
                     Kind::Usage,
                     "stdin contains hexadecimal text; pass --hex - to dissect hex from stdin",
@@ -231,18 +231,14 @@ fn guard_default_ethernet_stdin(
     registry: &core::registry::Registry,
     decoded: &DecodedPacket,
 ) -> Result<(), CliError> {
-    let suspicious_ethernet = decoded.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "decode.trailing_padding"
-            || (diagnostic.layer == Some(0) && diagnostic.code == "decode.malformed_layer")
-    });
-    if !suspicious_ethernet {
+    if decoded.diagnostics.is_empty() {
         return Ok(());
     }
     if let Some(link_type) = detect_raw_ip_link_type(registry, decoded.frame.bytes()) {
         return Err(CliError::new(
             Kind::Usage,
             format!(
-                "stdin looks like raw {link_type} bytes, not an Ethernet frame; pass --link-type {link_type} or pipe PCAPNG with --output pcapng"
+                "stdin looks like raw {link_type} bytes, not an Ethernet frame; pass --link-type {link_type}, or build with --output pcapng and pipe it to `packetcraftr files read -`"
             ),
         ));
     }
@@ -400,17 +396,18 @@ mod tests {
         assert_eq!(error.classification.kind, Kind::Usage);
         assert!(error.message.contains("--link-type ipv4"));
 
-        let mut ipv4_malformed_eth = core::packet::Packet::default();
-        ipv4_malformed_eth.push(core::protocol::network::Ipv4 {
-            source: std::net::Ipv4Addr::new(1, 2, 3, 4),
-            ..Default::default()
-        });
-        ipv4_malformed_eth.push(core::protocol::network::Icmpv4::default());
-        let error =
-            guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ipv4_malformed_eth)))
-                .unwrap_err();
-        assert_eq!(error.classification.kind, Kind::Usage);
-        assert!(error.message.contains("--link-type ipv4"));
+        for source in [[1, 2, 3, 4], [8, 0, 0, 1], [129, 0, 0, 1], [192, 0, 2, 1]] {
+            let mut ipv4 = core::packet::Packet::default();
+            ipv4.push(core::protocol::network::Ipv4 {
+                source: source.into(),
+                ..Default::default()
+            });
+            ipv4.push(core::protocol::network::Icmpv4::default());
+            let error =
+                guard_default_ethernet_stdin(&registry, &decode_eth(build_raw(ipv4))).unwrap_err();
+            assert_eq!(error.classification.kind, Kind::Usage, "{source:?}");
+            assert!(error.message.contains("--link-type ipv4"), "{source:?}");
+        }
 
         let mut ipv6_default = core::packet::Packet::default();
         ipv6_default.push(core::protocol::network::Ipv6::default());

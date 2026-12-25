@@ -9,13 +9,11 @@ use super::pcapng::{
 };
 use super::wire::{
     PCAPNG_CUSTOM_BLOCK, PCAPNG_OPTION_COMMENT, PCAPNG_OPTION_CUSTOM_BINARY,
-    PCAPNG_OPTION_CUSTOM_UTF8, PCAPNG_OPTION_END, PCAPNG_OPTION_EPB_FLAGS, PCAPNG_OPTION_EPB_HASH,
-    PCAPNG_OPTION_IF_RXSPEED, PCAPNG_OPTION_IF_SPEED, PCAPNG_OPTION_IF_TSOFFSET,
-    PCAPNG_OPTION_IF_TSRESOL, PCAPNG_OPTION_IF_TXSPEED,
+    PCAPNG_OPTION_CUSTOM_UTF8, PCAPNG_OPTION_EPB_FLAGS, PCAPNG_OPTION_EPB_HASH,
 };
 use super::{
     Budget, CaptureHeader, DEFAULT_MAX_METADATA_BYTES_PER_FRAME, DEFAULT_MAX_OPTIONS_PER_BLOCK,
-    Endianness, Error, Format, Interface, Limits, MetadataBlockKind, PacketBlockKind, PcapNgOption,
+    Error, Format, Interface, Limits, MetadataBlockKind, PacketBlockKind, PcapNgOption,
     PcapNgOptions, Reader, RecordKind, Section, Writer,
 };
 use crate::{error::BoundaryError, frame::Frame};
@@ -29,27 +27,6 @@ pub struct MapReport {
     pub interfaces: usize,
     pub source_metadata_records: u64,
 }
-/// Output can be partial on failure; publish a temporary file on success.
-pub fn map_frames<R: Read, W: Write, F>(
-    reader: &mut Reader<R>,
-    output: &mut Writer<W>,
-    limits: Limits,
-    maximum_growth: usize,
-    map: F,
-) -> Result<MapReport, Error>
-where
-    F: FnMut(u64, &Frame) -> Result<Frame, BoundaryError>,
-{
-    map_records(
-        reader,
-        output,
-        limits,
-        maximum_growth,
-        Metadata::InterfaceOptions,
-        map,
-    )
-}
-
 /// Maps frames into a fresh capture while dropping optional source metadata.
 pub fn map_frames_without_metadata<R: Read, W: Write, F>(
     reader: &mut Reader<R>,
@@ -99,13 +76,12 @@ where
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Metadata {
     Preserve,
-    InterfaceOptions,
     Strip,
 }
 
 enum InterfaceEncoding {
     Copy(Bytes),
-    Encode(Vec<PcapNgOption>),
+    Encode,
 }
 
 struct InterfaceBlock {
@@ -121,8 +97,8 @@ impl InterfaceBlock {
         };
         match &self.encoding {
             InterfaceEncoding::Copy(raw) => output.copy_interface_block(description, raw),
-            InterfaceEncoding::Encode(options) => {
-                output.add_interface_description_with_options(description, options)
+            InterfaceEncoding::Encode => {
+                output.add_interface_description_with_options(description, &[])
             }
         }
     }
@@ -285,16 +261,8 @@ where
                                 validate_copyable_options(&options)?;
                                 (InterfaceEncoding::Copy(raw.clone()), raw.len())
                             }
-                            Metadata::InterfaceOptions => {
-                                let options =
-                                    interface_options(&options, endianness, output.endianness())?;
-                                (
-                                    InterfaceEncoding::Encode(options),
-                                    raw.len().saturating_add(4),
-                                )
-                            }
                             Metadata::Strip => (
-                                InterfaceEncoding::Encode(Vec::new()),
+                                InterfaceEncoding::Encode,
                                 interface_description_base_length(&description),
                             ),
                         };
@@ -454,45 +422,4 @@ fn grow_interface(mut interface: Interface, growth: usize) -> Result<Interface, 
                 })?;
     }
     Ok(interface)
-}
-
-fn interface_options(
-    options: &[PcapNgOption],
-    source: Endianness,
-    target: Endianness,
-) -> Result<Vec<PcapNgOption>, Error> {
-    options
-        .iter()
-        .filter(|option| {
-            !matches!(
-                option.code,
-                PCAPNG_OPTION_END | PCAPNG_OPTION_IF_TSRESOL | PCAPNG_OPTION_IF_TSOFFSET
-            )
-        })
-        .map(|option| rewrite_interface_option(option, source, target))
-        .collect()
-}
-
-fn rewrite_interface_option(
-    option: &PcapNgOption,
-    source: Endianness,
-    target: Endianness,
-) -> Result<PcapNgOption, Error> {
-    if source == target
-        || !matches!(
-            option.code,
-            PCAPNG_OPTION_IF_SPEED | PCAPNG_OPTION_IF_TXSPEED | PCAPNG_OPTION_IF_RXSPEED
-        )
-    {
-        return Ok(option.clone());
-    }
-    let value: [u8; 8] = option
-        .value
-        .as_ref()
-        .try_into()
-        .map_err(|_| Error::TransformMetadata("malformed interface speed"))?;
-    Ok(PcapNgOption {
-        code: option.code,
-        value: value.into_iter().rev().collect::<Vec<_>>().into(),
-    })
 }

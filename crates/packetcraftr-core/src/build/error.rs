@@ -20,7 +20,7 @@ pub enum Error {
         index: usize,
         protocol: crate::layer::Id,
     },
-    #[error("layer {protocol} at index {index} violates its reflective schema")]
+    #[error("layer {protocol} at index {index} failed protocol field validation")]
     InvalidLayer {
         index: usize,
         protocol: crate::layer::Id,
@@ -81,7 +81,7 @@ impl Classified for Error {
             Self::InvalidLayer { .. } => Classification::new(
                 crate::error::Code::PacketInvalidLayer,
                 Kind::Packet,
-                Some("supply every field the layer's reflective schema declares required"),
+                Some("supply every required field for this protocol layer"),
             ),
             Self::UnboundLayers { .. } => Classification::new(
                 crate::error::Code::PacketUnboundLayers,

@@ -213,6 +213,16 @@ impl<W: Write> ActiveChunk<W> {
         self.writer.get_ref().bytes
     }
 
+    fn should_rotate_for_metadata(&self, options: &SplitOptions, block_bytes: u64) -> bool {
+        let packet_boundary = options
+            .max_packets
+            .is_some_and(|limit| self.frames >= limit);
+        let byte_boundary = options
+            .max_bytes
+            .is_some_and(|limit| self.current_bytes().saturating_add(block_bytes) > limit);
+        self.frames > 0 && (packet_boundary || byte_boundary)
+    }
+
     fn finish<G>(mut self, finish_chunk: &mut G) -> Result<SplitChunk, Error>
     where
         G: FnMut(usize, W, &SplitChunk) -> Result<Option<u64>, BoundaryError>,
@@ -296,7 +306,13 @@ where
                         *current_section = section.clone();
                         interfaces.clear();
                     }
-                    if let Some(chunk) = active.as_mut() {
+                    if active.as_ref().is_some_and(|chunk| {
+                        chunk.should_rotate_for_metadata(&options, section.raw.len() as u64)
+                    }) {
+                        if let Some(chunk) = active.take() {
+                            report.chunks.push(chunk.finish(&mut finish_chunk)?);
+                        }
+                    } else if let Some(chunk) = active.as_mut() {
                         chunk.writer.start_section_with(Some(&section))?;
                     }
                 }
@@ -306,7 +322,13 @@ where
                     if let SourceLayout::PcapNg { interfaces, .. } = &mut layout {
                         interfaces.push((interface.clone(), record.raw.clone()));
                     }
-                    if let Some(chunk) = active.as_mut() {
+                    if active.as_ref().is_some_and(|chunk| {
+                        chunk.should_rotate_for_metadata(&options, record.raw.len() as u64)
+                    }) {
+                        if let Some(chunk) = active.take() {
+                            report.chunks.push(chunk.finish(&mut finish_chunk)?);
+                        }
+                    } else if let Some(chunk) = active.as_mut() {
                         chunk.writer.copy_interface_block(interface, &record.raw)?;
                     }
                 }

@@ -329,3 +329,123 @@ fn enforces_max_files_and_stream_limits_and_rejects_invalid_options() {
         Err(Error::SplitOption(_))
     ));
 }
+
+#[test]
+fn rotates_before_late_pcapng_interface_block_exceeds_byte_limit() {
+    let first_frame = frame_at(1000, &[0x11; 64], LinkType::ETHERNET, Some(0));
+    let small_second = frame_at(1010, &[0x22; 16], LinkType::RAW, Some(1));
+    let large_second = frame_at(1010, &[0x22; 64], LinkType::RAW, Some(1));
+
+    let build_input = |second: Option<&Frame>| {
+        let mut writer = Writer::pcapng_with_options(Vec::new(), PcapNgOptions::default()).unwrap();
+        writer
+            .add_interface_description_with_options(
+                Interface {
+                    link_type: LinkType::ETHERNET,
+                    snap_len: 65_535,
+                    timestamp_resolution: TimestampResolution::Decimal(6),
+                    timestamp_offset: 0,
+                },
+                &[],
+            )
+            .unwrap();
+        writer.write_frame(&first_frame).unwrap();
+        writer.flush().unwrap();
+        let bytes_before_late_idb = writer.get_ref().len() as u64;
+        writer
+            .add_interface_description_with_options(
+                Interface {
+                    link_type: LinkType::RAW,
+                    snap_len: 65_535,
+                    timestamp_resolution: TimestampResolution::Decimal(6),
+                    timestamp_offset: 0,
+                },
+                &[],
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let bytes_after_late_idb = writer.get_ref().len() as u64;
+        if let Some(frame) = second {
+            writer.write_frame(frame).unwrap();
+        }
+        writer.flush().unwrap();
+        (
+            writer.into_inner(),
+            bytes_before_late_idb,
+            bytes_after_late_idb,
+        )
+    };
+
+    let (trailing_idb_input, first_chunk_size, with_late_idb) = build_input(None);
+    assert!(with_late_idb > first_chunk_size);
+    let mut reader =
+        Reader::with_limits(Cursor::new(&trailing_idb_input), ReaderLimits::default()).unwrap();
+    let mut outputs = Vec::new();
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_bytes: Some(first_chunk_size),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+    assert_eq!(report.chunks.len(), 1);
+    assert_eq!(report.chunks[0].capture_bytes, first_chunk_size);
+    assert_eq!(outputs[0].len() as u64, first_chunk_size);
+
+    let (continued_input, _, _) = build_input(Some(&small_second));
+    let limit = with_late_idb - 1;
+    let mut reader =
+        Reader::with_limits(Cursor::new(&continued_input), ReaderLimits::default()).unwrap();
+    let mut outputs = Vec::new();
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_bytes: Some(limit),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+    assert_eq!(report.chunks.len(), 2);
+    assert!(
+        report
+            .chunks
+            .iter()
+            .all(|chunk| chunk.capture_bytes <= limit)
+    );
+    let (_, interfaces_0, frames_0) = read_all(&outputs[0]);
+    assert_eq!(interfaces_0.len(), 1);
+    assert_eq!(frames_0.len(), 1);
+    let (_, interfaces_1, frames_1) = read_all(&outputs[1]);
+    assert_eq!(interfaces_1.len(), 2);
+    assert_eq!(frames_1.len(), 1);
+    assert_eq!(frames_1[0].interface, Some(1));
+    assert_eq!(frames_1[0].link_type, LinkType::RAW);
+
+    let (oversized_input, _, _) = build_input(Some(&large_second));
+    let mut reader =
+        Reader::with_limits(Cursor::new(&oversized_input), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            max_bytes: Some(first_chunk_size),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::SplitFrameTooLarge { .. }));
+}

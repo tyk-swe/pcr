@@ -223,7 +223,6 @@ fn files_split_refuses_overwrite_and_invalid_options_and_enforces_limits() {
         .unwrap();
     assert!(!out.status.success());
 
-    // --max-frames budget enforced
     let out = cli()
         .args([
             "files",
@@ -234,11 +233,52 @@ fn files_split_refuses_overwrite_and_invalid_options_and_enforces_limits() {
             "--packets",
             "2",
             "--max-frames",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!dir.path().join("fresh.000001.pcap").exists());
+    assert!(!dir.path().join("fresh.000002.pcap").exists());
+
+    let conflict_base = dir.path().join("conflict.pcap");
+    let conflict_slot2 = dir.path().join("conflict.000002.pcap");
+    std::fs::write(&conflict_slot2, b"keep-slot2").unwrap();
+    let out = cli()
+        .args([
+            "files",
+            "split",
+            input.to_str().unwrap(),
+            "--write",
+            conflict_base.to_str().unwrap(),
+            "--packets",
             "2",
         ])
         .output()
         .unwrap();
     assert!(!out.status.success());
+    assert!(!dir.path().join("conflict.000001.pcap").exists());
+    assert_eq!(std::fs::read(&conflict_slot2).unwrap(), b"keep-slot2");
+
+    let retry = cli()
+        .args([
+            "files",
+            "split",
+            input.to_str().unwrap(),
+            "--write",
+            fresh.to_str().unwrap(),
+            "--packets",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        retry.status.success(),
+        "retry split failed: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(dir.path().join("fresh.000001.pcap").exists());
+    assert!(dir.path().join("fresh.000002.pcap").exists());
 }
 
 #[test]

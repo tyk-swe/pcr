@@ -118,7 +118,7 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         capture_limits,
     )?;
 
-    let mut chunk_paths = Vec::new();
+    let mut staged_chunks: Vec<((), StagedFile)> = Vec::new();
     let compression = args.compression.for_file();
     let report = capture_file::split(
         &mut reader,
@@ -139,7 +139,6 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
             let output = compression
                 .writer(BufWriter::with_capacity(64 * 1024, handle))
                 .map_err(CliError::into_boundary_error)?;
-            chunk_paths.push(path.display().to_string());
             Ok(StagedChunkWriter { staged, output })
         },
         |_slot, mut writer, _chunk| {
@@ -151,24 +150,38 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
                 .flush()
                 .map_err(|source| CliError::caused(Kind::Io, &source).into_boundary_error())?;
             drop(buffered);
-            writer
-                .staged
-                .sync()
-                .map_err(CliError::into_boundary_error)?;
             let encoded_bytes = writer
                 .staged
                 .as_file_mut()
                 .metadata()
                 .map(|meta| meta.len())
                 .ok();
-            writer
-                .staged
-                .persist()
-                .map_err(CliError::into_boundary_error)?;
+            staged_chunks.push(((), writer.staged));
             Ok(encoded_bytes)
         },
     )
     .map_err(CliError::classified)?;
+
+    let chunk_paths = crate::staged_output::publish_staged(
+        staged_chunks,
+        |(), published| published.destination().display().to_string(),
+        |error, published| {
+            let detail = if published.is_empty() {
+                "no split output was published".to_owned()
+            } else {
+                format!(
+                    "retained {} partially published split output(s): {}",
+                    published.len(),
+                    published.join(", "),
+                )
+            };
+            CliError::from_classification(
+                error.classification,
+                format!("{}; {detail}", error.message),
+                error.causes,
+            )
+        },
+    )?;
 
     let report = output::Report::from_split(report, chunk_paths);
     crate::commands::offline_analysis::complete_application(

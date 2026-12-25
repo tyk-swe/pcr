@@ -107,6 +107,76 @@ fn deduplicates_within_packet_window_and_evicts_strictly() {
 }
 
 #[test]
+fn packet_window_counts_dropped_duplicates_for_both_retention_and_eviction() {
+    let retained = vec![
+        frame_at(100, b"packet-A"),
+        frame_at(110, b"packet-B"),
+        frame_at(120, b"packet-A"),
+        frame_at(130, b"packet-A"),
+        frame_at(140, b"packet-C"),
+        frame_at(150, b"packet-A"),
+    ];
+    let input = write_pcap(&retained);
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let (out, report) = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions {
+            window_frames: Some(2),
+            ..Default::default()
+        },
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(report.frames_read, 6);
+    assert_eq!(report.frames_kept, 3);
+    assert_eq!(report.frames_removed, 3);
+    let kept_frames = read_frames(&out);
+    let kept_payloads: Vec<&[u8]> = kept_frames
+        .iter()
+        .map(|frame| frame.bytes().as_ref())
+        .collect();
+    assert_eq!(
+        kept_payloads,
+        vec![&b"packet-A"[..], &b"packet-B"[..], &b"packet-C"[..]]
+    );
+
+    let evicted = vec![
+        frame_at(100, b"packet-A"),
+        frame_at(110, b"packet-B"),
+        frame_at(120, b"packet-B"),
+        frame_at(130, b"packet-B"),
+        frame_at(140, b"packet-A"),
+    ];
+    let input = write_pcap(&evicted);
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let (out, report) = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions {
+            window_frames: Some(2),
+            ..Default::default()
+        },
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(report.frames_read, 5);
+    assert_eq!(report.frames_kept, 3);
+    assert_eq!(report.frames_removed, 2);
+    let kept_frames = read_frames(&out);
+    let kept_payloads: Vec<&[u8]> = kept_frames
+        .iter()
+        .map(|frame| frame.bytes().as_ref())
+        .collect();
+    assert_eq!(
+        kept_payloads,
+        vec![&b"packet-A"[..], &b"packet-B"[..], &b"packet-A"[..]]
+    );
+}
+
+#[test]
 fn deduplicates_by_time_window_and_rejects_regression() {
     let frames = vec![
         frame_at(1000, b"dup-payload"),

@@ -286,6 +286,9 @@ where
                         report.captured_bytes_removed = report
                             .captured_bytes_removed
                             .saturating_add(frame.captured_length() as u64);
+                        if options.window_frames.is_some() {
+                            window.insert(digest, timestamp)?;
+                        }
                         continue;
                     }
                     window.insert(digest, timestamp)?;

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use serde::Serialize;
 
+use super::pcapng::validate_metadata_options;
 use super::{
     Budget, CaptureHeader, Error, Interface, Limits, MetadataBlockKind, PacketBlockKind,
     PcapHeader, PcapNgOptions, PcapOptions, Reader, RecordKind, Section, Writer,
@@ -137,6 +138,7 @@ enum SourceLayout {
     PcapNg {
         section: Section,
         interfaces: Vec<(Interface, Bytes)>,
+        name_resolutions: Vec<Bytes>,
     },
 }
 
@@ -180,6 +182,7 @@ impl<W: Write> ActiveChunk<W> {
             SourceLayout::PcapNg {
                 section,
                 interfaces,
+                name_resolutions,
             } => {
                 let mut writer = Writer::pcapng_with_section(
                     counted,
@@ -193,6 +196,9 @@ impl<W: Write> ActiveChunk<W> {
                 )?;
                 for (description, raw) in interfaces {
                     writer.copy_interface_block(description.clone(), raw)?;
+                }
+                for raw in name_resolutions {
+                    writer.copy_metadata_block(raw)?;
                 }
                 writer
             }
@@ -287,6 +293,7 @@ where
         CaptureHeader::PcapNg(section) => SourceLayout::PcapNg {
             section: section.clone(),
             interfaces: Vec::new(),
+            name_resolutions: Vec::new(),
         },
     };
 
@@ -301,10 +308,12 @@ where
                     if let SourceLayout::PcapNg {
                         section: current_section,
                         interfaces,
+                        name_resolutions,
                     } = &mut layout
                     {
                         *current_section = section.clone();
                         interfaces.clear();
+                        name_resolutions.clear();
                     }
                     if active.as_ref().is_some_and(|chunk| {
                         chunk.should_rotate_for_metadata(&options, section.raw.len() as u64)
@@ -332,7 +341,35 @@ where
                         chunk.writer.copy_interface_block(interface, &record.raw)?;
                     }
                 }
-                _ => {}
+                MetadataBlockKind::NameResolution { .. } => {
+                    let SourceLayout::PcapNg {
+                        section,
+                        name_resolutions,
+                        ..
+                    } = &mut layout
+                    else {
+                        return Err(Error::TransformMetadata("unsupported PCAPNG block"));
+                    };
+                    validate_metadata_options(&record.raw, section.endianness, true)?;
+                    name_resolutions.push(record.raw.clone());
+                    if active.as_ref().is_some_and(|chunk| {
+                        chunk.should_rotate_for_metadata(&options, record.raw.len() as u64)
+                    }) {
+                        if let Some(chunk) = active.take() {
+                            report.chunks.push(chunk.finish(&mut finish_chunk)?);
+                        }
+                    } else if let Some(chunk) = active.as_mut() {
+                        chunk.writer.copy_metadata_block(&record.raw)?;
+                    }
+                }
+                MetadataBlockKind::InterfaceStatistics { .. } => {
+                    return Err(Error::TransformMetadata(
+                        "PCAPNG interface statistics cannot be preserved when splitting",
+                    ));
+                }
+                MetadataBlockKind::Custom { .. } | MetadataBlockKind::Unknown { .. } => {
+                    return Err(Error::TransformMetadata("unsupported PCAPNG block"));
+                }
             },
             RecordKind::Packet {
                 block,
@@ -376,10 +413,13 @@ where
                     SourceLayout::PcapNg {
                         section,
                         interfaces,
+                        name_resolutions,
                     } => {
                         let section_len = section.raw.len() as u64;
                         let idb_len: u64 = interfaces.iter().map(|(_, raw)| raw.len() as u64).sum();
-                        section_len.saturating_add(idb_len)
+                        let nrb_len: u64 =
+                            name_resolutions.iter().map(|raw| raw.len() as u64).sum();
+                        section_len.saturating_add(idb_len).saturating_add(nrb_len)
                     }
                 };
 

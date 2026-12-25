@@ -7,7 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::capture_file::{
-    DedupOptions, Error, Format, Limits, PcapNgOptions, Reader, ReaderLimits, Writer, dedup,
+    DedupOptions, Error, Format, Interface, Limits, MetadataBlockKind, PcapNgOptions, Reader,
+    ReaderLimits, RecordKind, TimestampResolution, Writer, dedup,
 };
 use crate::frame::{Frame, LinkType};
 
@@ -330,4 +331,124 @@ fn predicate_limits_dedup_scope_and_enforces_window_and_stream_bounds() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::FrameLimitExceeded { limit: 2, .. }));
+}
+
+fn nrb_block_le() -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(&4u32.to_le_bytes());
+    block.extend_from_slice(&32u32.to_le_bytes());
+    block.extend_from_slice(&1u16.to_le_bytes());
+    block.extend_from_slice(&12u16.to_le_bytes());
+    block.extend_from_slice(&[192, 0, 2, 1]);
+    block.extend_from_slice(b"host.ex\0");
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.extend_from_slice(&32u32.to_le_bytes());
+    block
+}
+
+fn non_copyable_custom_block_le() -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(&0x4000_0badu32.to_le_bytes());
+    block.extend_from_slice(&16u32.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(&16u32.to_le_bytes());
+    block
+}
+
+#[test]
+fn truncated_frames_with_different_original_lengths_are_retained() {
+    let mut short_wire = vec![0xAB; 64];
+    short_wire[..16].copy_from_slice(b"0123456789abcdef");
+    let mut long_wire = vec![0xCD; 128];
+    long_wire[..16].copy_from_slice(b"0123456789abcdef");
+
+    let first = frame_at(100, &short_wire).truncated(16);
+    let second = frame_at(110, &long_wire).truncated(16);
+    let duplicate_of_first = frame_at(120, &short_wire).truncated(16);
+    assert_eq!(first.bytes(), second.bytes());
+    assert_eq!(first.original_length(), 64);
+    assert_eq!(second.original_length(), 128);
+
+    let input = write_pcap(&[first, second, duplicate_of_first]);
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let (out, report) = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+
+    assert_eq!(report.frames_read, 3);
+    assert_eq!(report.frames_kept, 2);
+    assert_eq!(report.frames_removed, 1);
+    let kept = read_frames(&out);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].original_length(), 64);
+    assert_eq!(kept[1].original_length(), 128);
+}
+
+#[test]
+fn preserves_name_resolution_and_rejects_non_copyable_custom_blocks() {
+    let mut base = Vec::new();
+    let mut writer = Writer::pcapng_with_options(&mut base, PcapNgOptions::default()).unwrap();
+    writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(6),
+                timestamp_offset: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    let mut first = frame_at(100, b"packet-A");
+    first.interface = Some(0);
+    let mut dup = frame_at(110, b"packet-A");
+    dup.interface = Some(0);
+    writer.write_frame(&first).unwrap();
+    writer.write_frame(&dup).unwrap();
+    writer.flush().unwrap();
+
+    let mut with_nrb = base.clone();
+    with_nrb.extend_from_slice(&nrb_block_le());
+    let mut reader = Reader::with_limits(Cursor::new(&with_nrb), ReaderLimits::default()).unwrap();
+    let (out, report) = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(report.frames_kept, 1);
+    assert_eq!(report.frames_removed, 1);
+    let mut out_reader = Reader::with_limits(Cursor::new(&out), ReaderLimits::default()).unwrap();
+    let mut nrb_count = 0usize;
+    while let Some(record) = out_reader.next_record().unwrap() {
+        if matches!(
+            record.kind,
+            RecordKind::Metadata(MetadataBlockKind::NameResolution { .. })
+        ) {
+            nrb_count += 1;
+        }
+    }
+    assert_eq!(nrb_count, 1);
+
+    let mut with_custom = base;
+    with_custom.extend_from_slice(&non_copyable_custom_block_le());
+    let mut reader =
+        Reader::with_limits(Cursor::new(&with_custom), ReaderLimits::default()).unwrap();
+    let err = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::TransformMetadata(_)));
 }

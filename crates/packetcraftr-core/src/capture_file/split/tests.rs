@@ -7,8 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::capture_file::{
-    Error, Format, Interface, Limits, PcapNgOption, PcapNgOptions, Reader, ReaderLimits,
-    SplitOptions, TimestampResolution, Writer, split,
+    Error, Format, Interface, Limits, MetadataBlockKind, PcapNgOption, PcapNgOptions, Reader,
+    ReaderLimits, RecordKind, SplitOptions, TimestampResolution, Writer, split,
 };
 use crate::frame::{Frame, LinkType};
 
@@ -448,4 +448,127 @@ fn rotates_before_late_pcapng_interface_block_exceeds_byte_limit() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::SplitFrameTooLarge { .. }));
+}
+
+fn nrb_block_le() -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(&4u32.to_le_bytes());
+    block.extend_from_slice(&32u32.to_le_bytes());
+    block.extend_from_slice(&1u16.to_le_bytes());
+    block.extend_from_slice(&12u16.to_le_bytes());
+    block.extend_from_slice(&[192, 0, 2, 1]);
+    block.extend_from_slice(b"host.ex\0");
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.extend_from_slice(&32u32.to_le_bytes());
+    block
+}
+
+fn isb_block_le() -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(&5u32.to_le_bytes());
+    block.extend_from_slice(&24u32.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(&24u32.to_le_bytes());
+    block
+}
+
+#[test]
+fn preserves_name_resolution_across_chunks_and_rejects_unsupported_metadata() {
+    let mut header = Vec::new();
+    let mut writer = Writer::pcapng_with_options(&mut header, PcapNgOptions::default()).unwrap();
+    writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(6),
+                timestamp_offset: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    writer.flush().unwrap();
+
+    let mut packet_writer =
+        Writer::pcapng_with_options(Vec::new(), PcapNgOptions::default()).unwrap();
+    packet_writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(6),
+                timestamp_offset: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    packet_writer.flush().unwrap();
+    let packets_offset = packet_writer.get_ref().len();
+    for i in 0..2 {
+        packet_writer
+            .write_frame(&frame_at(
+                1000 + i * 10,
+                &[i as u8; 32],
+                LinkType::ETHERNET,
+                Some(0),
+            ))
+            .unwrap();
+    }
+    packet_writer.flush().unwrap();
+    let packet_stream = packet_writer.into_inner();
+
+    let mut with_nrb = header.clone();
+    with_nrb.extend_from_slice(&nrb_block_le());
+    with_nrb.extend_from_slice(&packet_stream[packets_offset..]);
+
+    let mut reader = Reader::with_limits(Cursor::new(&with_nrb), ReaderLimits::default()).unwrap();
+    let mut outputs = Vec::new();
+    let report = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(1),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, buf, _chunk| {
+            let len = buf.len() as u64;
+            outputs.push(buf);
+            Ok(Some(len))
+        },
+    )
+    .unwrap();
+    assert_eq!(report.chunks.len(), 2);
+    for chunk in &outputs {
+        let mut out_reader =
+            Reader::with_limits(Cursor::new(chunk), ReaderLimits::default()).unwrap();
+        let mut nrb_count = 0usize;
+        let mut frame_count = 0usize;
+        while let Some(record) = out_reader.next_record().unwrap() {
+            match record.kind {
+                RecordKind::Metadata(MetadataBlockKind::NameResolution { .. }) => nrb_count += 1,
+                RecordKind::Packet { .. } => frame_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(nrb_count, 1);
+        assert_eq!(frame_count, 1);
+    }
+
+    let mut with_isb = packet_stream;
+    with_isb.extend_from_slice(&isb_block_le());
+    let mut reader = Reader::with_limits(Cursor::new(&with_isb), ReaderLimits::default()).unwrap();
+    let err = split(
+        &mut reader,
+        SplitOptions {
+            max_packets: Some(1),
+            ..Default::default()
+        },
+        |_slot| Ok(Vec::new()),
+        |_slot, _buf, _chunk| Ok(None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::TransformMetadata(_)));
 }

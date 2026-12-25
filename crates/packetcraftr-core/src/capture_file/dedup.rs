@@ -11,9 +11,11 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::pcapng::validate_metadata_options;
+use super::wire::PCAPNG_CUSTOM_BLOCK;
 use super::{
-    Budget, CaptureHeader, Error, Limits, MetadataBlockKind, PacketBlockKind, PcapNgOptions,
-    Reader, RecordKind, Writer,
+    Budget, CaptureHeader, Endianness, Error, Limits, MetadataBlockKind, PacketBlockKind,
+    PcapNgOptions, Reader, RecordKind, Writer,
 };
 use crate::error::BoundaryError;
 use crate::frame::Frame;
@@ -183,6 +185,7 @@ fn frame_digest(frame: &Frame, ignore_leading: usize, ignore_trailing: usize) ->
     let end = bytes.len().saturating_sub(ignore_trailing).max(start);
     let mut hasher = Sha256::new();
     hasher.update(frame.link_type.0.to_be_bytes());
+    hasher.update(frame.original_length().to_be_bytes());
     hasher.update(&bytes[start..end]);
     hasher.finalize().into()
 }
@@ -208,9 +211,9 @@ where
     let mut budget = Budget::new(options.stream_limits)?;
     reader.refuse_declared_fcs()?;
 
-    let section = match reader.header() {
-        CaptureHeader::PcapNg(section) => Some(section),
-        CaptureHeader::Pcap(_) => None,
+    let (section, mut endianness) = match reader.header() {
+        CaptureHeader::PcapNg(section) => (Some(section), section.endianness),
+        CaptureHeader::Pcap(_) => (None, Endianness::Little),
     };
     let mut output = Writer::pcapng_with_section(destination, pcapng_options, section)?;
     let mut report = DedupReport::default();
@@ -231,6 +234,7 @@ where
                 report.source_metadata_records += 1;
                 match block {
                     MetadataBlockKind::Section(header) => {
+                        endianness = header.endianness;
                         output.start_section_with(Some(&header))?;
                     }
                     MetadataBlockKind::InterfaceDescription { interface, .. } => {
@@ -238,7 +242,26 @@ where
                         output.copy_interface_block(interface, &record.raw)?;
                         report.interfaces += 1;
                     }
-                    _ => {}
+                    MetadataBlockKind::NameResolution { .. } => {
+                        validate_metadata_options(&record.raw, endianness, true)?;
+                        output.copy_metadata_block(&record.raw)?;
+                    }
+                    MetadataBlockKind::InterfaceStatistics { .. } => {
+                        validate_metadata_options(&record.raw, endianness, false)?;
+                        output.copy_metadata_block(&record.raw)?;
+                    }
+                    MetadataBlockKind::Custom {
+                        block_type: PCAPNG_CUSTOM_BLOCK,
+                        ..
+                    } => {
+                        if record.raw.len() < 16 {
+                            return Err(Error::TransformMetadata("malformed PCAPNG custom block"));
+                        }
+                        output.copy_metadata_block(&record.raw)?;
+                    }
+                    MetadataBlockKind::Custom { .. } | MetadataBlockKind::Unknown { .. } => {
+                        return Err(Error::TransformMetadata("unsupported PCAPNG block"));
+                    }
                 }
             }
             RecordKind::Packet {

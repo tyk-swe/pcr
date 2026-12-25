@@ -3,7 +3,9 @@
 
 pub(in crate::commands) mod arguments;
 pub(in crate::commands) mod output;
+mod staging;
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,9 +17,9 @@ use packetcraftr_core::{
 };
 
 use self::arguments::Args;
+use self::staging::SplitStaging;
 use crate::errors::CliError;
 use crate::output::contract::{Command, PublishedType};
-use crate::staged_output::{OutputDirectory, StagedFile};
 use crate::terminal::{write_stdout_line, write_summary_line};
 
 impl crate::commands::Spec for Args {
@@ -52,7 +54,7 @@ impl crate::commands::Spec for Args {
 }
 
 struct StagedChunkWriter {
-    staged: StagedFile,
+    name: OsString,
     output: compression::Output<BufWriter<File>>,
 }
 
@@ -110,7 +112,7 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
             format!("output destination {} already exists", first_path.display()),
         ));
     }
-    let directory = OutputDirectory::open(parent_dir(&args.write))?;
+    let staging = std::cell::RefCell::new(SplitStaging::open(parent_dir(&args.write))?);
     let mut reader = crate::input::open_capture(
         &invocation.control,
         &invocation.output,
@@ -118,70 +120,46 @@ pub(crate) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         capture_limits,
     )?;
 
-    let mut staged_chunks: Vec<((), StagedFile)> = Vec::new();
     let compression = args.compression.for_file();
     let report = capture_file::split(
         &mut reader,
         options,
         |slot| {
             let path = slot_path(&args.write, slot).map_err(CliError::into_boundary_error)?;
-            let name = path.file_name().ok_or_else(|| {
-                CliError::new(Kind::Usage, "split output requires a file name")
-                    .into_boundary_error()
-            })?;
-            let mut staged = directory
-                .stage(invocation, name)
+            let name = path
+                .file_name()
+                .ok_or_else(|| {
+                    CliError::new(Kind::Usage, "split output requires a file name")
+                        .into_boundary_error()
+                })?
+                .to_os_string();
+            let file = staging
+                .borrow_mut()
+                .stage_chunk(&name)
                 .map_err(CliError::into_boundary_error)?;
-            let handle = staged
-                .as_file_mut()
-                .try_clone()
-                .map_err(|source| CliError::caused(Kind::Io, &source).into_boundary_error())?;
             let output = compression
-                .writer(BufWriter::with_capacity(64 * 1024, handle))
+                .writer(BufWriter::with_capacity(64 * 1024, file))
                 .map_err(CliError::into_boundary_error)?;
-            Ok(StagedChunkWriter { staged, output })
+            Ok(StagedChunkWriter { name, output })
         },
-        |_slot, mut writer, _chunk| {
-            let mut buffered = writer
+        |_slot, writer, _chunk| {
+            let buffered = writer
                 .output
                 .finish()
                 .map_err(|error| CliError::classified(error).into_boundary_error())?;
-            buffered
-                .flush()
-                .map_err(|source| CliError::caused(Kind::Io, &source).into_boundary_error())?;
-            drop(buffered);
-            let encoded_bytes = writer
-                .staged
-                .as_file_mut()
-                .metadata()
-                .map(|meta| meta.len())
-                .ok();
-            staged_chunks.push(((), writer.staged));
-            Ok(encoded_bytes)
+            let file = buffered.into_inner().map_err(|error| {
+                CliError::caused(Kind::Io, &error.into_error()).into_boundary_error()
+            })?;
+            let encoded_bytes = staging
+                .borrow_mut()
+                .finish_chunk(writer.name, file)
+                .map_err(CliError::into_boundary_error)?;
+            Ok(Some(encoded_bytes))
         },
     )
     .map_err(CliError::classified)?;
 
-    let chunk_paths = crate::staged_output::publish_staged(
-        staged_chunks,
-        |(), published| published.destination().display().to_string(),
-        |error, published| {
-            let detail = if published.is_empty() {
-                "no split output was published".to_owned()
-            } else {
-                format!(
-                    "retained {} partially published split output(s): {}",
-                    published.len(),
-                    published.join(", "),
-                )
-            };
-            CliError::from_classification(
-                error.classification,
-                format!("{}; {detail}", error.message),
-                error.causes,
-            )
-        },
-    )?;
+    let chunk_paths = staging.into_inner().publish()?;
 
     let report = output::Report::from_split(report, chunk_paths);
     crate::commands::offline_analysis::complete_application(

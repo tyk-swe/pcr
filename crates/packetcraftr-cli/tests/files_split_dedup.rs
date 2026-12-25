@@ -240,6 +240,17 @@ fn files_split_refuses_overwrite_and_invalid_options_and_enforces_limits() {
     assert!(!out.status.success());
     assert!(!dir.path().join("fresh.000001.pcap").exists());
     assert!(!dir.path().join("fresh.000002.pcap").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".packetcraftr-split-")
+        })
+        .collect();
+    assert!(leftovers.is_empty());
 
     let conflict_base = dir.path().join("conflict.pcap");
     let conflict_slot2 = dir.path().join("conflict.000002.pcap");
@@ -384,4 +395,59 @@ fn files_dedup_removes_duplicates_supports_ignore_bytes_and_refuses_overwrite() 
     assert_eq!(doc["event"], "complete");
     assert_eq!(doc["result"]["frames_kept"], 4);
     assert_eq!(doc["result"]["frames_removed"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn files_split_closes_completed_chunks_under_low_fd_limit() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("many.pcap");
+    let frames: Vec<Frame> = (0..100)
+        .map(|i| frame_at(1000 + i * 10, &[i as u8; 24], LinkType::ETHERNET, None))
+        .collect();
+    write_pcap(&input, &frames);
+
+    let out_dir = dir.path().join("chunks");
+    std::fs::create_dir(&out_dir).unwrap();
+    let base = out_dir.join("part.pcap");
+
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -n 64 && exec "$@""#,
+            "--",
+            env!("CARGO_BIN_EXE_packetcraftr"),
+            "--output",
+            "json",
+            "files",
+            "split",
+            input.to_str().unwrap(),
+            "--write",
+            base.to_str().unwrap(),
+            "--packets",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "split under low fd limit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["result"]["files"].as_array().unwrap().len(), 100);
+    assert!(out_dir.join("part.000001.pcap").exists());
+    assert!(out_dir.join("part.000100.pcap").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".packetcraftr-split-")
+        })
+        .collect();
+    assert!(leftovers.is_empty());
 }

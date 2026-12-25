@@ -232,3 +232,23 @@ fn blocking_fifo_reads_complete_data() {
     });
     assert_eq!(bytes, b"from fifo");
 }
+
+#[test]
+fn regular_file_len_reports_only_regular_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let file_path = directory.path().join("sample.bin");
+    std::fs::write(&file_path, b"hello").unwrap();
+
+    let control = test_control(None, Cancellation::default());
+    let file_source = open(&control, &file_path).unwrap();
+    assert!(file_source.is_regular_file());
+    assert_eq!(file_source.regular_file_len(), Some(5));
+
+    let dir_source = Source::File(File::open(directory.path()).unwrap());
+    assert!(!dir_source.is_regular_file());
+    assert_eq!(dir_source.regular_file_len(), None);
+
+    let (pipe_source, _writer) = polled_pipe(&control);
+    assert!(!pipe_source.is_regular_file());
+    assert_eq!(pipe_source.regular_file_len(), None);
+}

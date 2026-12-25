@@ -13,7 +13,10 @@ use super::error::Error;
 use super::format::{Endianness, Format};
 use super::header::{CaptureHeader, Interface, PcapNgOption, Section};
 use super::limits::{ReaderLimits, TruncationPolicy};
-use super::pcapng::{PcapNgState, read_next_pcapng_record, read_section_header_after_type};
+use super::pcapng::{
+    PcapNgState, read_next_initial_pcapng_metadata_record, read_next_pcapng_record,
+    read_section_header_after_type,
+};
 use super::record::{CaptureRecord, MetadataBlockKind, RecordKind};
 use super::wire::{PCAPNG_SECTION_HEADER, Subnanosecond, read_exact_or_eof};
 
@@ -289,13 +292,73 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    pub(super) fn declares_fcs(&self) -> bool {
+    pub fn declares_fcs(&self) -> bool {
         self.declares_fcs
+    }
+
+    /// Reads initial PCAPNG metadata blocks before the first packet block or next section,
+    /// without consuming packet payloads. Marks the reader finished once a packet block,
+    /// subsequent section, or EOF is reached. Classic PCAP returns `Ok(None)` immediately.
+    pub fn next_initial_metadata_record(&mut self) -> Result<Option<CaptureRecord>, Error> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.check_interrupted()?;
+        let result = match &mut self.state {
+            ReaderState::Pcap(_) => Ok(None),
+            ReaderState::PcapNg(state) => read_next_initial_pcapng_metadata_record(
+                &mut self.inner,
+                state,
+                &mut self.interfaces,
+                &self.limits,
+            ),
+        }
+        .map_err(|error| {
+            self.check_interrupted()
+                .err()
+                .map_or(error, RecordError::Other)
+        });
+        self.check_interrupted()?;
+        match result {
+            Ok(Some(record)) => {
+                self.declares_fcs |= record.packet_declares_fcs
+                    || matches!(
+                        &record.kind,
+                        RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { options, .. })
+                            if options.iter().any(PcapNgOption::declares_fcs)
+                    );
+                Ok(Some(record))
+            }
+            Ok(None) => {
+                self.finished = true;
+                Ok(None)
+            }
+            Err(error) if self.limits.truncation == TruncationPolicy::RecoverTail => {
+                self.finished = true;
+                match error.into_truncation_notice() {
+                    Ok(notice) => {
+                        self.truncation_notice = Some(notice);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => {
+                self.finished = true;
+                Err(error.into_error())
+            }
+        }
     }
 
     /// Returns a source record, rejecting timestamps that cannot be represented exactly.
     pub fn next_record(&mut self) -> Result<Option<CaptureRecord>, Error> {
-        self.next_record_with(super::pcapng::PacketRead::Record)
+        self.next_record_with(super::pcapng::PacketRead::Record(Subnanosecond::Reject))
+    }
+
+    /// Returns a source record, flooring sub-nanosecond PCAPNG timestamps to whole nanoseconds
+    /// before converting to the platform's `SystemTime` precision.
+    pub fn next_record_flooring(&mut self) -> Result<Option<CaptureRecord>, Error> {
+        self.next_record_with(super::pcapng::PacketRead::Record(Subnanosecond::Floor))
     }
 
     fn next_record_with(

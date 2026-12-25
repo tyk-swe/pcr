@@ -166,7 +166,8 @@
             "inventory",
             "http3",
             "split",
-            "dedup"
+            "dedup",
+            "info"
           ]
         },
         "mode": {

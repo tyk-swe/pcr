@@ -1,7 +1,9 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub(super) use decode::{PcapNgState, read_next_pcapng_record};
+pub(super) use decode::{
+    PcapNgState, read_next_initial_pcapng_metadata_record, read_next_pcapng_record,
+};
 pub(super) use encode::{
     interface_description_base_length, next_interface_id, select_interface, validate_new_interface,
     write_enhanced_packet, write_interface_description, write_mapped_interface,

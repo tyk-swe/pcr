@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::format::Format;
 use super::header::{Interface, PcapNgOption, Section};
+pub use super::wire::SourceTimestamp;
 
 /// Packet-block representation retained by one [`CaptureRecord`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ pub enum RecordKind {
 pub struct CaptureRecord {
     pub kind: RecordKind,
     pub frame: Option<crate::frame::Frame>,
+    pub(super) timestamp: Option<SourceTimestamp>,
     pub(super) packet_declares_fcs: bool,
     pub(super) format: Format,
     pub(super) raw: Bytes,
@@ -78,5 +80,10 @@ impl CaptureRecord {
 
     pub fn raw_bytes(&self) -> &[u8] {
         &self.raw
+    }
+
+    /// Exact source packet timestamp at the interface's native tick resolution, if timestamped.
+    pub fn source_timestamp(&self) -> Option<SourceTimestamp> {
+        self.timestamp
     }
 }

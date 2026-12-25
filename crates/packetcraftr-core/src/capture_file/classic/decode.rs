@@ -14,8 +14,8 @@ use crate::capture_file::header::{Interface, PcapHeader};
 use crate::capture_file::reader::RecordError;
 use crate::capture_file::record::{CaptureRecord, PacketBlockKind, RecordKind};
 use crate::capture_file::wire::{
-    PCAP_GLOBAL_HEADER_LEN, PCAP_RECORD_HEADER_LEN, decode_u16, decode_u32, read_exact_append,
-    read_exact_counted, read_exact_or_eof, validate_declared_lengths,
+    PCAP_GLOBAL_HEADER_LEN, PCAP_RECORD_HEADER_LEN, SourceTimestamp, decode_u16, decode_u32,
+    read_exact_append, read_exact_counted, read_exact_or_eof, validate_declared_lengths,
 };
 
 use super::encode;
@@ -198,6 +198,10 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
             options: Vec::new(),
         },
         frame: Some(frame),
+        timestamp: Some(SourceTimestamp::from_unix_nanos(
+            i128::from(seconds),
+            nanoseconds,
+        )),
         packet_declares_fcs: false,
         format: Format::Pcap,
         raw,

@@ -12,7 +12,7 @@ use crate::capture_file::{
     pcapng::packet::PacketRead,
     reader::RecordError,
     record::{CaptureRecord, MetadataBlockKind, RecordKind},
-    wire::PCAPNG_SECTION_HEADER,
+    wire::{PCAPNG_SECTION_HEADER, Subnanosecond},
 };
 
 mod framing;
@@ -143,6 +143,7 @@ fn read_section_record<R: Read>(
             raw: header.raw.clone(),
         })),
         frame: None,
+        timestamp: None,
         packet_declares_fcs: false,
         format: Format::PcapNg,
         raw: header.raw,
@@ -183,5 +184,45 @@ pub(in crate::capture_file) fn read_next_pcapng_record<R: Read>(
         all_interfaces,
         limits,
         read,
+    )?))
+}
+
+pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>(
+    reader: &mut R,
+    state: &mut PcapNgState,
+    all_interfaces: &mut Vec<Interface>,
+    limits: &ReaderLimits,
+) -> Result<Option<CaptureRecord>, RecordError> {
+    let remaining_in_section = state.remaining_in_section;
+    if let Some(remaining) = remaining_in_section
+        && remaining != 0
+        && remaining < 12
+    {
+        return Err(Error::SectionRemainderTooSmall { remaining }.into());
+    }
+    let Some(raw_header) = read_pcapng_block_header(reader).map_err(RecordError::from_io_read)?
+    else {
+        if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
+            return Err(RecordError::SectionEndedEarly { remaining });
+        }
+        return Ok(None);
+    };
+    if raw_header[..4] == PCAPNG_SECTION_HEADER {
+        if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
+            return Err(Error::SectionHeaderBeforeBoundary { remaining }.into());
+        }
+        return Ok(None);
+    }
+    let (block_type, _) = framing::validate_header(raw_header, state, limits)?;
+    if framing::packet_block_kind(block_type).is_some() {
+        return Ok(None);
+    }
+    let block = framing::read(reader, raw_header, state, limits)?;
+    Ok(Some(record::decode(
+        block,
+        state,
+        all_interfaces,
+        limits,
+        PacketRead::Record(Subnanosecond::Reject),
     )?))
 }

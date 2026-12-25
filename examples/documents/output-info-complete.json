@@ -1,0 +1,16 @@
+{
+  "schema": "packetcraftr.output/v23",
+  "payload_schema": "packetcraftr.output.info/v1",
+  "command": "info",
+  "mode": "stream",
+  "seq": 1,
+  "event": "complete",
+  "status": "success",
+  "result": {
+    "mode": "full",
+    "files_total": 1,
+    "files_succeeded": 1,
+    "files_failed": 0
+  },
+  "diagnostics": []
+}

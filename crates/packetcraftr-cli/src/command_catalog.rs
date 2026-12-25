@@ -25,6 +25,9 @@ macro_rules! command_catalog {
             /// Stream frames from a classic PCAP or PCAPNG file.
             #[command(after_long_help = files::read::arguments::AFTER_LONG_HELP)]
             Read(files::read::arguments::Args) = "read" [Text, Json, Csv, Ndjson, Hex, Pcap, PcapNg] => ("files", "read"),
+            /// Inspect capture file metadata without protocol dissection.
+            #[command(after_long_help = files::info::arguments::AFTER_LONG_HELP)]
+            Info(files::info::arguments::Args) = "info" [Text, Json, Ndjson, Csv] => ("files", "info"),
             /// Merge time-ordered captures into scoped PCAPNG.
             #[command(after_long_help = files::merge::arguments::AFTER_LONG_HELP)]
             Merge(files::merge::arguments::Args) = "merge" [Text, Json, Ndjson] => ("files", "merge"),

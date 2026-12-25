@@ -7748,3 +7748,1148 @@ fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent()
         String::from_utf8_lossy(&read_csv_out.stderr)
     );
 }
+
+fn build_pcapng_option(code: u16, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(value);
+    let pad = (4 - (value.len() % 4)) % 4;
+    out.extend(std::iter::repeat_n(0_u8, pad));
+    out
+}
+
+fn build_pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
+    let total_len = u32::try_from(12 + body.len()).unwrap();
+    let mut block = Vec::with_capacity(total_len as usize);
+    block.extend_from_slice(&block_type.to_le_bytes());
+    block.extend_from_slice(&total_len.to_le_bytes());
+    block.extend_from_slice(body);
+    block.extend_from_slice(&total_len.to_le_bytes());
+    block
+}
+
+fn build_rich_pcapng() -> Vec<u8> {
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb_body.extend_from_slice(&build_pcapng_option(1, b"section note, with \"quotes\""));
+    shb_body.extend_from_slice(&build_pcapng_option(1, b"non-utf8 \xff comment"));
+    shb_body.extend_from_slice(&build_pcapng_option(2, b"test-hw"));
+    shb_body.extend_from_slice(&build_pcapng_option(3, b"test-os"));
+    shb_body.extend_from_slice(&build_pcapng_option(4, b"packetcraftr-test"));
+    shb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes()); // Ethernet
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    idb_body.extend_from_slice(&build_pcapng_option(2, b"eth0"));
+    idb_body.extend_from_slice(&build_pcapng_option(3, b"primary link"));
+    idb_body.extend_from_slice(&build_pcapng_option(13, &[32])); // if_fcslen = 32 bits
+    idb_body.extend_from_slice(&build_pcapng_option(1, b"iface comment"));
+    idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let make_epb = |ts_us: u64, payload: &[u8], orig_len: u32| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes()); // interface 0
+        body.extend_from_slice(&((ts_us >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&(ts_us as u32).to_le_bytes());
+        body.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&orig_len.to_le_bytes());
+        body.extend_from_slice(payload);
+        let pad = (4 - (payload.len() % 4)) % 4;
+        body.extend(std::iter::repeat_n(0_u8, pad));
+        build_pcapng_block(0x0000_0006, &body)
+    };
+
+    let mut capture = Vec::new();
+    capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    // Intentionally out-of-order second timestamp (2s then 1s) to test strict_time_order=false.
+    capture.extend_from_slice(&make_epb(2_000_000, &[0x11; 20], 64));
+    capture.extend_from_slice(&make_epb(1_000_000, &[0x22; 40], 80));
+    capture
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn files_info_reports_pcap_pcapng_gzip_zstd_options_and_no_hash() {
+    use packetcraftr_core::capture_file::compression::{Format as CompressionFormat, Output};
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pcap_src = capture_path("dns-response.pcap");
+    let pcap_bytes = std::fs::read(&pcap_src).unwrap();
+
+    let rich_bytes = build_rich_pcapng();
+    let rich_path = dir.path().join("rich.pcapng");
+    std::fs::write(&rich_path, &rich_bytes).unwrap();
+
+    let gz_path = dir.path().join("rich.pcapng.gz");
+    {
+        let mut gz = Output::new(Vec::new(), CompressionFormat::Gzip).unwrap();
+        gz.write_all(&rich_bytes).unwrap();
+        let compressed = gz.finish().unwrap();
+        std::fs::write(&gz_path, &compressed).unwrap();
+    }
+    let gz_bytes = std::fs::read(&gz_path).unwrap();
+
+    let zst_path = dir.path().join("rich.pcapng.zst");
+    {
+        let mut zst = Output::new(Vec::new(), CompressionFormat::Zstd).unwrap();
+        zst.write_all(&rich_bytes).unwrap();
+        let compressed = zst.finish().unwrap();
+        std::fs::write(&zst_path, &compressed).unwrap();
+    }
+    let zst_bytes = std::fs::read(&zst_path).unwrap();
+
+    let args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        pcap_src.to_str().unwrap(),
+        rich_path.to_str().unwrap(),
+        gz_path.to_str().unwrap(),
+        zst_path.to_str().unwrap(),
+    ];
+    let text = assert_success(&run(&args), &args);
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["command"], "info");
+    assert_eq!(doc["payload_schema"], "packetcraftr.output.info/v1");
+    assert_eq!(doc["result"]["mode"], "full");
+    assert_eq!(doc["result"]["summary"]["files_total"], 4);
+    assert_eq!(doc["result"]["summary"]["files_succeeded"], 4);
+    assert_eq!(doc["result"]["summary"]["files_failed"], 0);
+
+    let files = doc["result"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 4);
+
+    assert_eq!(files[0]["format"], "pcap");
+    assert_eq!(files[0]["endianness"], "little");
+    assert_eq!(files[0]["compression"], "none");
+    assert_eq!(files[0]["file_size"], pcap_bytes.len() as u64);
+    assert_eq!(files[0]["sha256"], sha256_hex(&pcap_bytes));
+    assert_eq!(files[0]["packets"], 1);
+    assert_eq!(files[0]["strict_time_order"], true);
+
+    assert_eq!(files[1]["format"], "pcapng");
+    assert_eq!(files[1]["compression"], "none");
+    assert_eq!(files[1]["file_size"], rich_bytes.len() as u64);
+    assert_eq!(files[1]["sha256"], sha256_hex(&rich_bytes));
+    assert_eq!(files[1]["packets"], 2);
+    assert_eq!(files[1]["captured_bytes"], 60);
+    assert_eq!(files[1]["original_bytes"], 144);
+    assert_eq!(files[1]["duration"]["secs"], 1);
+    assert_eq!(files[1]["strict_time_order"], false);
+    assert_eq!(files[1]["declares_fcs"], true);
+    assert_eq!(files[1]["sections"][0]["hardware"], "test-hw");
+    assert_eq!(files[1]["sections"][0]["os"], "test-os");
+    assert_eq!(
+        files[1]["sections"][0]["user_application"],
+        "packetcraftr-test"
+    );
+    assert_eq!(
+        files[1]["sections"][0]["comments"][0],
+        "section note, with \"quotes\""
+    );
+    assert!(
+        files[1]["sections"][0]["comments"][1]
+            .as_str()
+            .unwrap()
+            .contains('\u{FFFD}')
+    );
+    assert_eq!(files[1]["interfaces"][0]["name"], "eth0");
+    assert_eq!(files[1]["interfaces"][0]["description"], "primary link");
+    assert_eq!(files[1]["interfaces"][0]["fcs_length_bits"], 32);
+
+    assert_eq!(files[2]["compression"], "gzip");
+    assert_eq!(files[2]["file_size"], gz_bytes.len() as u64);
+    assert_eq!(files[2]["sha256"], sha256_hex(&gz_bytes));
+    assert_eq!(files[2]["packets"], 2);
+
+    assert_eq!(files[3]["compression"], "zstd");
+    assert_eq!(files[3]["file_size"], zst_bytes.len() as u64);
+    assert_eq!(files[3]["sha256"], sha256_hex(&zst_bytes));
+    assert_eq!(files[3]["packets"], 2);
+
+    // --no-hash skips SHA-256 while preserving full-scan metrics.
+    let no_hash_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--no-hash",
+        rich_path.to_str().unwrap(),
+    ];
+    let no_hash_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&no_hash_args), &no_hash_args)).unwrap();
+    assert!(no_hash_doc["result"]["files"][0].get("sha256").is_none());
+    assert_eq!(
+        no_hash_doc["result"]["files"][0]["file_size"],
+        rich_bytes.len() as u64
+    );
+    assert_eq!(no_hash_doc["result"]["files"][0]["packets"], 2);
+
+    // Text output surfaces comments, options, and metadata cleanly.
+    let text_args = ["files", "info", rich_path.to_str().unwrap()];
+    let human = assert_success(&run(&text_args), &text_args);
+    assert!(human.contains("Format:              pcapng"));
+    assert!(human.contains("Declared FCS:        yes"));
+    assert!(human.contains("Strict time order:   no"));
+    assert!(human.contains("test-hw"));
+    assert!(human.contains("eth0"));
+}
+
+#[test]
+fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let rich = build_rich_pcapng();
+    // Truncate inside the first packet block so a full scan must fail, while --header-only succeeds.
+    let truncated_path = dir.path().join("truncated-packet.pcapng");
+    std::fs::write(&truncated_path, &rich[..rich.len() - 40]).unwrap();
+
+    let full_output = run(&[
+        "--output",
+        "json",
+        "files",
+        "info",
+        truncated_path.to_str().unwrap(),
+    ]);
+    assert!(!full_output.status.success());
+
+    let json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        truncated_path.to_str().unwrap(),
+    ];
+    let doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    assert_eq!(doc["result"]["mode"], "header_only");
+    let entry = &doc["result"]["files"][0];
+    assert_eq!(entry["format"], "pcapng");
+    assert_eq!(entry["file_size"], (rich.len() - 40) as u64);
+    assert_eq!(entry["declares_fcs"], true);
+    assert_eq!(entry["interfaces"][0]["name"], "eth0");
+    for scan_field in [
+        "sha256",
+        "packets",
+        "captured_bytes",
+        "original_bytes",
+        "first_timestamp",
+        "last_timestamp",
+        "duration",
+        "average_packet_size",
+        "packets_per_second",
+        "bytes_per_second",
+        "strict_time_order",
+        "packet_comments",
+    ] {
+        assert!(
+            entry.get(scan_field).is_none(),
+            "--header-only JSON should omit {scan_field}"
+        );
+    }
+
+    let csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        "--header-only",
+        truncated_path.to_str().unwrap(),
+    ];
+    let csv = assert_success(&run(&csv_args), &csv_args);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0],
+        "path,status,format,endianness,compression,file_size,declares_fcs,sections,interfaces,comments,error"
+    );
+    assert!(!lines[0].contains("sha256"));
+    assert!(!lines[0].contains("packets"));
+
+    let ndjson_args = [
+        "--output",
+        "ndjson",
+        "files",
+        "info",
+        "--header-only",
+        truncated_path.to_str().unwrap(),
+    ];
+    let ndjson = assert_success(&run(&ndjson_args), &ndjson_args);
+    let records: Vec<serde_json::Value> = ndjson
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["event"], "file");
+    assert!(records[0]["result"].get("packets").is_none());
+    assert_eq!(records[1]["event"], "complete");
+    assert_eq!(records[1]["result"]["mode"], "header_only");
+
+    let build_epb_pcapng = |timestamps_us: &[u64], epb_flags: Option<u32>| {
+        let mut shb_body = Vec::new();
+        shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        shb_body.extend_from_slice(&1_u16.to_le_bytes());
+        shb_body.extend_from_slice(&0_u16.to_le_bytes());
+        shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+
+        let mut idb_body = Vec::new();
+        idb_body.extend_from_slice(&1_u16.to_le_bytes());
+        idb_body.extend_from_slice(&0_u16.to_le_bytes());
+        idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+
+        let mut capture = Vec::new();
+        capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+        capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+        for &ts_us in timestamps_us {
+            let payload = [0xaa_u8; 20];
+            let mut body = Vec::new();
+            body.extend_from_slice(&0_u32.to_le_bytes());
+            body.extend_from_slice(&((ts_us >> 32) as u32).to_le_bytes());
+            body.extend_from_slice(&(ts_us as u32).to_le_bytes());
+            body.extend_from_slice(&20_u32.to_le_bytes());
+            body.extend_from_slice(&20_u32.to_le_bytes());
+            body.extend_from_slice(&payload);
+            if let Some(flags) = epb_flags {
+                body.extend_from_slice(&build_pcapng_option(2, &flags.to_le_bytes()));
+                body.extend_from_slice(&build_pcapng_option(0, &[]));
+            }
+            capture.extend_from_slice(&build_pcapng_block(0x0000_0006, &body));
+        }
+        capture
+    };
+
+    let epb_fcs_path = dir.path().join("epb-fcs.pcapng");
+    std::fs::write(&epb_fcs_path, build_epb_pcapng(&[1_000_000], Some(2 << 5))).unwrap();
+
+    let epb_header_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_doc: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&epb_header_json_args),
+        &epb_header_json_args,
+    ))
+    .unwrap();
+    assert!(
+        epb_header_doc["result"]["files"][0]
+            .get("declares_fcs")
+            .is_none()
+    );
+
+    let epb_header_text_args = [
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_text = assert_success(&run(&epb_header_text_args), &epb_header_text_args);
+    assert!(!epb_header_text.contains("Declared FCS:"));
+
+    let epb_header_csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_csv = assert_success(&run(&epb_header_csv_args), &epb_header_csv_args);
+    let epb_csv_fields: Vec<&str> = epb_header_csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(epb_csv_fields[6], "");
+
+    let epb_full_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_full_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&epb_full_args), &epb_full_args)).unwrap();
+    assert_eq!(epb_full_doc["result"]["files"][0]["declares_fcs"], true);
+
+    let pcap_src = capture_path("dns-response.pcap");
+    let pcap_header_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        pcap_src.to_str().unwrap(),
+    ];
+    let pcap_header_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&pcap_header_args), &pcap_header_args)).unwrap();
+    assert_eq!(pcap_header_doc["result"]["files"][0]["declares_fcs"], false);
+
+    let equal_ts_path = dir.path().join("equal-timestamps.pcapng");
+    std::fs::write(
+        &equal_ts_path,
+        build_epb_pcapng(&[1_000_000, 1_000_000], None),
+    )
+    .unwrap();
+    let equal_ts_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        equal_ts_path.to_str().unwrap(),
+    ];
+    let equal_ts_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&equal_ts_args), &equal_ts_args)).unwrap();
+    assert_eq!(
+        equal_ts_doc["result"]["files"][0]["strict_time_order"],
+        false
+    );
+
+    let increasing_ts_path = dir.path().join("increasing-timestamps.pcapng");
+    std::fs::write(
+        &increasing_ts_path,
+        build_epb_pcapng(&[1_000_000, 2_000_000], None),
+    )
+    .unwrap();
+    let increasing_ts_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        increasing_ts_path.to_str().unwrap(),
+    ];
+    let increasing_ts_doc: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&increasing_ts_args),
+        &increasing_ts_args,
+    ))
+    .unwrap();
+    assert_eq!(
+        increasing_ts_doc["result"]["files"][0]["strict_time_order"],
+        true
+    );
+}
+
+#[test]
+fn files_info_multi_file_errors_stdin_limits_and_docs() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = capture_path("dns-response.pcap");
+    let missing = dir.path().join("does-not-exist.pcap");
+
+    // Multi-file JSON reports structured error entry without aborting valid file and exits non-zero.
+    let json_out = run(&[
+        "--output",
+        "json",
+        "files",
+        "info",
+        valid.to_str().unwrap(),
+        missing.to_str().unwrap(),
+    ]);
+    assert!(!json_out.status.success());
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert_eq!(doc["result"]["summary"]["files_total"], 2);
+    assert_eq!(doc["result"]["summary"]["files_succeeded"], 1);
+    assert_eq!(doc["result"]["summary"]["files_failed"], 1);
+    assert_eq!(doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(doc["result"]["files"][1]["status"], "error");
+    assert!(doc["result"]["files"][1]["error"]["code"].is_string());
+
+    // Multi-file NDJSON streams both file events + complete and exits non-zero.
+    let ndjson_out = run(&[
+        "--output",
+        "ndjson",
+        "files",
+        "info",
+        valid.to_str().unwrap(),
+        missing.to_str().unwrap(),
+    ]);
+    assert!(!ndjson_out.status.success());
+    let records: Vec<serde_json::Value> = stdout(&ndjson_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0]["result"]["status"], "ok");
+    assert_eq!(records[1]["result"]["status"], "error");
+    assert_eq!(records[2]["event"], "complete");
+    assert_eq!(records[2]["result"]["files_failed"], 1);
+
+    // Multi-file CSV emits header + 2 rows and exits non-zero.
+    let csv_out = run(&[
+        "--output",
+        "csv",
+        "files",
+        "info",
+        valid.to_str().unwrap(),
+        missing.to_str().unwrap(),
+    ]);
+    assert!(!csv_out.status.success());
+    let csv_text = stdout(&csv_out);
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 3);
+    assert!(csv_lines[1].contains(",ok,pcap,"));
+    assert!(csv_lines[2].contains(",error,"));
+
+    // Duplicate stdin is rejected with usage error.
+    let dup_stdin = run(&["files", "info", "-", "-"]);
+    assert_eq!(dup_stdin.status.code(), Some(2));
+
+    // Single stdin works.
+    let pcap_bytes = std::fs::read(&valid).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(["--output", "json", "files", "info", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&pcap_bytes).unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(stdin_out.status.success(), "{stdin_out:?}");
+    let stdin_doc: serde_json::Value = serde_json::from_str(&stdout(&stdin_out)).unwrap();
+    assert_eq!(stdin_doc["result"]["files"][0]["path"], "-");
+    assert_eq!(stdin_doc["result"]["files"][0]["packets"], 1);
+    assert_eq!(
+        stdin_doc["result"]["files"][0]["file_size"],
+        pcap_bytes.len() as u64
+    );
+    assert_eq!(
+        stdin_doc["result"]["files"][0]["sha256"],
+        sha256_hex(&pcap_bytes)
+    );
+
+    let mut no_hash_stdin = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(["--output", "json", "files", "info", "--no-hash", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    no_hash_stdin
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&pcap_bytes)
+        .unwrap();
+    let no_hash_out = no_hash_stdin.wait_with_output().unwrap();
+    assert!(no_hash_out.status.success(), "{no_hash_out:?}");
+    let no_hash_doc: serde_json::Value = serde_json::from_str(&stdout(&no_hash_out)).unwrap();
+    assert_eq!(
+        no_hash_doc["result"]["files"][0]["file_size"],
+        pcap_bytes.len() as u64
+    );
+    assert!(no_hash_doc["result"]["files"][0].get("sha256").is_none());
+
+    // OfflineCaptureLimitsArgs is enforced.
+    let tls = capture_path("tls-handshake.pcapng");
+    let limited = run(&[
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--max-frames",
+        "1",
+        tls.to_str().unwrap(),
+    ]);
+    assert!(!limited.status.success());
+
+    // Generated documentation (completions + man pages) includes files info.
+    let docs_dir = dir.path().join("cli-docs");
+    let doc_args = [
+        "reference",
+        "documentation",
+        "--directory",
+        docs_dir.to_str().unwrap(),
+    ];
+    let doc_out = run(&doc_args);
+    assert!(doc_out.status.success(), "{doc_out:?}");
+    assert!(docs_dir.join("man/packetcraftr-files-info.1").is_file());
+    let bash_completion =
+        std::fs::read_to_string(docs_dir.join("completions/packetcraftr.bash")).unwrap();
+    assert!(bash_completion.contains("info"));
+}
+
+#[test]
+fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb_body.extend_from_slice(&build_pcapng_option(2, b"test-hw"));
+    shb_body.extend_from_slice(&build_pcapng_option(2988, b"custom-section-tag"));
+    shb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    idb_body.extend_from_slice(&build_pcapng_option(
+        6,
+        &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+    ));
+    idb_body.extend_from_slice(&build_pcapng_option(11, b"\x00tcp port 443"));
+    idb_body.extend_from_slice(&build_pcapng_option(11, &[1, 0x06, 0x00, 0x00, 0x00]));
+    idb_body.extend_from_slice(&build_pcapng_option(2989, &[0xde, 0xad, 0xbe, 0xef]));
+    idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut epb_body = Vec::new();
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&1_000_000_u32.to_le_bytes());
+    epb_body.extend_from_slice(&20_u32.to_le_bytes());
+    epb_body.extend_from_slice(&20_u32.to_le_bytes());
+    epb_body.extend_from_slice(&[0xaa_u8; 20]);
+    epb_body.extend_from_slice(&build_pcapng_option(1, b"first packet note"));
+    epb_body.extend_from_slice(&build_pcapng_option(1, b"second packet note"));
+    epb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut capture = Vec::new();
+    capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0006, &epb_body));
+
+    let capture_file = dir.path().join("options-and-packet-comments.pcapng");
+    std::fs::write(&capture_file, &capture).unwrap();
+    let missing_file = dir.path().join("missing.pcapng");
+
+    let csv_out = run(&[
+        "--output",
+        "csv",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+        missing_file.to_str().unwrap(),
+    ]);
+    assert!(!csv_out.status.success());
+    let csv_text = stdout(&csv_out);
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 3);
+    let headers: Vec<&str> = csv_lines[0].split(',').collect();
+    let packet_comments_col = headers
+        .iter()
+        .position(|col| *col == "packet_comments")
+        .expect("full CSV header should include packet_comments column");
+    let ok_fields: Vec<&str> = csv_lines[1].split(',').collect();
+    let err_fields: Vec<&str> = csv_lines[2].split(',').collect();
+    assert_eq!(ok_fields.len(), headers.len());
+    assert_eq!(err_fields.len(), headers.len());
+    assert_eq!(ok_fields[packet_comments_col], "2");
+    assert_eq!(err_fields[packet_comments_col], "");
+
+    let text_args = ["files", "info", capture_file.to_str().unwrap()];
+    let text = assert_success(&run(&text_args), &text_args);
+    assert!(text.contains("Packet comments:     2"), "{text}");
+    assert!(
+        text.contains("  Option:            shb_hardware (2) = test-hw"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            code 2988 = custom-section-tag"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            if_macaddr (6) = 0x001122334455"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            if_filter (11) = tcp port 443"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            if_filter (11) = 0x0106000000"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            code 2989 = 0xdeadbeef"),
+        "{text}"
+    );
+
+    let json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+    ];
+    let json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    let iface_options = json_doc["result"]["files"][0]["interfaces"][0]["options"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        iface_options[1],
+        serde_json::json!({
+            "code": 11,
+            "name": "if_filter",
+            "value": "tcp port 443"
+        })
+    );
+    assert_eq!(
+        iface_options[2],
+        serde_json::json!({
+            "code": 11,
+            "name": "if_filter",
+            "value_hex": "0106000000"
+        })
+    );
+
+    let header_text_args = [
+        "files",
+        "info",
+        "--header-only",
+        capture_file.to_str().unwrap(),
+    ];
+    let header_text = assert_success(&run(&header_text_args), &header_text_args);
+    assert!(
+        header_text.contains("  Option:            code 2988 = custom-section-tag"),
+        "{header_text}"
+    );
+    assert!(
+        header_text.contains("  Option:            if_macaddr (6) = 0x001122334455"),
+        "{header_text}"
+    );
+}
+
+#[test]
+fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    idb_body.extend_from_slice(&build_pcapng_option(9, &[10]));
+    idb_body.extend_from_slice(&build_pcapng_option(14, &123_i64.to_le_bytes()));
+    idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let make_epb = |ticks: u64, comment: Option<&[u8]>| {
+        let payload = [0xaa_u8; 20];
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&((ticks >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&(ticks as u32).to_le_bytes());
+        body.extend_from_slice(&20_u32.to_le_bytes());
+        body.extend_from_slice(&20_u32.to_le_bytes());
+        body.extend_from_slice(&payload);
+        if let Some(comment) = comment {
+            body.extend_from_slice(&build_pcapng_option(1, comment));
+            body.extend_from_slice(&build_pcapng_option(0, &[]));
+        }
+        build_pcapng_block(0x0000_0006, &body)
+    };
+
+    let mut capture = Vec::new();
+    capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    capture.extend_from_slice(&make_epb(2_001, Some(b"sub-ns packet")));
+    capture.extend_from_slice(&make_epb(2_009, None));
+    capture.extend_from_slice(&make_epb(10_000_003_005, None));
+
+    let capture_file = dir.path().join("subnanosecond.pcapng");
+    std::fs::write(&capture_file, &capture).unwrap();
+
+    let header_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        capture_file.to_str().unwrap(),
+    ];
+    let header_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&header_args), &header_args)).unwrap();
+    assert_eq!(header_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(
+        header_doc["result"]["files"][0]["interfaces"][0]["timestamp_resolution"],
+        serde_json::json!({"kind": "decimal", "exponent": 10})
+    );
+
+    let full_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+    ];
+    let full_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&full_args), &full_args)).unwrap();
+    let entry = &full_doc["result"]["files"][0];
+    assert_eq!(entry["status"], "ok");
+    assert_eq!(entry["packets"], 3);
+    assert_eq!(entry["packet_comments"], 1);
+    assert_eq!(entry["first_timestamp"]["unix_seconds"], 123);
+    assert_eq!(entry["first_timestamp"]["nanoseconds"], 200);
+    assert_eq!(entry["last_timestamp"]["unix_seconds"], 124);
+    assert_eq!(entry["last_timestamp"]["nanoseconds"], 300);
+    assert_eq!(entry["strict_time_order"], true);
+
+    let mut reversed_subns = Vec::new();
+    reversed_subns.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    reversed_subns.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    reversed_subns.extend_from_slice(&make_epb(2_009, None));
+    reversed_subns.extend_from_slice(&make_epb(2_001, None));
+    let reversed_file = dir.path().join("subnanosecond-reversed.pcapng");
+    std::fs::write(&reversed_file, &reversed_subns).unwrap();
+    let reversed_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        reversed_file.to_str().unwrap(),
+    ];
+    let reversed_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&reversed_args), &reversed_args)).unwrap();
+    assert_eq!(
+        reversed_doc["result"]["files"][0]["strict_time_order"],
+        false
+    );
+}
+
+#[test]
+fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Writer};
+    use packetcraftr_core::frame::{Frame, LinkType};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let intact_path = dir.path().join("intact.pcapng");
+    let truncated_path = dir.path().join("truncated.pcapng");
+    let header_truncated_path = dir.path().join("header-truncated.pcapng");
+
+    let mut writer = Writer::new(Vec::new(), CaptureFormat::PcapNg, LinkType::ETHERNET).unwrap();
+    for index in 0..2_u64 {
+        let frame = Frame::new(
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index)),
+            LinkType::ETHERNET,
+            vec![u8::try_from(index + 1).unwrap(); 64],
+        )
+        .unwrap();
+        writer.write_frame(&frame).unwrap();
+    }
+    let full_bytes = writer.into_inner();
+    std::fs::write(&intact_path, &full_bytes).unwrap();
+    std::fs::write(&truncated_path, &full_bytes[..full_bytes.len() - 10]).unwrap();
+
+    let mut finite_shb_body = Vec::new();
+    finite_shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    finite_shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    finite_shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    finite_shb_body.extend_from_slice(&40_i64.to_le_bytes());
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65_535_u32.to_le_bytes());
+    let mut header_truncated_bytes = Vec::new();
+    header_truncated_bytes.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &finite_shb_body));
+    header_truncated_bytes.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    std::fs::write(&header_truncated_path, &header_truncated_bytes).unwrap();
+
+    let fail_args = ["files", "info", truncated_path.to_str().unwrap()];
+    let fail_out = run(&fail_args);
+    assert_eq!(fail_out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("--allow-truncated"),
+        "expected --allow-truncated hint on stderr, got: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+
+    let json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    assert_eq!(json_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(json_doc["result"]["files"][0]["packets"], 1);
+    assert_eq!(json_doc["diagnostics"][0]["code"], "capture.truncated");
+
+    let text_args = [
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let text_out = run(&text_args);
+    assert_success(&text_out, &text_args);
+    assert!(
+        String::from_utf8_lossy(&text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+
+    let csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let csv_out = run(&csv_args);
+    assert_success(&csv_out, &csv_args);
+    assert!(
+        String::from_utf8_lossy(&csv_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+
+    let multi_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--allow-truncated",
+        intact_path.to_str().unwrap(),
+        truncated_path.to_str().unwrap(),
+    ];
+    let multi_json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&multi_json_args), &multi_json_args)).unwrap();
+    assert_eq!(multi_json_doc["result"]["summary"]["files_succeeded"], 2);
+    assert_eq!(multi_json_doc["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        multi_json_doc["diagnostics"][0]["code"],
+        "capture.truncated"
+    );
+    assert!(
+        multi_json_doc["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&truncated_path.display().to_string())
+    );
+
+    let multi_ndjson_args = [
+        "--output",
+        "ndjson",
+        "files",
+        "info",
+        "--allow-truncated",
+        intact_path.to_str().unwrap(),
+        truncated_path.to_str().unwrap(),
+    ];
+    let ndjson_text = assert_success(&run(&multi_ndjson_args), &multi_ndjson_args);
+    let events: Vec<serde_json::Value> = ndjson_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert!(events[0]["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(events[1]["diagnostics"][0]["code"], "capture.truncated");
+    assert!(
+        events[1]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&truncated_path.display().to_string())
+    );
+
+    let header_fail_args = [
+        "files",
+        "info",
+        "--header-only",
+        header_truncated_path.to_str().unwrap(),
+    ];
+    assert_eq!(run(&header_fail_args).status.code(), Some(3));
+
+    let header_ok_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        "--allow-truncated",
+        header_truncated_path.to_str().unwrap(),
+    ];
+    let header_ok_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&header_ok_args), &header_ok_args)).unwrap();
+    assert_eq!(header_ok_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(
+        header_ok_doc["result"]["files"][0]["interfaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(header_ok_doc["diagnostics"][0]["code"], "capture.truncated");
+}
+
+#[test]
+fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    let shb = build_pcapng_block(0x0a0d_0d0a, &shb_body);
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65_535_u32.to_le_bytes());
+    let idb = build_pcapng_block(0x0000_0001, &idb_body);
+
+    let make_spb = |payload: &[u8]| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(payload);
+        let pad = (4 - (payload.len() % 4)) % 4;
+        body.extend(std::iter::repeat_n(0_u8, pad));
+        build_pcapng_block(0x0000_0003, &body)
+    };
+    let make_epb = |ts_micros: u64| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&((ts_micros >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&(ts_micros as u32).to_le_bytes());
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        build_pcapng_block(0x0000_0006, &body)
+    };
+
+    let spb_only_path = dir.path().join("spb-only.pcapng");
+    let mut spb_only = Vec::new();
+    spb_only.extend_from_slice(&shb);
+    spb_only.extend_from_slice(&idb);
+    spb_only.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    spb_only.extend_from_slice(&make_spb(&[5, 6, 7, 8]));
+    std::fs::write(&spb_only_path, &spb_only).unwrap();
+
+    let spb_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        spb_only_path.to_str().unwrap(),
+    ];
+    let spb_json: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&spb_json_args), &spb_json_args)).unwrap();
+    assert_eq!(spb_json["result"]["files"][0]["packets"], 2);
+    assert!(
+        spb_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let spb_text_args = ["files", "info", spb_only_path.to_str().unwrap()];
+    let spb_text = assert_success(&run(&spb_text_args), &spb_text_args);
+    assert!(!spb_text.contains("Strict time order:"));
+
+    let spb_csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        spb_only_path.to_str().unwrap(),
+    ];
+    let spb_csv = assert_success(&run(&spb_csv_args), &spb_csv_args);
+    let mut spb_lines = spb_csv.lines();
+    let header_cols: Vec<&str> = spb_lines.next().unwrap().split(',').collect();
+    let row_cols: Vec<&str> = spb_lines.next().unwrap().split(',').collect();
+    let strict_col = header_cols
+        .iter()
+        .position(|col| *col == "strict_time_order")
+        .unwrap();
+    assert_eq!(row_cols[strict_col], "");
+
+    let empty_path = dir.path().join("empty.pcapng");
+    let mut empty = Vec::new();
+    empty.extend_from_slice(&shb);
+    empty.extend_from_slice(&idb);
+    std::fs::write(&empty_path, &empty).unwrap();
+    let empty_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        empty_path.to_str().unwrap(),
+    ];
+    let empty_json: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&empty_args), &empty_args)).unwrap();
+    assert_eq!(empty_json["result"]["files"][0]["packets"], 0);
+    assert!(
+        empty_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let mixed_ordered_path = dir.path().join("mixed-ordered.pcapng");
+    let mut mixed_ordered = Vec::new();
+    mixed_ordered.extend_from_slice(&shb);
+    mixed_ordered.extend_from_slice(&idb);
+    mixed_ordered.extend_from_slice(&make_epb(1_000_000));
+    mixed_ordered.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    mixed_ordered.extend_from_slice(&make_epb(2_000_000));
+    std::fs::write(&mixed_ordered_path, &mixed_ordered).unwrap();
+    let mixed_ordered_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        mixed_ordered_path.to_str().unwrap(),
+    ];
+    let mixed_ordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&mixed_ordered_args),
+        &mixed_ordered_args,
+    ))
+    .unwrap();
+    assert!(
+        mixed_ordered_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let mixed_unordered_path = dir.path().join("mixed-unordered.pcapng");
+    let mut mixed_unordered = Vec::new();
+    mixed_unordered.extend_from_slice(&shb);
+    mixed_unordered.extend_from_slice(&idb);
+    mixed_unordered.extend_from_slice(&make_epb(2_000_000));
+    mixed_unordered.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    mixed_unordered.extend_from_slice(&make_epb(1_000_000));
+    std::fs::write(&mixed_unordered_path, &mixed_unordered).unwrap();
+    let mixed_unordered_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        mixed_unordered_path.to_str().unwrap(),
+    ];
+    let mixed_unordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&mixed_unordered_args),
+        &mixed_unordered_args,
+    ))
+    .unwrap();
+    assert_eq!(
+        mixed_unordered_json["result"]["files"][0]["strict_time_order"],
+        false
+    );
+}

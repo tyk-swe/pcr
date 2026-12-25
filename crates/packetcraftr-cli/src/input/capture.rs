@@ -44,7 +44,7 @@ pub(crate) fn emit_truncation_warning_stderr(
 }
 
 use super::bounded::{InputKind, open_file, redirected_stdin};
-use super::fingerprint::{self, Fingerprint};
+use super::fingerprint::{self, ByteCounter, Fingerprint};
 use super::source::{Source, interrupted_or, is_stdin_path};
 use crate::command_options::OfflineCaptureLimits;
 use crate::errors::CliError;
@@ -116,6 +116,57 @@ pub(crate) fn open_capture_hashed(
 ) -> Result<(Reader<Box<dyn Read>>, Fingerprint), CliError> {
     let (source, fingerprint) = fingerprint::Hashed::new(capture_source(control, path)?);
     Ok((capture_reader(control, source, limits)?, fingerprint))
+}
+
+pub(crate) struct CaptureInfoInput {
+    pub(crate) reader: Reader<Box<dyn Read>>,
+    pub(crate) compression: core::capture_file::compression::Format,
+    pub(crate) file_size: Option<u64>,
+    pub(crate) fingerprint: Option<Fingerprint>,
+    pub(crate) encoded_bytes: Option<ByteCounter>,
+}
+
+pub(crate) fn open_capture_for_info(
+    control: &crate::invocation::Control,
+    path: &Path,
+    limits: OfflineCaptureLimits,
+    hash: bool,
+) -> Result<CaptureInfoInput, CliError> {
+    let source = capture_source(control, path)?;
+    let file_size = source.regular_file_len();
+    let bounds = limits.reader_bounds();
+    let compression_limits = core::capture_file::compression::Limits {
+        max_decoded_bytes: bounds.max_decoded_bytes,
+        max_encoded_bytes: bounds.max_encoded_bytes,
+        ..Default::default()
+    };
+    if hash {
+        let (hashed, fingerprint) = fingerprint::Hashed::new(source);
+        let input = core::capture_file::compression::Input::new(hashed, compression_limits)
+            .map_err(|error| interrupted_or(control, CliError::classified(error)))?;
+        let compression = input.format();
+        let reader = bounded_reader(control, Box::new(input) as Box<dyn Read>, limits)?;
+        Ok(CaptureInfoInput {
+            reader,
+            compression,
+            file_size,
+            fingerprint: Some(fingerprint),
+            encoded_bytes: None,
+        })
+    } else {
+        let (counted, encoded_bytes) = fingerprint::Counted::new(source);
+        let input = core::capture_file::compression::Input::new(counted, compression_limits)
+            .map_err(|error| interrupted_or(control, CliError::classified(error)))?;
+        let compression = input.format();
+        let reader = bounded_reader(control, Box::new(input) as Box<dyn Read>, limits)?;
+        Ok(CaptureInfoInput {
+            reader,
+            compression,
+            file_size,
+            fingerprint: None,
+            encoded_bytes: Some(encoded_bytes),
+        })
+    }
 }
 
 pub(crate) fn open_capture_file(

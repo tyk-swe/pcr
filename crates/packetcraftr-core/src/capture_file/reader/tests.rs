@@ -955,3 +955,373 @@ fn recover_tail_handles_finite_pcapng_section_ending_at_block_boundary() {
     ));
     assert_eq!(reader.truncation_notice(), None);
 }
+
+#[test]
+fn next_initial_metadata_record_stops_before_packet_blocks() {
+    use crate::capture_file::{MetadataBlockKind, RecordKind};
+
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::ETHERNET).unwrap();
+    let packet = frame(10, 0, 0xaa, 64);
+    writer.write_frame(&packet).unwrap();
+    let full = writer.into_inner();
+
+    // Truncate inside the packet block body: a full scan fails, while reading only
+    // initial metadata stops at the packet block header and succeeds.
+    let truncated = full[..full.len() - 10].to_vec();
+    let mut full_reader =
+        Reader::with_limits(Cursor::new(truncated.clone()), Default::default()).unwrap();
+    assert!(full_reader.next_frame().is_err());
+
+    let mut header_reader =
+        Reader::with_limits(Cursor::new(truncated), Default::default()).unwrap();
+    let mut interface_blocks = 0;
+    while let Some(record) = header_reader.next_initial_metadata_record().unwrap() {
+        if matches!(
+            record.kind,
+            RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { .. })
+        ) {
+            interface_blocks += 1;
+        }
+    }
+    assert_eq!(interface_blocks, 1);
+    assert_eq!(header_reader.interfaces().len(), 1);
+    assert_eq!(header_reader.interfaces()[0].link_type, LinkType::ETHERNET);
+    assert!(!header_reader.declares_fcs());
+    assert!(
+        header_reader
+            .next_initial_metadata_record()
+            .unwrap()
+            .is_none()
+    );
+
+    // Classic PCAP already exposes its interface from the global header and returns None.
+    let pcap_bytes = capture(Format::Pcap, &[packet]);
+    let mut pcap_reader = Reader::with_limits(Cursor::new(pcap_bytes), Default::default()).unwrap();
+    assert_eq!(pcap_reader.interfaces().len(), 1);
+    assert!(
+        pcap_reader
+            .next_initial_metadata_record()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn next_record_flooring_floors_subnanosecond_timestamps_and_preserves_options() {
+    use crate::capture_file::{Interface, RecordKind, TimestampResolution};
+    use std::time::UNIX_EPOCH;
+
+    let mut writer = Writer::pcapng_with_options(Vec::new(), Default::default()).unwrap();
+    let interface = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(10),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let mut packet = frame(100, 0, 0xbb, 64);
+    packet.interface = Some(interface);
+    let enhanced = writer.get_ref().len();
+    writer.write_frame(&packet).unwrap();
+    let mut bytes = writer.into_inner();
+    let mut wire_ticks = 2_005_u64.to_le_bytes();
+    wire_ticks.rotate_left(4);
+    bytes[enhanced + 12..enhanced + 20].copy_from_slice(&wire_ticks);
+
+    let comment_option: [u8; 12] = [1, 0, 4, 0, b'n', b'o', b't', b'e', 0, 0, 0, 0];
+    let old_len = u32::from_le_bytes(bytes[enhanced + 4..enhanced + 8].try_into().unwrap());
+    let new_len = old_len + 12;
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend_from_slice(&comment_option);
+    bytes.extend_from_slice(&new_len.to_le_bytes());
+    bytes[enhanced + 4..enhanced + 8].copy_from_slice(&new_len.to_le_bytes());
+
+    let mut strict = Reader::with_limits(Cursor::new(bytes.clone()), Default::default()).unwrap();
+    assert!(strict.next_record().unwrap().is_some());
+    assert!(matches!(
+        strict.next_record(),
+        Err(Error::MetadataNotRepresentable {
+            format: Format::PcapNg,
+            field: "sub-nanosecond timestamp",
+        })
+    ));
+
+    let mut flooring = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    assert!(matches!(
+        flooring.next_record_flooring().unwrap().unwrap().kind,
+        RecordKind::Metadata(_)
+    ));
+    let record = flooring.next_record_flooring().unwrap().unwrap();
+    match record.kind {
+        RecordKind::Packet { options, .. } => {
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].code, 1);
+            assert_eq!(options[0].value.as_ref(), b"note");
+        }
+        other => panic!("expected packet record, got {other:?}"),
+    }
+    assert_eq!(
+        record.frame.unwrap().timestamp,
+        Some(UNIX_EPOCH + Duration::new(100, 200))
+    );
+    assert!(flooring.next_record_flooring().unwrap().is_none());
+}
+
+#[test]
+fn next_initial_metadata_record_rejects_section_header_before_finite_boundary() {
+    let shb = |section_len: i64| {
+        let mut block = Vec::with_capacity(28);
+        block.extend_from_slice(&0x0a0d_0d0a_u32.to_le_bytes());
+        block.extend_from_slice(&28_u32.to_le_bytes());
+        block.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        block.extend_from_slice(&1_u16.to_le_bytes());
+        block.extend_from_slice(&0_u16.to_le_bytes());
+        block.extend_from_slice(&section_len.to_le_bytes());
+        block.extend_from_slice(&28_u32.to_le_bytes());
+        block
+    };
+
+    let mut bytes = shb(64);
+    bytes.extend_from_slice(&shb(-1));
+
+    let mut reader = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::SectionHeaderBeforeBoundary { remaining: 64 })
+    ));
+
+    let mut packet_crossing = shb(32);
+    packet_crossing.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    packet_crossing.extend_from_slice(&64_u32.to_le_bytes());
+    let mut reader = Reader::with_limits(Cursor::new(packet_crossing), Default::default()).unwrap();
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 64,
+            remaining: 32,
+        })
+    ));
+
+    let idb = {
+        let mut block = Vec::with_capacity(20);
+        block.extend_from_slice(&0x0000_0001_u32.to_le_bytes());
+        block.extend_from_slice(&20_u32.to_le_bytes());
+        block.extend_from_slice(&1_u16.to_le_bytes());
+        block.extend_from_slice(&0_u16.to_le_bytes());
+        block.extend_from_slice(&65_535_u32.to_le_bytes());
+        block.extend_from_slice(&20_u32.to_le_bytes());
+        block
+    };
+
+    let mut zero_eof = Reader::with_limits(Cursor::new(shb(0)), Default::default()).unwrap();
+    assert!(zero_eof.next_initial_metadata_record().unwrap().is_none());
+
+    let mut zero_next_section = shb(0);
+    zero_next_section.extend_from_slice(&shb(-1));
+    let mut reader =
+        Reader::with_limits(Cursor::new(zero_next_section), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+
+    let mut zero_packet = shb(0);
+    zero_packet.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    zero_packet.extend_from_slice(&32_u32.to_le_bytes());
+    let mut header_reader =
+        Reader::with_limits(Cursor::new(zero_packet.clone()), Default::default()).unwrap();
+    assert!(matches!(
+        header_reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+    let mut full_reader =
+        Reader::with_limits(Cursor::new(zero_packet), Default::default()).unwrap();
+    assert!(matches!(
+        full_reader.next_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+
+    let mut exhausted_after_idb_packet = shb(20);
+    exhausted_after_idb_packet.extend_from_slice(&idb);
+    exhausted_after_idb_packet.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    exhausted_after_idb_packet.extend_from_slice(&32_u32.to_le_bytes());
+    let mut reader =
+        Reader::with_limits(Cursor::new(exhausted_after_idb_packet), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+
+    let mut exhausted_after_idb_section = shb(20);
+    exhausted_after_idb_section.extend_from_slice(&idb);
+    exhausted_after_idb_section.extend_from_slice(&shb(-1));
+    let mut reader =
+        Reader::with_limits(Cursor::new(exhausted_after_idb_section), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+}
+
+#[test]
+fn source_timestamp_preserves_subnanosecond_and_cross_resolution_order() {
+    use crate::capture_file::{Interface, RecordKind, TimestampResolution};
+
+    let mut writer = Writer::pcapng_with_options(Vec::new(), Default::default()).unwrap();
+    let dec10 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(10),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let bin1 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Binary(1),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let dec9 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(9),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+
+    let specs = [
+        (dec10, 2_001_u64),
+        (dec10, 2_009_u64),
+        (bin1, 1_u64),
+        (dec9, 500_000_000_u64),
+        (dec9, 500_000_001_u64),
+    ];
+    let mut offsets = Vec::with_capacity(specs.len());
+    for &(iface, _) in &specs {
+        let mut packet = frame(100, 0, 0xcc, 64);
+        packet.interface = Some(iface);
+        offsets.push(writer.get_ref().len());
+        writer.write_frame(&packet).unwrap();
+    }
+    let mut bytes = writer.into_inner();
+    for (offset, &(_, ticks)) in offsets.into_iter().zip(&specs) {
+        let mut wire_ticks = ticks.to_le_bytes();
+        wire_ticks.rotate_left(4);
+        bytes[offset + 12..offset + 20].copy_from_slice(&wire_ticks);
+    }
+
+    let mut reader = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    let mut timestamps = Vec::new();
+    while let Some(record) = reader.next_record_flooring().unwrap() {
+        if matches!(record.kind, RecordKind::Packet { .. }) {
+            timestamps.push(record.source_timestamp().unwrap());
+        }
+    }
+    assert_eq!(timestamps.len(), 5);
+    assert!(timestamps[0] < timestamps[1]);
+    assert!(timestamps[1] < timestamps[2]);
+    assert_eq!(timestamps[2], timestamps[3]);
+    assert!(timestamps[3] < timestamps[4]);
+}
+
+#[test]
+fn next_initial_metadata_record_recovers_tail_truncation_and_rejects_structural_corruption() {
+    use crate::capture_file::{MetadataBlockKind, RecordKind, TruncationNotice, TruncationPolicy};
+
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    let mut shb = Vec::with_capacity(28);
+    shb.extend_from_slice(&0x0a0d_0d0a_u32.to_le_bytes());
+    shb.extend_from_slice(&28_u32.to_le_bytes());
+    shb.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb.extend_from_slice(&1_u16.to_le_bytes());
+    shb.extend_from_slice(&0_u16.to_le_bytes());
+    shb.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb.extend_from_slice(&28_u32.to_le_bytes());
+
+    let mut idb = Vec::with_capacity(20);
+    idb.extend_from_slice(&0x0000_0001_u32.to_le_bytes());
+    idb.extend_from_slice(&20_u32.to_le_bytes());
+    idb.extend_from_slice(&1_u16.to_le_bytes());
+    idb.extend_from_slice(&0_u16.to_le_bytes());
+    idb.extend_from_slice(&65_535_u32.to_le_bytes());
+    idb.extend_from_slice(&20_u32.to_le_bytes());
+
+    let mut truncated_second_idb = Vec::new();
+    truncated_second_idb.extend_from_slice(&shb);
+    truncated_second_idb.extend_from_slice(&idb);
+    truncated_second_idb.extend_from_slice(&idb[..14]);
+
+    let mut reader = Reader::with_limits(Cursor::new(truncated_second_idb), recover).unwrap();
+    let first = reader.next_initial_metadata_record().unwrap().unwrap();
+    assert!(matches!(
+        first.kind,
+        RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { .. })
+    ));
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+    assert_eq!(
+        reader.truncation_notice(),
+        Some(TruncationNotice {
+            context: "pcapng block",
+            expected: 12,
+            actual: 6,
+        })
+    );
+
+    let mut finite_shb = shb.clone();
+    finite_shb[16..24].copy_from_slice(&40_i64.to_le_bytes());
+    let mut early_section_eof = Vec::new();
+    early_section_eof.extend_from_slice(&finite_shb);
+    early_section_eof.extend_from_slice(&idb);
+
+    let mut reader = Reader::with_limits(Cursor::new(early_section_eof), recover).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+    assert_eq!(
+        reader.truncation_notice(),
+        Some(TruncationNotice {
+            context: "pcapng section",
+            expected: 20,
+            actual: 0,
+        })
+    );
+
+    let mut bad_shb = shb;
+    bad_shb[16..24].copy_from_slice(&24_i64.to_le_bytes());
+    let mut remainder_too_small = Vec::new();
+    remainder_too_small.extend_from_slice(&bad_shb);
+    remainder_too_small.extend_from_slice(&idb);
+
+    let mut reader = Reader::with_limits(Cursor::new(remainder_too_small), recover).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::SectionRemainderTooSmall { remaining: 4 })
+    ));
+    assert_eq!(reader.truncation_notice(), None);
+}

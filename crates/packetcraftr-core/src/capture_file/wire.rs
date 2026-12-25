@@ -5,4 +5,7 @@ mod primitives;
 mod timestamp;
 
 pub(in crate::capture_file) use primitives::*;
-pub(in crate::capture_file) use timestamp::*;
+pub use timestamp::SourceTimestamp;
+pub(in crate::capture_file) use timestamp::{
+    Subnanosecond, timestamp_from_ticks, timestamp_to_ticks, validate_timestamp_resolution,
+};

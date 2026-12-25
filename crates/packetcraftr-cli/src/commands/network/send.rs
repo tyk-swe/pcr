@@ -128,10 +128,12 @@ fn run(invocation: &crate::invocation::Invocation, arguments: Args) -> Result<()
                                 )?;
                                 crate::terminal::write_stdout_line(
                                     invocation,
-                                    format_args!(
-                                        "bytes: {}",
-                                        crate::output::hex::SpacedHex(frame.packet.wire_bytes())
-                                    ),
+                                    format_args!("bytes:"),
+                                )?;
+                                crate::terminal::write_hex_dump(
+                                    invocation,
+                                    frame.packet.wire_bytes(),
+                                    "  ",
                                 )?;
                             }
                             Ok(())

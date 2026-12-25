@@ -332,33 +332,48 @@ fn hunt_reports_each_indicator_matching_capture_addresses_and_names() {
 fn frame_text_shows_bytes_only_when_verbose_or_as_a_field_tree() {
     let path = capture_path("dns-response.pcap");
     let capture = path.to_string_lossy().into_owned();
-    let bytes = capture_frames(&path)
-        .first()
-        .expect("one captured frame")
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let first_row_prefix = {
+        let frame = capture_frames(&path);
+        let bytes = frame.first().expect("one captured frame");
+        let left = bytes[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let right = bytes[8..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("  0000  {left}  {right}  |")
+    };
     let read = |extra: &[&str]| {
         let args = [&["files", "read", capture.as_str()], extra].concat();
         assert_success(&run(&args), &args)
     };
 
     let summary = read(&[]);
-    assert!(!summary.contains(&bytes), "{summary}");
+    assert!(!summary.contains(&first_row_prefix), "{summary}");
     let verbose = read(&["-v"]);
-    assert_eq!(
-        verbose.trim_end(),
-        format!("{} {bytes}", summary.trim_end())
+    assert!(
+        verbose.starts_with(&format!("{}\n{first_row_prefix}", summary.trim_end())),
+        "{verbose}"
+    );
+    assert!(
+        verbose.lines().all(|line| line.len() <= 80),
+        "expected every line <= 80 cols:\n{verbose}"
     );
 
     let decoded = read(&["--dissect"]);
     assert!(decoded.contains("  dns answer: "), "{decoded}");
-    assert!(!decoded.contains(&bytes), "{decoded}");
+    assert!(!decoded.contains(&first_row_prefix), "{decoded}");
     assert!(!decoded.contains("Decoded fields:"), "{decoded}");
 
     let decoded_verbose = read(&["--dissect", "-v"]);
-    assert!(decoded_verbose.contains(&bytes), "{decoded_verbose}");
+    assert!(
+        decoded_verbose.contains(&first_row_prefix),
+        "{decoded_verbose}"
+    );
     assert!(
         decoded_verbose.contains("  dns answer: "),
         "{decoded_verbose}"
@@ -367,9 +382,13 @@ fn frame_text_shows_bytes_only_when_verbose_or_as_a_field_tree() {
         decoded_verbose.contains("Decoded fields:"),
         "{decoded_verbose}"
     );
+    assert!(
+        !decoded_verbose.contains("{\n"),
+        "expected structured key-value text, not JSON:\n{decoded_verbose}"
+    );
 
     let tree = read(&["--dissect", "--tree"]);
-    assert!(tree.contains(&bytes), "{tree}");
+    assert!(tree.contains(&first_row_prefix), "{tree}");
     assert!(!tree.contains("  dns answer: "), "{tree}");
     assert!(!tree.contains("Decoded fields:"), "{tree}");
 }
@@ -3474,12 +3493,86 @@ fn verbose_security_findings_show_details_on_separate_lines() {
     let text = assert_success(&run(&args), &args);
     let lines: Vec<_> = text.lines().collect();
     assert!(
-        lines.windows(3).any(|lines| {
-            lines[0].starts_with("  frames: [")
-                && lines[1].starts_with("  evidence: {")
-                && lines[2].starts_with("  remediation: ")
-        }),
-        "{text}"
+        text.contains("  thresholds:\n    max_cv:"),
+        "expected indented thresholds:\n{text}"
+    );
+    assert!(
+        !text.contains('{') && !text.contains('}'),
+        "expected no raw JSON braces in text output:\n{text}"
+    );
+    let frames_index = lines
+        .iter()
+        .position(|line| line.starts_with("  frames: ["))
+        .unwrap_or_else(|| panic!("missing frames line:\n{text}"));
+    assert_eq!(lines.get(frames_index + 1), Some(&"  evidence:"));
+    assert!(
+        lines
+            .get(frames_index + 2)
+            .is_some_and(|line| line.starts_with("    ")),
+        "expected indented evidence fields:\n{text}"
+    );
+    assert!(
+        lines[frames_index + 2..]
+            .iter()
+            .any(|line| line.starts_with("  remediation: ")),
+        "missing remediation line:\n{text}"
+    );
+}
+
+#[test]
+fn text_output_uses_fixed_width_hex_dumps_structured_details_and_grouped_tls_summary() {
+    let payload = "A".repeat(256);
+    let packet = format!("ipv4(dst=192.0.2.1)/udp(sport=40000,dport=40001)/raw(text={payload})");
+    let build_args = ["packet", "build", "--packet", packet.as_str()];
+    let built_text = assert_success(&run(&build_args), &build_args);
+    assert!(built_text.contains("0000  "), "{built_text}");
+    assert!(built_text.contains("0110  "), "{built_text}");
+    assert!(built_text.contains("|AAAAAAAAAAAAAAAA|"), "{built_text}");
+    assert!(
+        built_text.lines().all(|line| line.len() <= 80),
+        "expected every packet build line <= 80 cols:\n{built_text}"
+    );
+
+    let hex_args = [
+        "--output",
+        "hex",
+        "packet",
+        "build",
+        "--packet",
+        packet.as_str(),
+    ];
+    let hex = assert_success(&run(&hex_args), &hex_args);
+    let dissect_args = ["packet", "dissect", "--hex", hex.trim(), "-v"];
+    let dissect_text = assert_success(&run(&dissect_args), &dissect_args);
+    assert!(dissect_text.contains("Decoded fields:\n"), "{dissect_text}");
+    assert!(
+        dissect_text.contains("  schema: packetcraftr.packet/v1"),
+        "{dissect_text}"
+    );
+    assert!(
+        dissect_text.contains("41414141414141414141414141414141"),
+        "{dissect_text}"
+    );
+    assert!(
+        !dissect_text.contains("{\n"),
+        "expected no pretty-printed JSON in packet dissect -v:\n{dissect_text}"
+    );
+
+    let tls_capture = capture_path("tls-handshake.pcapng");
+    let tls_args = ["analyze", "tls", tls_capture.to_str().unwrap()];
+    let tls_text = assert_success(&run(&tls_args), &tls_args);
+    let summary_lines: Vec<_> = tls_text
+        .lines()
+        .skip_while(|line| !line.starts_with("tls:"))
+        .collect();
+    assert_eq!(
+        summary_lines.len(),
+        6,
+        "expected 6 grouped summary lines:\n{tls_text}"
+    );
+    assert!(
+        summary_lines.iter().all(|line| line.len() <= 80),
+        "expected every TLS summary line <= 80 cols:\n{tls_text}"
     );
 }
 

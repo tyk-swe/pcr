@@ -14,7 +14,7 @@ use crate::output::{
 };
 
 use crate::errors::CliError;
-use crate::packet_text::{CapturedFrameText, render_undecoded};
+use crate::packet_text::{render_undecoded, write_captured_frame};
 use crate::terminal::{
     comma_separated, duration_text, render_diagnostics_text, render_optional, write_stdout_line,
     write_summary_line,
@@ -84,14 +84,15 @@ pub(super) fn render_text(
         result.undecoded.iter().map(|frame| (None, frame)),
     )?;
     for unattributed in &result.unattributed {
-        write_stdout_line(
+        write_captured_frame(
             invocation,
             format_args!(
-                "unattributed attribution={} sequence={} frame {}",
+                "unattributed attribution={} sequence={} frame ",
                 unattributed.attribution,
                 render_optional(unattributed.sequence, |value| value.to_string()),
-                CapturedFrameText(&unattributed.frame)
             ),
+            &unattributed.frame,
+            "  ",
         )?;
     }
     render_hosts_text(invocation, &result.plan, &result.hosts, |probe| {
@@ -365,10 +366,7 @@ fn render_probe_text(
     if let Some(frame) = &evidence.frame
         && presentation.verbose
     {
-        write_stdout_line(
-            invocation,
-            format_args!("{nested}frame {}", CapturedFrameText(frame)),
-        )?;
+        write_captured_frame(invocation, format_args!("{nested}frame "), frame, "    ")?;
     }
     Ok(())
 }

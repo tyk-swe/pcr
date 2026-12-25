@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use packetcraftr_core::budget::Interrupted;
 use packetcraftr_core::error::Kind;
 
+use super::format::{format_hex_dump, format_labeled_value, format_value};
 use super::sanitize::{terminal_document, terminal_safe};
 use super::style::{style_document, style_summary_line, style_warning_line};
 use crate::errors::CliError;
@@ -75,10 +76,34 @@ pub(crate) fn write_summary_line(
 }
 
 pub(crate) fn emit_stdout_document(invocation: &Invocation, message: &str) -> Result<(), CliError> {
-    Ok(write_rendered(
-        invocation,
-        &style_document(&terminal_document(message)),
-    )?)
+    Ok(try_emit_stdout_document(invocation, message)?)
+}
+
+pub(crate) fn try_emit_stdout_document(
+    invocation: &Invocation,
+    message: &str,
+) -> Result<(), WriteError> {
+    write_rendered(invocation, &style_document(&terminal_document(message)))
+}
+
+pub(crate) fn write_hex_dump(
+    invocation: &Invocation,
+    bytes: &[u8],
+    indent: &str,
+) -> Result<(), CliError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    emit_stdout_document(invocation, &format_hex_dump(bytes, indent))
+}
+
+pub(crate) fn write_labeled_value(
+    invocation: &Invocation,
+    key: &str,
+    value: &serde_json::Value,
+    indent: usize,
+) -> Result<(), CliError> {
+    emit_stdout_document(invocation, &format_labeled_value(key, value, indent))
 }
 
 pub(crate) fn write_details(
@@ -90,11 +115,11 @@ pub(crate) fn write_details(
     if !presentation.verbose {
         return Ok(());
     }
-    let text = serde_json::to_string_pretty(value).map_err(|error| {
+    let json_value = serde_json::to_value(value).map_err(|error| {
         CliError::new(Kind::Internal, format!("cannot render {label}: {error}"))
     })?;
     write_stdout_line(invocation, format_args!("{label}:"))?;
-    emit_stdout_document(invocation, &text)
+    emit_stdout_document(invocation, &format_value(&json_value, 1))
 }
 
 /// Holds the human lines `run` writes and sends them to stdout a batch at a

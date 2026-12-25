@@ -7,9 +7,8 @@ use packetcraftr_core::error::Kind;
 
 use crate::errors::CliError;
 use crate::invocation::StreamEncoder;
-use crate::output::hex::SpacedHex;
-use crate::packet_text::CapturedFrameText;
-use crate::terminal::{render_diagnostics_text, write_stdout_line};
+use crate::packet_text::write_captured_frame;
+use crate::terminal::{render_diagnostics_text, write_hex_dump, write_stdout_line};
 
 pub(super) fn render_text(
     invocation: &crate::invocation::Invocation,
@@ -57,10 +56,8 @@ pub(super) fn render_text(
             format_args!("  original={original} value={value}"),
         )?;
         if let Some(frame) = &case.frame {
-            write_stdout_line(
-                invocation,
-                format_args!("  frame {}", SpacedHex(frame.bytes())),
-            )?;
+            write_stdout_line(invocation, format_args!("  frame:"))?;
+            write_hex_dump(invocation, frame.bytes(), "    ")?;
         }
         if let Some(error) = &case.error {
             write_stdout_line(
@@ -74,10 +71,7 @@ pub(super) fn render_text(
             )?;
         }
         if let Some(sent) = &case.sent {
-            write_stdout_line(
-                invocation,
-                format_args!("  sent {}", CapturedFrameText(sent)),
-            )?;
+            write_captured_frame(invocation, format_args!("  sent "), sent, "    ")?;
         }
         for (kind, frames) in [
             ("response", &case.responses),
@@ -85,10 +79,7 @@ pub(super) fn render_text(
             ("undecoded", &case.undecoded),
         ] {
             for frame in frames {
-                write_stdout_line(
-                    invocation,
-                    format_args!("  {kind} {}", CapturedFrameText(frame)),
-                )?;
+                write_captured_frame(invocation, format_args!("  {kind} "), frame, "    ")?;
             }
         }
         render_diagnostics_text(invocation, &case.diagnostics)?;

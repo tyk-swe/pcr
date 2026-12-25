@@ -65,7 +65,7 @@ pub(crate) fn text(i: &Invocation, report: &Report<'_>) -> Result<(), CliError> 
         "engagement_command",
     ] {
         if let Some(value) = report.measurements.get(key) {
-            crate::terminal::write_stdout_line(i, format_args!("  {key}: {value}"))?;
+            crate::terminal::write_labeled_value(i, key, value, 1)?;
         }
     }
     for f in &report.findings {
@@ -86,12 +86,12 @@ pub(crate) fn text(i: &Invocation, report: &Report<'_>) -> Result<(), CliError> 
             "coefficient_of_variation",
         ] {
             if let Some(value) = f.evidence.get(key) {
-                crate::terminal::write_stdout_line(i, format_args!("  {key}: {value}"))?;
+                crate::terminal::write_labeled_value(i, key, value, 1)?;
             }
         }
         if i.output.presentation().verbose {
             crate::terminal::write_stdout_line(i, format_args!("  frames: {:?}", f.frames))?;
-            crate::terminal::write_stdout_line(i, format_args!("  evidence: {}", f.evidence))?;
+            crate::terminal::write_labeled_value(i, "evidence", f.evidence, 1)?;
             crate::terminal::write_stdout_line(
                 i,
                 format_args!("  remediation: {}", f.remediation),

@@ -2,27 +2,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::errors::CliError;
-use crate::output::hex::SpacedHex;
-use crate::terminal::{duration_text, write_summary_line};
+use crate::terminal::{duration_text, format_hex_dump, write_summary_line};
 
 pub(super) fn frame_line(
     frame: &super::output::Frame,
     presentation: crate::invocation::Presentation,
 ) -> String {
-    format!(
-        "{}: sent {} bytes via {} (index {}, {}) dlt={} {}",
+    let header = format!(
+        "{}: sent {} bytes via {} (index {}, {}) dlt={}",
         frame.source_index,
         frame.bytes_sent,
         frame.interface.name,
         frame.interface.index,
         frame.link_mode,
         frame.frame.link_type,
-        if presentation.verbose {
-            SpacedHex(frame.frame.bytes()).to_string()
-        } else {
-            String::new()
-        }
-    )
+    );
+    if !presentation.verbose || frame.frame.bytes().is_empty() {
+        return header;
+    }
+    format!("{header}\n{}", format_hex_dump(frame.frame.bytes(), "  "))
 }
 
 pub(super) fn render_summary(

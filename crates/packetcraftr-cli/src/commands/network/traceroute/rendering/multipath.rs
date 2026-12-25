@@ -5,7 +5,7 @@ use crate::{
     errors::CliError,
     invocation::Invocation,
     output,
-    packet_text::CapturedFrameText,
+    packet_text::write_captured_frame,
     terminal::{duration_text, render_diagnostics_text, render_optional, write_stdout_line},
 };
 use packetcraftr::traceroute::multipath as library;
@@ -56,10 +56,7 @@ pub(in crate::commands::network::traceroute) fn render_event(
                 if invocation.output.presentation().verbose {
                     let frame = output::frame::Captured::try_from(reply.frame)
                         .map_err(CliError::classified)?;
-                    write_stdout_line(
-                        invocation,
-                        format_args!("    frame {}", CapturedFrameText(&frame)),
-                    )?;
+                    write_captured_frame(invocation, format_args!("    frame "), &frame, "      ")?;
                 }
             }
             Ok(())

@@ -6,7 +6,7 @@ use crate::invocation::StreamEncoder;
 use crate::output;
 
 use crate::errors::CliError;
-use crate::packet_text::{CapturedFrameText, render_undecoded};
+use crate::packet_text::{render_undecoded, write_captured_frame};
 use crate::terminal::{
     comma_separated, duration_text, render_diagnostics_text, render_optional, write_stdout_line,
 };
@@ -109,10 +109,7 @@ pub(in crate::commands) fn render_probe_text(
     if let Some(frame) = &probe.frame
         && presentation.verbose
     {
-        write_stdout_line(
-            invocation,
-            format_args!("{lead}  frame {}", CapturedFrameText(frame)),
-        )?;
+        write_captured_frame(invocation, format_args!("{lead}  frame "), frame, "    ")?;
     }
     Ok(())
 }

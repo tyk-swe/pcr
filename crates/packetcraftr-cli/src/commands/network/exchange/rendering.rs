@@ -39,13 +39,8 @@ pub(super) fn render_text(
             ),
         )?;
         if presentation.verbose {
-            write_stdout_line(
-                invocation,
-                format_args!(
-                    "  bytes: {}",
-                    crate::output::hex::SpacedHex(response.response.frame.bytes())
-                ),
-            )?;
+            write_stdout_line(invocation, format_args!("  bytes:"))?;
+            crate::terminal::write_hex_dump(invocation, response.response.frame.bytes(), "    ")?;
         }
     }
     for request in &result.unanswered {

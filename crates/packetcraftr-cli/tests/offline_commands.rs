@@ -1986,11 +1986,11 @@ fn capture_scrub_keeps_simple_packets_and_their_original_lengths() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("simple.pcapng");
     std::fs::write(&source, capture).unwrap();
-    let scrub = |name: &str, options: &[&str]| {
+    let scrub = |group: &str, name: &str, options: &[&str]| {
         let destination = temp.path().join(name);
         let args = [
             &[
-                "analyze",
+                group,
                 "scrub",
                 source.to_str().unwrap(),
                 "--write",
@@ -2009,12 +2009,14 @@ fn capture_scrub_keeps_simple_packets_and_their_original_lengths() {
         assert!(output.next_frame().unwrap().is_none());
         frame
     };
-    let full = scrub("full.pcapng", &[]);
+    let full = scrub("files", "full.pcapng", &[]);
     assert_eq!(full.timestamp, None);
     assert_eq!(full.original_length(), source_frame.original_length());
     assert_eq!(full.captured_length(), source_frame.captured_length());
     assert_ne!(full.bytes(), source_frame.bytes());
-    let truncated = scrub("truncated.pcapng", &["--truncate", "32"]);
+    let alias_full = scrub("analyze", "alias-full.pcapng", &[]);
+    assert_eq!(alias_full, full);
+    let truncated = scrub("files", "truncated.pcapng", &["--truncate", "32"]);
     let mut expected = full.truncated(32);
     expected.interface = truncated.interface;
     assert_eq!(truncated, expected);

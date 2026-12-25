@@ -30,11 +30,13 @@ macro_rules! commands {
     };
     // Naming `$name` makes the item repeat once per published command only.
     (@published $name:literal, $item:expr) => { $item };
+    (@category) => { None };
+    (@category $category:ident) => { Some(Category::$category) };
     (
         $(
             $(#[$attribute:meta])*
             $variant:ident($arguments:ty) $(= $name:literal [$($format:ident),+])?
-                => ($group:literal, $canonical:literal),
+                => ($group:literal, $canonical:literal $(, $category:ident)?),
         )*
     ) => {
         /// The parsed subcommand with its arguments.
@@ -116,6 +118,7 @@ macro_rules! commands {
                     group: $group,
                     name: $canonical,
                     identifier: commands!(@identifier $canonical $(, $name)?),
+                    category: commands!(@category $($category)?),
                 },
             )*
         ];
@@ -124,17 +127,89 @@ macro_rules! commands {
 
 command_catalog!(commands);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Category {
+    AnalyzeOverview,
+    AnalyzeProtocol,
+    AnalyzeSecurity,
+    AnalyzeGovernance,
+    NetworkPassive,
+    NetworkPacketIo,
+    NetworkActive,
+    NetworkDifferential,
+}
+
+impl Category {
+    pub(crate) const fn heading(self) -> &'static str {
+        match self {
+            Self::AnalyzeOverview => "Capture overview and comparison",
+            Self::AnalyzeProtocol => "Protocol inspection",
+            Self::AnalyzeSecurity => "Security hunting",
+            Self::AnalyzeGovernance => "Engagement governance",
+            Self::NetworkPassive => "Passive inspection and readiness",
+            Self::NetworkPacketIo => "Live packet I/O",
+            Self::NetworkActive => "Active discovery and auditing",
+            Self::NetworkDifferential => "Differential campaigns",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn group(self) -> &'static str {
+        match self {
+            Self::AnalyzeOverview
+            | Self::AnalyzeProtocol
+            | Self::AnalyzeSecurity
+            | Self::AnalyzeGovernance => "analyze",
+            Self::NetworkPassive
+            | Self::NetworkPacketIo
+            | Self::NetworkActive
+            | Self::NetworkDifferential => "network",
+        }
+    }
+}
+
+pub(crate) const ANALYZE_CATEGORIES: &[Category] = &[
+    Category::AnalyzeOverview,
+    Category::AnalyzeProtocol,
+    Category::AnalyzeSecurity,
+    Category::AnalyzeGovernance,
+];
+
+pub(crate) const NETWORK_CATEGORIES: &[Category] = &[
+    Category::NetworkPassive,
+    Category::NetworkPacketIo,
+    Category::NetworkActive,
+    Category::NetworkDifferential,
+];
+
 /// Workflow placement and compact identifiers used in machine output.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
     pub(crate) group: &'static str,
     pub(crate) name: &'static str,
     pub(crate) identifier: &'static str,
+    pub(crate) category: Option<Category>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Alias {
+    group: &'static str,
+    name: &'static str,
+    target_identifier: &'static str,
+}
+
+const ALIASES: &[Alias] = &[Alias {
+    group: "analyze",
+    name: "scrub",
+    target_identifier: "scrub",
+}];
 
 pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("packet", "Construct, inspect, fragment, and fuzz packets"),
-    ("files", "Read, combine, rewrite, and export capture files"),
+    (
+        "files",
+        "Read, combine, rewrite, scrub, and export capture files",
+    ),
     ("analyze", "Analyze captured traffic and compare forwarding"),
     (
         "network",
@@ -158,6 +233,19 @@ pub(crate) fn entry(identifier: &str) -> Option<&'static Entry> {
         .find(|entry| entry.identifier == identifier)
 }
 
+pub(crate) fn resolve_identifier(group: &str, name: &str) -> Option<&'static str> {
+    INVENTORY
+        .iter()
+        .find(|entry| entry.group == group && entry.name == name)
+        .map(|entry| entry.identifier)
+        .or_else(|| {
+            ALIASES
+                .iter()
+                .find(|alias| alias.group == group && alias.name == name)
+                .map(|alias| alias.target_identifier)
+        })
+}
+
 impl clap::FromArgMatches for CommandLine {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let (name, values) = matches
@@ -166,11 +254,9 @@ impl clap::FromArgMatches for CommandLine {
         let (leaf, leaf_values) = values
             .subcommand()
             .ok_or_else(|| clap::Error::new(clap::error::ErrorKind::MissingSubcommand))?;
-        let selected = INVENTORY
-            .iter()
-            .find(|entry| entry.group == name && entry.name == leaf)
+        let identifier = resolve_identifier(name, leaf)
             .ok_or_else(|| clap::Error::new(clap::error::ErrorKind::InvalidSubcommand))?;
-        Self::from_leaf(selected.identifier, leaf_values)
+        Self::from_leaf(identifier, leaf_values)
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
@@ -195,7 +281,16 @@ impl clap::Subcommand for CommandLine {
                     .clone();
                 workflow = workflow.subcommand(help::leaf(leaf.name(entry.name), entry));
             }
-            command = command.subcommand(workflow);
+            for alias in ALIASES.iter().filter(|alias| alias.group == *group) {
+                let target = entry(alias.target_identifier).expect("registered alias target");
+                let leaf = leaves
+                    .find_subcommand(alias.target_identifier)
+                    .expect("registered command")
+                    .clone();
+                workflow =
+                    workflow.subcommand(help::leaf(leaf.name(alias.name), target).hide(true));
+            }
+            command = command.subcommand(help::group(workflow, group));
         }
         command
     }
@@ -211,8 +306,49 @@ impl clap::Subcommand for CommandLine {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, PUBLISHED};
+    use super::{
+        ANALYZE_CATEGORIES, Command, INVENTORY, NETWORK_CATEGORIES, PUBLISHED, resolve_identifier,
+    };
     use std::collections::BTreeSet;
+
+    #[test]
+    fn every_analyze_and_network_entry_has_matching_category() {
+        for entry in INVENTORY {
+            match entry.group {
+                "analyze" | "network" => {
+                    let category = entry
+                        .category
+                        .unwrap_or_else(|| panic!("{} lacks a workflow category", entry.path()));
+                    assert_eq!(category.group(), entry.group, "{}", entry.path());
+                }
+                _ => assert_eq!(entry.category, None, "{}", entry.path()),
+            }
+        }
+        for (group, categories) in [
+            ("analyze", ANALYZE_CATEGORIES),
+            ("network", NETWORK_CATEGORIES),
+        ] {
+            for category in categories {
+                assert_eq!(category.group(), group);
+                assert!(
+                    INVENTORY
+                        .iter()
+                        .any(|entry| entry.group == group && entry.category == Some(*category)),
+                    "category {} has no commands",
+                    category.heading()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_identifier_handles_canonical_and_alias_paths() {
+        assert_eq!(resolve_identifier("files", "scrub"), Some("scrub"));
+        assert_eq!(resolve_identifier("analyze", "scrub"), Some("scrub"));
+        assert_eq!(resolve_identifier("analyze", "dns"), Some("dns-read"));
+        assert_eq!(resolve_identifier("network", "dns"), Some("dns"));
+        assert_eq!(resolve_identifier("files", "nonexistent"), None);
+    }
 
     #[test]
     fn published_rows_cover_every_command_exactly() {

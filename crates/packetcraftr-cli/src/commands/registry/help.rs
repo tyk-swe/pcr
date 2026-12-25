@@ -3,7 +3,7 @@
 
 //! Presentation metadata layered over command-owned argument definitions.
 
-use super::{Command, Entry};
+use super::{ANALYZE_CATEGORIES, Command, Entry, INVENTORY, NETWORK_CATEGORIES};
 
 const SHORT_HELP_HIDDEN: &[&str] = &[
     "tls-port",
@@ -91,6 +91,50 @@ fn heading(name: &str) -> &'static str {
     } else {
         "Operation"
     }
+}
+
+pub(super) fn group(command: clap::Command, group: &str) -> clap::Command {
+    let categories = match group {
+        "analyze" => ANALYZE_CATEGORIES,
+        "network" => NETWORK_CATEGORIES,
+        _ => return command,
+    };
+    let width = INVENTORY
+        .iter()
+        .filter(|entry| entry.group == group)
+        .map(|entry| entry.name.len())
+        .max()
+        .unwrap_or(0);
+    let sections = categories
+        .iter()
+        .map(|category| {
+            let rows = INVENTORY
+                .iter()
+                .filter(|entry| entry.group == group && entry.category == Some(*category))
+                .map(|entry| {
+                    let about = command
+                        .find_subcommand(entry.name)
+                        .and_then(clap::Command::get_about)
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    format!("\n  {:<width$}  {about}", entry.name)
+                })
+                .collect::<String>();
+            format!("{}:{rows}", category.heading())
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let template = format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{sections}\n\nOptions:\n{{options}}{{after-help}}"
+    );
+    command
+        .help_template(template)
+        .after_help(format!(
+            "Run `packetcraftr {group} <command> --help` for command options, or --help for all global options."
+        ))
+        .after_long_help(format!(
+            "Run `packetcraftr {group} <command> --help` for command-specific options, formats, and examples."
+        ))
 }
 
 fn show_in_short_help(arg: &clap::Arg, name: &str, section: &str) -> bool {
@@ -286,6 +330,232 @@ mod tests {
         assert!(section.contains("--every <N>"));
     }
 
+    fn rendered_group_help(group: &str, long: bool) -> String {
+        let mut command = crate::app::cli::Cli::command();
+        command.build();
+        let mut subcommand = command
+            .find_subcommand(group)
+            .unwrap_or_else(|| panic!("{group} group is registered"))
+            .clone();
+        let raw = if long {
+            subcommand.render_long_help().to_string()
+        } else {
+            subcommand.render_help().to_string()
+        };
+        anstream::adapter::strip_str(&raw).to_string()
+    }
+
+    fn section_commands(rendered: &str, heading: &str) -> Vec<String> {
+        let (_, tail) = rendered
+            .split_once(&format!("{heading}:\n"))
+            .unwrap_or_else(|| panic!("missing heading `{heading}:` in:\n{rendered}"));
+        tail.lines()
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+            .collect()
+    }
+
+    fn assert_group_categories(group: &str, expected: &[(&str, &[&str])]) -> (String, String) {
+        let long = rendered_group_help(group, true);
+        let short = rendered_group_help(group, false);
+        for rendered in [&long, &short] {
+            assert!(
+                !rendered.contains("\nCommands:\n"),
+                "unexpected flat list:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("--force-binary-stdout") == (rendered == &long),
+                "only long {group} help should list every global option:\n{rendered}"
+            );
+        }
+        let positions: Vec<usize> = expected
+            .iter()
+            .map(|(heading, _)| {
+                long.find(&format!("{heading}:\n"))
+                    .unwrap_or_else(|| panic!("missing heading `{heading}`"))
+            })
+            .collect();
+        assert!(
+            positions.is_sorted(),
+            "{group} headings out of order: {positions:?}"
+        );
+        for (heading, commands) in expected {
+            assert_eq!(
+                section_commands(&long, heading),
+                *commands,
+                "mismatch under `{heading}`"
+            );
+            assert_eq!(section_commands(&short, heading), *commands);
+        }
+        let listed: usize = expected.iter().map(|(_, commands)| commands.len()).sum();
+        let visible = super::INVENTORY
+            .iter()
+            .filter(|entry| entry.group == group)
+            .count();
+        assert_eq!(
+            listed, visible,
+            "{group} categories must list every command"
+        );
+        (long, short)
+    }
+
+    #[test]
+    fn analyze_help_groups_subcommands_into_workflow_categories_and_hides_scrub() {
+        let (long, short) = assert_group_categories(
+            "analyze",
+            &[
+                (
+                    "Capture overview and comparison",
+                    &[
+                        "stats",
+                        "inventory",
+                        "expert",
+                        "follow",
+                        "capture-diff",
+                        "capture-fidelity",
+                        "verify-forwarding",
+                        "tcp-vantage",
+                    ],
+                ),
+                (
+                    "Protocol inspection",
+                    &["dns", "http", "http2", "http3", "messages", "quic", "tls"],
+                ),
+                (
+                    "Security hunting",
+                    &[
+                        "hunt",
+                        "beacons",
+                        "dns-anomalies",
+                        "first-hop",
+                        "defender-view",
+                    ],
+                ),
+                (
+                    "Engagement governance",
+                    &[
+                        "report",
+                        "journal-build",
+                        "journal-verify",
+                        "bundle-verify",
+                        "retest-plan",
+                        "findings-diff",
+                        "scan-diff",
+                    ],
+                ),
+            ],
+        );
+        assert!(!long.contains("\n  scrub "));
+        assert!(!short.contains("\n  scrub "));
+    }
+
+    #[test]
+    fn network_help_groups_subcommands_into_workflow_categories() {
+        assert_group_categories(
+            "network",
+            &[
+                (
+                    "Passive inspection and readiness",
+                    &["preflight", "interfaces", "routes", "plan"],
+                ),
+                (
+                    "Live packet I/O",
+                    &["capture", "send", "exchange", "replay"],
+                ),
+                (
+                    "Active discovery and auditing",
+                    &[
+                        "scan",
+                        "identify",
+                        "identify-os",
+                        "traceroute",
+                        "dns",
+                        "audit-http",
+                        "audit-tls",
+                    ],
+                ),
+                (
+                    "Differential campaigns",
+                    &[
+                        "differential",
+                        "differential-responder",
+                        "differential-join",
+                        "nat-mapping",
+                    ],
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn files_help_lists_scrub_alongside_capture_file_commands() {
+        let long = rendered_group_help("files", true);
+        let actual = section_commands(&long, "Commands");
+        assert_eq!(
+            actual,
+            vec![
+                "read", "merge", "rewrite", "scrub", "export", "split", "dedup", "help"
+            ]
+        );
+    }
+
+    #[test]
+    fn all_group_and_subcommand_about_strings_have_consistent_punctuation() {
+        let mut root = crate::app::cli::Cli::command();
+        root.build();
+        for group in root
+            .get_subcommands()
+            .filter(|cmd| cmd.get_name() != "help")
+        {
+            let about = group
+                .get_about()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert!(
+                !about.is_empty(),
+                "group {} missing about",
+                group.get_name()
+            );
+            assert!(
+                about.starts_with(|c: char| c.is_ascii_uppercase()),
+                "group {} about should start uppercase: {about:?}",
+                group.get_name()
+            );
+            assert!(
+                !about.ends_with('.'),
+                "group {} about should not end with a period: {about:?}",
+                group.get_name()
+            );
+            for leaf in group
+                .get_subcommands()
+                .filter(|cmd| cmd.get_name() != "help" && !cmd.is_hide_set())
+            {
+                let leaf_about = leaf
+                    .get_about()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                assert!(
+                    !leaf_about.is_empty(),
+                    "{} {} missing about",
+                    group.get_name(),
+                    leaf.get_name()
+                );
+                assert!(
+                    leaf_about.starts_with(|c: char| c.is_ascii_uppercase()),
+                    "{} {} about should start uppercase: {leaf_about:?}",
+                    group.get_name(),
+                    leaf.get_name()
+                );
+                assert!(
+                    !leaf_about.ends_with('.'),
+                    "{} {} about should not end with a period: {leaf_about:?}",
+                    group.get_name(),
+                    leaf.get_name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn short_help_surfaces_all_example_flags_and_preserves_indentation() {
         let mut root = crate::app::cli::Cli::command();
@@ -297,7 +567,7 @@ mod tests {
             .flat_map(|group| {
                 group
                     .get_subcommands()
-                    .filter(|leaf| leaf.get_name() != "help")
+                    .filter(|leaf| leaf.get_name() != "help" && !leaf.is_hide_set())
                     .map(move |leaf| {
                         (
                             format!("{} {}", group.get_name(), leaf.get_name()),

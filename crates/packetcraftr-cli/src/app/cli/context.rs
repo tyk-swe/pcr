@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use clap::ValueEnum;
 
-use crate::commands::registry::INVENTORY;
+use crate::commands::registry::{INVENTORY, resolve_identifier};
 use crate::output;
 
 use super::{ColorChoice, Format};
@@ -81,12 +81,9 @@ pub(crate) fn parse(arguments: &[OsString]) -> Context {
                     .map_or(CommandScan::Done(None), |entry| {
                         CommandScan::NeedLeaf(entry.group)
                     }),
-                CommandScan::NeedLeaf(group) => CommandScan::Done(
-                    INVENTORY
-                        .iter()
-                        .find(|entry| entry.group == group && entry.name == token)
-                        .and_then(|entry| parse_command(entry.identifier)),
-                ),
+                CommandScan::NeedLeaf(group) => {
+                    CommandScan::Done(resolve_identifier(group, token).and_then(parse_command))
+                }
                 CommandScan::Done(command) => CommandScan::Done(command),
             };
         }

@@ -86,7 +86,7 @@ macro_rules! published_commands {
         $(
             $(#[$attribute:meta])*
             $variant:ident($arguments:ty) $(= $name:literal [$($format:ident),+])?
-                => ($group:literal, $canonical:literal),
+                => ($group:literal, $canonical:literal $(, $category:ident)?),
         )*
     ) => {
         /// CLI command identifier frozen into the output schema.

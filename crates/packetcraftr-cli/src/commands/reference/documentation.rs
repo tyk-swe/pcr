@@ -138,7 +138,7 @@ fn render_man_pages(
     rendered.push((destination, bytes));
     for command in command
         .get_subcommands()
-        .filter(|command| command.get_name() != "help")
+        .filter(|command| command.get_name() != "help" && !command.is_hide_set())
     {
         render_man_pages(command, directory, rendered)?;
     }

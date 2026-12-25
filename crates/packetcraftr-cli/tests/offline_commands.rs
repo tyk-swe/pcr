@@ -9884,6 +9884,7 @@ fn leaf_help_lists_only_supported_output_formats() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn capture_fidelity_json_preserves_skew_above_u64_max() {
     fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {

@@ -569,40 +569,45 @@ class RepositoryTests(unittest.TestCase):
 
     def test_historical_v23_and_current_v24_envelopes_validate_with_real_schema_resolution(self):
         jsonschema = checker.load_jsonschema()
-        from referencing import Registry, Resource
+        common = json.loads((ROOT / checker.COMMON_SCHEMA).read_text(encoding='utf-8'))
+        common_prefix = f'{checker.COMMON_URN}#/$defs/'
+        local_prefix = '#/$defs/'
 
-        schema_paths = (
-            'schemas/historical/packetcraftr.output.v23.schema.json',
-            'schemas/packetcraftr.output.v24.schema.json',
-            'schemas/output/common.v1.schema.json',
-            'schemas/output/build.v1.schema.json',
-            'schemas/output/info.v1.schema.json',
-            'schemas/output/capture-fidelity.v1.schema.json',
-        )
-        loaded = {
-            relative: json.loads((ROOT / relative).read_text(encoding='utf-8'))
-            for relative in schema_paths
+        def rewrite_refs(node, *, inside_common):
+            if isinstance(node, dict):
+                out = {}
+                for key, value in node.items():
+                    if key == '$ref' and isinstance(value, str):
+                        if value.startswith(common_prefix):
+                            out[key] = f'#/$defs/__common__{value[len(common_prefix):]}'
+                        elif inside_common and value.startswith(local_prefix):
+                            out[key] = f'#/$defs/__common__{value[len(local_prefix):]}'
+                        else:
+                            out[key] = value
+                    else:
+                        out[key] = rewrite_refs(value, inside_common=inside_common)
+                return out
+            if isinstance(node, list):
+                return [rewrite_refs(item, inside_common=inside_common) for item in node]
+            return node
+
+        common_defs = {
+            f'__common__{name}': rewrite_refs(defn, inside_common=True)
+            for name, defn in common.get('$defs', {}).items()
         }
-        registry = Registry().with_resources(
-            (schema['$id'], Resource.from_contents(schema))
-            for schema in loaded.values()
-        )
-        v23_validator = jsonschema.Draft202012Validator(
-            loaded['schemas/historical/packetcraftr.output.v23.schema.json'],
-            registry=registry,
-        )
-        v24_validator = jsonschema.Draft202012Validator(
-            loaded['schemas/packetcraftr.output.v24.schema.json'],
-            registry=registry,
-        )
-        build_validator = jsonschema.Draft202012Validator(
-            loaded['schemas/output/build.v1.schema.json'],
-            registry=registry,
-        )
-        fidelity_validator = jsonschema.Draft202012Validator(
-            loaded['schemas/output/capture-fidelity.v1.schema.json'],
-            registry=registry,
-        )
+
+        def make_validator(relative):
+            raw = json.loads((ROOT / relative).read_text(encoding='utf-8'))
+            scoped = rewrite_refs(raw, inside_common=False)
+            defs = dict(common_defs)
+            defs.update(scoped.get('$defs', {}))
+            scoped['$defs'] = defs
+            return jsonschema.Draft202012Validator(scoped)
+
+        v23_validator = make_validator('schemas/historical/packetcraftr.output.v23.schema.json')
+        v24_validator = make_validator('schemas/packetcraftr.output.v24.schema.json')
+        build_validator = make_validator('schemas/output/build.v1.schema.json')
+        fidelity_validator = make_validator('schemas/output/capture-fidelity.v1.schema.json')
 
         examples = ROOT / 'examples/documents'
         build_v24 = json.loads((examples / 'output-build-success.json').read_text(encoding='utf-8'))

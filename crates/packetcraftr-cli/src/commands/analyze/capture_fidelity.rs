@@ -126,3 +126,28 @@ impl Spec for CaptureFidelity {
         Ok(CommandExit::SUCCESS)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::output::Report;
+
+    #[test]
+    fn report_serializes_u128_skew_values_losslessly() {
+        let wide_skew = u128::from(u64::MAX) + 1_000;
+        let report = Report {
+            operator_frames: 1,
+            sensor_frames: 1,
+            exact_matches: 1,
+            truncated_matches: 0,
+            operator_only: 0,
+            sensor_only: 0,
+            visibility_percent: Some(100.0),
+            link_type_mismatches: 0,
+            max_abs_skew_ms: Some(u128::MAX),
+            median_abs_skew_ms: Some(wide_skew),
+        };
+        let encoded = serde_json::to_string(&report).expect("serialize wide skew report");
+        assert!(encoded.contains(&format!("\"max_abs_skew_ms\":{}", u128::MAX)));
+        assert!(encoded.contains(&format!("\"median_abs_skew_ms\":{wide_skew}")));
+    }
+}

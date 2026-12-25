@@ -10,14 +10,10 @@ use super::sanitize::terminal_safe;
 const HEX_DUMP_ROW_BYTES: usize = 16;
 const HEX_DUMP_HALF_ROW: usize = 8;
 const INLINE_HEX_MAX_BYTES: usize = 16;
-const BYTE_ARRAY_MIN_LEN: usize = 4;
 const INLINE_ARRAY_MAX_WIDTH: usize = 80;
 const INDENT_STEP: usize = 2;
 
 pub(crate) fn format_hex_dump(bytes: &[u8], indent: &str) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
     let rows = bytes.len().div_ceil(HEX_DUMP_ROW_BYTES);
     let mut out = String::with_capacity(rows * (indent.len() + 75));
     for (row_index, chunk) in bytes.chunks(HEX_DUMP_ROW_BYTES).enumerate() {
@@ -33,60 +29,60 @@ pub(crate) fn format_hex_dump(bytes: &[u8], indent: &str) -> String {
             if i == HEX_DUMP_HALF_ROW {
                 out.push(' ');
             }
-            if let Some(&byte) = chunk.get(i) {
-                let _ = write!(out, "{byte:02x}");
-            } else {
-                out.push_str("  ");
+            match chunk.get(i) {
+                Some(byte) => {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                None => out.push_str("  "),
             }
         }
         out.push_str("  |");
-        for &byte in chunk {
-            let ch = if matches!(byte, 0x20..=0x7e) {
+        out.extend(chunk.iter().map(|&byte| {
+            if matches!(byte, 0x20..=0x7e) {
                 char::from(byte)
             } else {
                 '.'
-            };
-            out.push(ch);
-        }
+            }
+        }));
         out.push('|');
     }
     out
 }
 
+/// Renders a JSON value as indented `key: value` lines.
+///
+/// Arrays render as hex only inside a `{"type": "bytes" | "mac", "value": [...]}` field, and
+/// strings that could read as another value, such as `"false"` or `"a, b"`, keep JSON quotes.
 pub(crate) fn format_value(value: &Value, indent: usize) -> String {
     let mut out = String::new();
-    write_root_value(&mut out, value, indent);
+    match value {
+        Value::Object(map) if !map.is_empty() => write_entries(&mut out, map, indent, false),
+        Value::Array(items) if !items.is_empty() => {
+            match format_inline_array(items, indent * INDENT_STEP) {
+                Some(inline) => {
+                    write_indent(&mut out, indent);
+                    out.push_str(&inline);
+                }
+                None => write_items(&mut out, items, indent),
+            }
+        }
+        scalar => {
+            write_indent(&mut out, indent);
+            write_scalar(&mut out, scalar);
+        }
+    }
     out
 }
 
 pub(crate) fn format_labeled_value(key: &str, value: &Value, indent: usize) -> String {
     let mut out = String::new();
-    write_key_value(&mut out, key, value, indent, is_byte_key(key));
+    write_indent(&mut out, indent);
+    write_entry(&mut out, key, value, indent, false);
     out
 }
 
-fn write_root_value(out: &mut String, value: &Value, indent: usize) {
-    match value {
-        Value::Object(map) if !map.is_empty() => write_object_entries(out, map, indent),
-        Value::Array(items) if !items.is_empty() => {
-            if let Some(bytes) = as_byte_array(items, false) {
-                write_indent(out, indent);
-                write_byte_array(out, &bytes, indent);
-            } else if let Some(inline) = format_inline_scalar_array(items, indent * INDENT_STEP) {
-                write_indent(out, indent);
-                out.push_str(&inline);
-            } else {
-                write_array_items(out, items, indent);
-            }
-        }
-        _ => {
-            write_indent(out, indent);
-            out.push_str(&format_scalar(value));
-        }
-    }
-}
-
-fn write_object_entries(out: &mut String, map: &Map<String, Value>, indent: usize) {
+/// With `first_inline`, the first entry continues a `- ` list marker already on the line.
+fn write_entries(out: &mut String, map: &Map<String, Value>, indent: usize, first_inline: bool) {
     let typed_bytes = map
         .get("type")
         .and_then(Value::as_str)
@@ -95,52 +91,48 @@ fn write_object_entries(out: &mut String, map: &Map<String, Value>, indent: usiz
         if index > 0 {
             out.push('\n');
         }
-        let byte_hint = (typed_bytes && key == "value") || is_byte_key(key);
-        write_key_value(out, key, value, indent, byte_hint);
+        if index > 0 || !first_inline {
+            write_indent(out, indent);
+        }
+        write_entry(out, key, value, indent, typed_bytes && key == "value");
     }
 }
 
-fn write_key_value(out: &mut String, key: &str, value: &Value, indent: usize, byte_hint: bool) {
+fn write_entry(out: &mut String, key: &str, value: &Value, indent: usize, bytes: bool) {
     let safe_key = terminal_safe(key);
-    write_indent(out, indent);
     out.push_str(&safe_key);
     out.push(':');
-    let prefix_width = indent * INDENT_STEP + safe_key.len() + 2;
-    write_value_after_colon(out, value, indent, prefix_width, byte_hint);
-}
-
-fn write_value_after_colon(
-    out: &mut String,
-    value: &Value,
-    indent: usize,
-    prefix_width: usize,
-    byte_hint: bool,
-) {
     match value {
         Value::Object(map) if !map.is_empty() => {
             out.push('\n');
-            write_object_entries(out, map, indent + 1);
+            write_entries(out, map, indent + 1, false);
         }
         Value::Array(items) if !items.is_empty() => {
-            if let Some(bytes) = as_byte_array(items, byte_hint) {
+            if let Some(bytes) = bytes.then(|| as_bytes(items)).flatten() {
                 out.push(' ');
-                write_byte_array(out, &bytes, indent);
-            } else if let Some(inline) = format_inline_scalar_array(items, prefix_width) {
-                out.push(' ');
-                out.push_str(&inline);
-            } else {
-                out.push('\n');
-                write_array_items(out, items, indent + 1);
+                write_bytes(out, &bytes, indent);
+                return;
+            }
+            let prefix_width = indent * INDENT_STEP + safe_key.len() + 2;
+            match format_inline_array(items, prefix_width) {
+                Some(inline) => {
+                    out.push(' ');
+                    out.push_str(&inline);
+                }
+                None => {
+                    out.push('\n');
+                    write_items(out, items, indent + 1);
+                }
             }
         }
-        _ => {
+        scalar => {
             out.push(' ');
-            out.push_str(&format_scalar(value));
+            write_scalar(out, scalar);
         }
     }
 }
 
-fn write_array_items(out: &mut String, items: &[Value], indent: usize) {
+fn write_items(out: &mut String, items: &[Value], indent: usize) {
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -148,48 +140,25 @@ fn write_array_items(out: &mut String, items: &[Value], indent: usize) {
         write_indent(out, indent);
         out.push_str("- ");
         match item {
-            Value::Object(map) if !map.is_empty() => {
-                let typed_bytes = map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| matches!(kind, "bytes" | "mac"));
-                for (entry_index, (key, value)) in map.iter().enumerate() {
-                    let byte_hint = (typed_bytes && key == "value") || is_byte_key(key);
-                    if entry_index == 0 {
-                        let safe_key = terminal_safe(key);
-                        out.push_str(&safe_key);
-                        out.push(':');
-                        let prefix_width = (indent + 1) * INDENT_STEP + safe_key.len() + 2;
-                        write_value_after_colon(out, value, indent + 1, prefix_width, byte_hint);
-                    } else {
+            Value::Object(map) if !map.is_empty() => write_entries(out, map, indent + 1, true),
+            Value::Array(nested) if !nested.is_empty() => {
+                match format_inline_array(nested, (indent + 1) * INDENT_STEP) {
+                    Some(inline) => out.push_str(&inline),
+                    None => {
                         out.push('\n');
-                        write_key_value(out, key, value, indent + 1, byte_hint);
+                        write_items(out, nested, indent + 1);
                     }
                 }
             }
-            Value::Array(nested) if !nested.is_empty() => {
-                if let Some(bytes) = as_byte_array(nested, false) {
-                    write_byte_array(out, &bytes, indent + 1);
-                } else if let Some(inline) =
-                    format_inline_scalar_array(nested, (indent + 1) * INDENT_STEP)
-                {
-                    out.push_str(&inline);
-                } else {
-                    out.push('\n');
-                    write_array_items(out, nested, indent + 1);
-                }
-            }
-            _ => out.push_str(&format_scalar(item)),
+            scalar => write_scalar(out, scalar),
         }
     }
 }
 
-fn write_byte_array(out: &mut String, bytes: &[u8], indent: usize) {
+fn write_bytes(out: &mut String, bytes: &[u8], indent: usize) {
     let unit = if bytes.len() == 1 { "byte" } else { "bytes" };
     if bytes.len() <= INLINE_HEX_MAX_BYTES {
-        for &byte in bytes {
-            let _ = write!(out, "{byte:02x}");
-        }
+        write_hex(out, bytes);
         let _ = write!(out, " ({} {unit})", bytes.len());
         return;
     }
@@ -197,63 +166,67 @@ fn write_byte_array(out: &mut String, bytes: &[u8], indent: usize) {
     for chunk in bytes.chunks(INLINE_HEX_MAX_BYTES) {
         out.push('\n');
         write_indent(out, indent + 1);
-        for &byte in chunk {
-            let _ = write!(out, "{byte:02x}");
-        }
+        write_hex(out, chunk);
     }
 }
 
-fn as_byte_array(items: &[Value], byte_hint: bool) -> Option<Vec<u8>> {
-    if items.is_empty() || (!byte_hint && items.len() < BYTE_ARRAY_MIN_LEN) {
-        return None;
+fn write_hex(out: &mut String, bytes: &[u8]) {
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
     }
+}
+
+fn as_bytes(items: &[Value]) -> Option<Vec<u8>> {
     items
         .iter()
         .map(|item| item.as_u64().and_then(|number| u8::try_from(number).ok()))
         .collect()
 }
 
-fn format_inline_scalar_array(items: &[Value], prefix_width: usize) -> Option<String> {
-    if !items.iter().all(is_scalar) {
-        return None;
+fn format_inline_array(items: &[Value], prefix_width: usize) -> Option<String> {
+    let mut inline = String::from("[");
+    for (index, item) in items.iter().enumerate() {
+        if matches!(item, Value::Array(_) | Value::Object(_)) {
+            return None;
+        }
+        if index > 0 {
+            inline.push_str(", ");
+        }
+        write_scalar(&mut inline, item);
     }
-    let rendered = items
-        .iter()
-        .map(format_scalar)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let inline = format!("[{rendered}]");
+    inline.push(']');
     (prefix_width + inline.len() <= INLINE_ARRAY_MAX_WIDTH).then_some(inline)
 }
 
-const fn is_scalar(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
-    )
-}
-
-fn format_scalar(value: &Value) -> String {
+fn write_scalar(out: &mut String, value: &Value) {
     match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) if text.is_empty() => "\"\"".to_owned(),
-        Value::String(text) => terminal_safe(text),
-        Value::Array(items) if items.is_empty() => "[]".to_owned(),
-        Value::Object(map) if map.is_empty() => "{}".to_owned(),
-        Value::Array(_) | Value::Object(_) => String::new(),
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => {
+            let _ = write!(out, "{flag}");
+        }
+        Value::Number(number) => {
+            let _ = write!(out, "{number}");
+        }
+        Value::String(text) if is_plain(text) => out.push_str(text),
+        Value::String(_) => out.push_str(&terminal_safe(&value.to_string())),
+        Value::Array(_) => out.push_str("[]"),
+        Value::Object(_) => out.push_str("{}"),
     }
 }
 
-fn is_byte_key(key: &str) -> bool {
-    matches!(key, "bytes" | "payload" | "raw")
+/// Whether a string can print bare without reading as a number, keyword, list, or byte count.
+fn is_plain(text: &str) -> bool {
+    !text.is_empty()
+        && !matches!(text, "null" | "true" | "false")
+        && text.parse::<f64>().is_err()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'/' | b':' | b'@' | b'+' | b'-')
+        })
 }
 
 fn write_indent(out: &mut String, indent: usize) {
-    for _ in 0..indent * INDENT_STEP {
-        out.push(' ');
-    }
+    out.extend(std::iter::repeat_n(' ', indent * INDENT_STEP));
 }
 
 #[cfg(test)]
@@ -318,31 +291,134 @@ mod tests {
             "empty_list": [],
             "empty_map": {}
         });
-        let rendered = format_value(&value, 1);
-        assert!(rendered.contains("  schema: packetcraftr.packet/v1"));
-        assert!(rendered.contains("    - fields:"));
-        assert!(rendered.contains("      protocol: ethernet"));
-        assert!(rendered.contains("          value: 4500001c0001 (6 bytes)"));
-        assert!(rendered.contains("          value: 4142 (2 bytes)"));
-        assert!(rendered.contains("  ports: [53, 443]"));
-        assert!(rendered.contains("  empty_list: []"));
-        assert!(rendered.contains("  empty_map: {}"));
-        assert!(!rendered.contains("{\n"));
+        assert_eq!(
+            format_value(&value, 1),
+            [
+                "  empty_list: []",
+                "  empty_map: {}",
+                "  layers:",
+                "    - fields:",
+                "        destination:",
+                "          type: mac",
+                "          value: 4500001c0001 (6 bytes)",
+                "        ether_type:",
+                "          type: unsigned",
+                "          value: 49152",
+                "      protocol: ethernet",
+                "    - fields:",
+                "        bytes:",
+                "          type: bytes",
+                "          value: 4142 (2 bytes)",
+                "      protocol: raw",
+                "  ports: [53, 443]",
+                "  schema: packetcraftr.packet/v1",
+            ]
+            .join("\n")
+        );
     }
 
     #[test]
-    fn value_formatter_wraps_large_byte_arrays_and_sanitizes_control_chars() {
+    fn value_formatter_wraps_large_byte_fields_and_sanitizes_control_chars() {
         let payload: Vec<u8> = (0u8..32u8).collect();
         let value = json!({
-            "payload": payload,
-            "note": "line1\nline2\u{1b}[31m"
+            "payload": {"type": "bytes", "value": payload},
+            "note": "line1\nline2\u{1b}[31m\u{202e}"
         });
-        let rendered = format_value(&value, 1);
-        assert!(rendered.contains("  payload: (32 bytes)\n"));
-        assert!(rendered.contains("    000102030405060708090a0b0c0d0e0f\n"));
-        assert!(rendered.contains("    101112131415161718191a1b1c1d1e1f"));
-        assert!(rendered.contains("  note: line1\\nline2\\u{1b}[31m"));
-        assert!(rendered.lines().all(|line| line.len() <= 80));
+        assert_eq!(
+            format_value(&value, 1),
+            [
+                "  note: \"line1\\nline2\\u001b[31m\\u{202e}\"",
+                "  payload:",
+                "    type: bytes",
+                "    value: (32 bytes)",
+                "      000102030405060708090a0b0c0d0e0f",
+                "      101112131415161718191a1b1c1d1e1f",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn value_formatter_keeps_unmarked_numeric_arrays_as_numbers() {
+        let value = json!({
+            "frames": [1, 2, 3, 4],
+            "bytes": [1, 2, 3, 4],
+            "nested": [[1, 2, 3, 4]],
+            "value": [1, 2, 3, 4],
+            "wrong_type": {"type": "unsigned", "value": [1, 2, 3, 4]},
+            "out_of_range": {"type": "bytes", "value": [1, 256]}
+        });
+        assert_eq!(
+            format_value(&value, 0),
+            [
+                "bytes: [1, 2, 3, 4]",
+                "frames: [1, 2, 3, 4]",
+                "nested:",
+                "  - [1, 2, 3, 4]",
+                "out_of_range:",
+                "  type: bytes",
+                "  value: [1, 256]",
+                "value: [1, 2, 3, 4]",
+                "wrong_type:",
+                "  type: unsigned",
+                "  value: [1, 2, 3, 4]",
+            ]
+            .join("\n")
+        );
+        assert_eq!(format_value(&json!([1, 2, 3, 4]), 0), "[1, 2, 3, 4]");
+    }
+
+    #[test]
+    fn value_formatter_quotes_strings_that_would_read_as_other_values() {
+        let value = json!({
+            "flag": false,
+            "flag_text": "false",
+            "count": 7,
+            "count_text": "7",
+            "none": null,
+            "none_text": "null",
+            "empty": "",
+            "padded": " x",
+            "list": ["a, b", "c"],
+            "bytes_text": "4142 (2 bytes)",
+            "object_text": "{}",
+            "plain": "api.example.test:443"
+        });
+        assert_eq!(
+            format_value(&value, 0),
+            [
+                "bytes_text: \"4142 (2 bytes)\"",
+                "count: 7",
+                "count_text: \"7\"",
+                "empty: \"\"",
+                "flag: false",
+                "flag_text: \"false\"",
+                "list: [\"a, b\", c]",
+                "none: null",
+                "none_text: \"null\"",
+                "object_text: \"{}\"",
+                "padded: \" x\"",
+                "plain: api.example.test:443",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn value_formatter_breaks_wide_arrays_into_items() {
+        let names: Vec<String> = (0..12)
+            .map(|index| format!("host{index:02}.test"))
+            .collect();
+        let value = json!({ "names": names, "rows": [{"a": 1, "b": [true]}] });
+        let rendered = format_value(&value, 0);
+        assert!(
+            rendered.starts_with("names:\n  - host00.test\n  - host01.test\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.ends_with("rows:\n  - a: 1\n    b: [true]"),
+            "{rendered}"
+        );
     }
 
     #[test]

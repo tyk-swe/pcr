@@ -115,11 +115,13 @@ pub(crate) fn write_details(
     if !presentation.verbose {
         return Ok(());
     }
-    let json_value = serde_json::to_value(value).map_err(|error| {
-        CliError::new(Kind::Internal, format!("cannot render {label}: {error}"))
-    })?;
+    let text = serde_json::to_value(value)
+        .map(|value| format_value(&value, 1))
+        .map_err(|error| {
+            CliError::new(Kind::Internal, format!("cannot render {label}: {error}"))
+        })?;
     write_stdout_line(invocation, format_args!("{label}:"))?;
-    emit_stdout_document(invocation, &format_value(&json_value, 1))
+    emit_stdout_document(invocation, &text)
 }
 
 /// Holds the human lines `run` writes and sends them to stdout a batch at a

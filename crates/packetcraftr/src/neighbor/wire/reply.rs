@@ -7,7 +7,7 @@ use crate::neighbor::{MAX_VLAN_TAGS, Request as NeighborRequest};
 use packetcraftr_core::decode::{self, DecodedPacket, Dissector};
 use packetcraftr_core::frame::{Frame, LinkType};
 use packetcraftr_core::layer::Layer;
-use packetcraftr_core::packet::{MacAddress, VlanTag};
+use packetcraftr_core::packet::{MacAddress, VlanKind, VlanTag};
 use packetcraftr_core::protocol::identity::{self, NetworkHeader};
 use packetcraftr_core::protocol::link::Arp;
 use packetcraftr_core::protocol::network::ndp;
@@ -15,6 +15,81 @@ use packetcraftr_core::protocol::{BuiltinProtocol, ICMPV6_CHECKSUM, builtin};
 
 use super::is_unicast_mac;
 use super::request::NDP_HOP_LIMIT;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::neighbor) struct ReplyIndexKey {
+    target: IpAddr,
+    vlan_link: Vec<(VlanKind, u16)>,
+}
+
+impl ReplyIndexKey {
+    pub(in crate::neighbor) fn from_request(request: &NeighborRequest) -> Self {
+        Self {
+            target: request.target,
+            vlan_link: request
+                .vlan_tags
+                .iter()
+                .map(|tag| (tag.kind, tag.vlan_id))
+                .collect(),
+        }
+    }
+}
+
+pub(in crate::neighbor) fn extract_reply_index_key(
+    frame: &Frame,
+    interface_index: u32,
+) -> Option<ReplyIndexKey> {
+    if frame.link_type != LinkType::ETHERNET
+        || frame
+            .interface
+            .is_some_and(|index| index != interface_index)
+    {
+        return None;
+    }
+    let decoded = Dissector::new(builtin::registry())
+        .decode(frame.clone(), decode::Options::default())
+        .ok()?;
+    let vlan_link = decoded
+        .packet
+        .iter()
+        .skip(1)
+        .map_while(identity::vlan_tag)
+        .map(|tag| (tag.kind, tag.vlan_id))
+        .collect::<Vec<_>>();
+    if vlan_link.len() > MAX_VLAN_TAGS {
+        return None;
+    }
+    let network = 1 + vlan_link.len();
+    let layer = decoded.packet.layer(network)?;
+    let target = if let Some(arp) = identity::arp_message(layer) {
+        if arp.operation != Arp::OPERATION_REPLY {
+            return None;
+        }
+        IpAddr::V4(arp.sender_protocol)
+    } else if matches!(
+        identity::network_header(layer),
+        Some(NetworkHeader::V6 { .. })
+    ) {
+        let icmp = decoded
+            .packet
+            .iter()
+            .skip(network + 1)
+            .find(|layer| !is_unfragmented_extension(*layer))?;
+        let icmp = identity::icmp_message(icmp)
+            .filter(|message| message.protocol == BuiltinProtocol::Icmpv6)?;
+        if icmp.icmp_type != ndp::NEIGHBOR_ADVERTISEMENT || icmp.code != 0 {
+            return None;
+        }
+        let advertisement = ndp::NeighborAdvertisement::decode(icmp.body).ok()?;
+        if !advertisement.solicited || advertisement.target.is_multicast() {
+            return None;
+        }
+        IpAddr::V6(advertisement.target)
+    } else {
+        return None;
+    };
+    Some(ReplyIndexKey { target, vlan_link })
+}
 
 pub(in crate::neighbor) fn match_neighbor_response(
     request: &NeighborRequest,

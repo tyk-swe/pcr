@@ -521,5 +521,9 @@ where
     }
 }
 
+mod batch;
+
+pub(crate) use batch::{BatchItem, BatchOptions, BatchOutcome, HostBudget};
+
 #[cfg(test)]
 mod tests;

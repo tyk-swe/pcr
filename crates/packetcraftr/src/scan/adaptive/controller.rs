@@ -141,10 +141,14 @@ impl Controller {
             .is_some_and(|started| now >= started + self.config.host_timeout)
     }
 
-    pub(in crate::scan) fn host_remaining(&self, host: usize, now: Instant) -> Duration {
+    pub(in crate::scan) fn host_budget(&self, host: usize) -> Option<crate::neighbor::HostBudget> {
         match self.hosts[host].first_admission {
-            Some(started) => (started + self.config.host_timeout).saturating_duration_since(now),
-            None => self.config.host_timeout,
+            Some(started) => started
+                .checked_add(self.config.host_timeout)
+                .map(crate::neighbor::HostBudget::deadline),
+            None => Some(crate::neighbor::HostBudget::start_on_send(
+                self.config.host_timeout,
+            )),
         }
     }
 

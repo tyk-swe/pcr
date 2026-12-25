@@ -6,7 +6,7 @@ use packetcraftr_core::packet::MacAddress;
 mod reply;
 mod request;
 
-pub(super) use reply::match_neighbor_response;
+pub(super) use reply::{ReplyIndexKey, extract_reply_index_key, match_neighbor_response};
 pub(crate) use request::build_request_frame;
 
 pub(super) fn is_unicast_mac(address: MacAddress) -> bool {

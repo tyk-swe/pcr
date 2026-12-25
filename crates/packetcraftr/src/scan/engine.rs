@@ -9,7 +9,7 @@ mod pipelined;
 
 use self::adaptive_execution::{admit_adaptive, execute_adaptive};
 use self::approval::approve;
-use self::neighbors::{ReachOutcome, discover_neighbors, reach_next_hop};
+use self::neighbors::{ReachOutcome, discover_neighbors, reach_next_hops};
 use self::pacing::Owed;
 use self::pipelined::{StagePlan, add_stats, admit_pipelined, execute};
 
@@ -17,7 +17,7 @@ pub(crate) use self::adaptive_execution::adaptive_reservation;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use packetcraftr_core::budget::Deadline;
 
@@ -149,11 +149,11 @@ impl Scheduler {
         true
     }
 
-    fn host_remaining(&self, host: Option<usize>, now: Instant) -> Option<Duration> {
+    fn host_budget(&self, host: Option<usize>) -> Option<crate::neighbor::HostBudget> {
         let (Self::Adaptive(adaptive), Some(host)) = (self, host) else {
             return None;
         };
-        Some(adaptive.controller.host_remaining(host, now))
+        adaptive.controller.host_budget(host)
     }
 
     fn execute_stage<P, K, F>(
@@ -329,11 +329,24 @@ where
             )?;
         }
         if !options.probes.is_empty() {
-            for (index, target) in approved.targets.iter().enumerate() {
-                if !sendable[index] {
-                    continue;
-                }
-                match reach_next_hop(&mut prober, target, &mut stats, 0, &mut scheduler)? {
+            let next_hop_indices: Vec<usize> = sendable
+                .iter()
+                .enumerate()
+                .filter_map(|(index, ok)| ok.then_some(index))
+                .collect();
+            let next_hop_targets: Vec<SelectedAddress> = next_hop_indices
+                .iter()
+                .map(|&index| approved.targets[index].clone())
+                .collect();
+            let outcomes = reach_next_hops(
+                &mut prober,
+                &next_hop_targets,
+                &mut stats,
+                0,
+                &mut scheduler,
+            )?;
+            for (index, outcome) in next_hop_indices.into_iter().zip(outcomes) {
+                match outcome {
                     ReachOutcome::Resolved => {}
                     ReachOutcome::Silent(_) => {
                         sendable[index] = false;
@@ -398,16 +411,17 @@ where
     let discovered = sweep.finish_discovery(scheduler.controller());
     let scanned = discovered.scan_targets();
     if !approved.endpoints.is_empty() {
-        for target in &scanned {
+        let outcomes = reach_next_hops(
+            &mut prober,
+            &scanned,
+            &mut stats,
+            scan_sequence,
+            &mut scheduler,
+        )?;
+        for (target, outcome) in scanned.iter().zip(outcomes) {
             // Discovery answers for a target it reached; without it, a
             // scan target no frame can reach fails the scan.
-            match reach_next_hop(
-                &mut prober,
-                target,
-                &mut stats,
-                scan_sequence,
-                &mut scheduler,
-            )? {
+            match outcome {
                 ReachOutcome::Resolved | ReachOutcome::HostExpired => {}
                 ReachOutcome::Silent(source) => {
                     return Err(Error::Neighbor {

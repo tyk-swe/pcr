@@ -1245,3 +1245,83 @@ fn source_timestamp_preserves_subnanosecond_and_cross_resolution_order() {
     assert_eq!(timestamps[2], timestamps[3]);
     assert!(timestamps[3] < timestamps[4]);
 }
+
+#[test]
+fn next_initial_metadata_record_recovers_tail_truncation_and_rejects_structural_corruption() {
+    use crate::capture_file::{MetadataBlockKind, RecordKind, TruncationNotice, TruncationPolicy};
+
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    let mut shb = Vec::with_capacity(28);
+    shb.extend_from_slice(&0x0a0d_0d0a_u32.to_le_bytes());
+    shb.extend_from_slice(&28_u32.to_le_bytes());
+    shb.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb.extend_from_slice(&1_u16.to_le_bytes());
+    shb.extend_from_slice(&0_u16.to_le_bytes());
+    shb.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb.extend_from_slice(&28_u32.to_le_bytes());
+
+    let mut idb = Vec::with_capacity(20);
+    idb.extend_from_slice(&0x0000_0001_u32.to_le_bytes());
+    idb.extend_from_slice(&20_u32.to_le_bytes());
+    idb.extend_from_slice(&1_u16.to_le_bytes());
+    idb.extend_from_slice(&0_u16.to_le_bytes());
+    idb.extend_from_slice(&65_535_u32.to_le_bytes());
+    idb.extend_from_slice(&20_u32.to_le_bytes());
+
+    let mut truncated_second_idb = Vec::new();
+    truncated_second_idb.extend_from_slice(&shb);
+    truncated_second_idb.extend_from_slice(&idb);
+    truncated_second_idb.extend_from_slice(&idb[..14]);
+
+    let mut reader = Reader::with_limits(Cursor::new(truncated_second_idb), recover).unwrap();
+    let first = reader.next_initial_metadata_record().unwrap().unwrap();
+    assert!(matches!(
+        first.kind,
+        RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { .. })
+    ));
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+    assert_eq!(
+        reader.truncation_notice(),
+        Some(TruncationNotice {
+            context: "pcapng block",
+            expected: 12,
+            actual: 6,
+        })
+    );
+
+    let mut finite_shb = shb.clone();
+    finite_shb[16..24].copy_from_slice(&40_i64.to_le_bytes());
+    let mut early_section_eof = Vec::new();
+    early_section_eof.extend_from_slice(&finite_shb);
+    early_section_eof.extend_from_slice(&idb);
+
+    let mut reader = Reader::with_limits(Cursor::new(early_section_eof), recover).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+    assert_eq!(
+        reader.truncation_notice(),
+        Some(TruncationNotice {
+            context: "pcapng section",
+            expected: 20,
+            actual: 0,
+        })
+    );
+
+    let mut bad_shb = shb;
+    bad_shb[16..24].copy_from_slice(&24_i64.to_le_bytes());
+    let mut remainder_too_small = Vec::new();
+    remainder_too_small.extend_from_slice(&bad_shb);
+    remainder_too_small.extend_from_slice(&idb);
+
+    let mut reader = Reader::with_limits(Cursor::new(remainder_too_small), recover).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::SectionRemainderTooSmall { remaining: 4 })
+    ));
+    assert_eq!(reader.truncation_notice(), None);
+}

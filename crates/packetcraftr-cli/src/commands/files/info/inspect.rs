@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use packetcraftr_core::capture_file::{
     self, Budget, CaptureHeader, Endianness as CoreEndianness, MetadataBlockKind,
     PcapNgOption as CoreOption, RecordKind, Section as CoreSection, SourceTimestamp,
+    TruncationNotice,
 };
 use packetcraftr_core::error::{Classification, Code, Kind};
 
@@ -67,11 +68,16 @@ pub(super) struct InspectOptions {
     pub limits: OfflineCaptureLimits,
 }
 
+pub(super) struct InspectedFile {
+    pub entry: FileEntry,
+    pub truncation: Option<TruncationNotice>,
+}
+
 pub(super) fn inspect_path(
     control: &crate::invocation::Control,
     path: &Path,
     options: &InspectOptions,
-) -> Result<FileEntry, CliError> {
+) -> Result<InspectedFile, CliError> {
     let hash = !options.header_only && !options.no_hash;
     let CaptureInfoInput {
         mut reader,
@@ -144,29 +150,32 @@ pub(super) fn inspect_path(
             CaptureFormat::Pcap => Some(reader.declares_fcs()),
             CaptureFormat::PcapNg => reader.declares_fcs().then_some(true),
         };
-        return Ok(FileEntry {
-            path: path.display().to_string(),
-            status: EntryStatus::Ok,
-            format: Some(format),
-            endianness: Some(endianness),
-            compression: Some(Compression::from(compression)),
-            file_size,
-            sha256: None,
-            packets: None,
-            captured_bytes: None,
-            original_bytes: None,
-            first_timestamp: None,
-            last_timestamp: None,
-            duration: None,
-            average_packet_size: None,
-            packets_per_second: None,
-            bytes_per_second: None,
-            strict_time_order: None,
-            declares_fcs,
-            packet_comments: None,
-            sections,
-            interfaces,
-            error: None,
+        return Ok(InspectedFile {
+            entry: FileEntry {
+                path: path.display().to_string(),
+                status: EntryStatus::Ok,
+                format: Some(format),
+                endianness: Some(endianness),
+                compression: Some(Compression::from(compression)),
+                file_size,
+                sha256: None,
+                packets: None,
+                captured_bytes: None,
+                original_bytes: None,
+                first_timestamp: None,
+                last_timestamp: None,
+                duration: None,
+                average_packet_size: None,
+                packets_per_second: None,
+                bytes_per_second: None,
+                strict_time_order: None,
+                declares_fcs,
+                packet_comments: None,
+                sections,
+                interfaces,
+                error: None,
+            },
+            truncation: reader.truncation_notice(),
         });
     }
 
@@ -286,29 +295,32 @@ pub(super) fn inspect_path(
         ),
     };
 
-    Ok(FileEntry {
-        path: path.display().to_string(),
-        status: EntryStatus::Ok,
-        format: Some(format),
-        endianness: Some(endianness),
-        compression: Some(Compression::from(compression)),
-        file_size: resolved_file_size,
-        sha256,
-        packets: Some(packets),
-        captured_bytes: Some(captured_bytes),
-        original_bytes: Some(original_bytes),
-        first_timestamp,
-        last_timestamp,
-        duration,
-        average_packet_size,
-        packets_per_second,
-        bytes_per_second,
-        strict_time_order: Some(strict_time_order),
-        declares_fcs: Some(reader.declares_fcs()),
-        packet_comments: Some(packet_comments),
-        sections,
-        interfaces,
-        error: None,
+    Ok(InspectedFile {
+        entry: FileEntry {
+            path: path.display().to_string(),
+            status: EntryStatus::Ok,
+            format: Some(format),
+            endianness: Some(endianness),
+            compression: Some(Compression::from(compression)),
+            file_size: resolved_file_size,
+            sha256,
+            packets: Some(packets),
+            captured_bytes: Some(captured_bytes),
+            original_bytes: Some(original_bytes),
+            first_timestamp,
+            last_timestamp,
+            duration,
+            average_packet_size,
+            packets_per_second,
+            bytes_per_second,
+            strict_time_order: Some(strict_time_order),
+            declares_fcs: Some(reader.declares_fcs()),
+            packet_comments: Some(packet_comments),
+            sections,
+            interfaces,
+            error: None,
+        },
+        truncation: reader.truncation_notice(),
     })
 }
 

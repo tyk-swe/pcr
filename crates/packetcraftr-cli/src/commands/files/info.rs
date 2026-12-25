@@ -10,15 +10,15 @@ mod rendering;
 use packetcraftr_core::error::{Code, Kind};
 
 use self::arguments::Args;
-use self::inspect::{InspectOptions, inspect_path};
+use self::inspect::{InspectOptions, InspectedFile, inspect_path};
 use self::output::{Complete, FileEntry, Report, ScanMode, Summary};
 use crate::commands::CommandExit;
 use crate::errors::CliError;
-use crate::input::is_stdin_path;
+use crate::input::{is_stdin_path, labeled_truncation_diagnostic, truncation_diagnostic};
 use crate::output::contract::{Command, Format, PublishedType};
 use crate::output::envelope::Published;
 use crate::publication::emit_published;
-use crate::terminal::emit_stderr_error;
+use crate::terminal::{emit_stderr_error, render_diagnostics_stderr};
 
 impl crate::commands::Spec for Args {
     const PUBLISHED: &'static [PublishedType] = &[
@@ -103,6 +103,7 @@ pub(super) fn run(
     } else {
         Vec::new()
     };
+    let mut diagnostics = Vec::new();
     let mut files_succeeded = 0_usize;
     let mut files_failed = 0_usize;
     let mut first_failure_exit: Option<u8> = None;
@@ -110,20 +111,41 @@ pub(super) fn run(
 
     for path in &args.paths {
         match inspect_path(&invocation.control, path, &options) {
-            Ok(entry) => {
+            Ok(InspectedFile { entry, truncation }) => {
                 files_succeeded += 1;
+                let entry_diagnostic = truncation.map(|notice| {
+                    if multi_file {
+                        labeled_truncation_diagnostic(path.display(), notice)
+                    } else {
+                        truncation_diagnostic(notice)
+                    }
+                });
                 match format {
                     Format::Text => {
                         rendering::render_entry(invocation, &entry, !printed_text_entry)?;
                         printed_text_entry = true;
+                        if let Some(diagnostic) = entry_diagnostic {
+                            render_diagnostics_stderr(&[diagnostic])?;
+                        }
                     }
-                    Format::Json => entries.push(entry),
+                    Format::Json => {
+                        entries.push(entry);
+                        if let Some(diagnostic) = entry_diagnostic {
+                            diagnostics.push(diagnostic);
+                        }
+                    }
                     Format::Ndjson => {
-                        invocation
-                            .output
-                            .emit_published(Published::new(entry, Vec::new()))?;
+                        invocation.output.emit_published(Published::new(
+                            entry,
+                            entry_diagnostic.into_iter().collect(),
+                        ))?;
                     }
-                    Format::Csv => csv::write_entry(mode, &entry)?,
+                    Format::Csv => {
+                        csv::write_entry(mode, &entry)?;
+                        if let Some(diagnostic) = entry_diagnostic {
+                            render_diagnostics_stderr(&[diagnostic])?;
+                        }
+                    }
                     other => other.unreachable(),
                 }
             }
@@ -169,7 +191,7 @@ pub(super) fn run(
             emit_published(
                 invocation,
                 Command::Info,
-                Published::new(report, Vec::new()),
+                Published::new(report, diagnostics),
             )?;
         }
         Format::Ndjson => {
@@ -224,6 +246,7 @@ mod tests {
                 max_decoded_bytes: DEFAULT_MAX_STREAM_BYTES,
                 max_frame_bytes: DEFAULT_MAX_SIZE,
                 max_interfaces: DEFAULT_MAX_INTERFACES_PER_SECTION,
+                allow_truncated: false,
             },
         }
     }
@@ -321,7 +344,8 @@ mod tests {
                 limits,
             },
         )
-        .unwrap();
+        .unwrap()
+        .entry;
         assert_eq!(at_limit_entry.sections.len(), MAX_RETAINED_SECTIONS);
         assert_eq!(at_limit_entry.packets, Some(2));
 
@@ -348,7 +372,8 @@ mod tests {
                 limits,
             },
         )
-        .unwrap();
+        .unwrap()
+        .entry;
         assert_eq!(header_only_entry.sections.len(), 1);
     }
 
@@ -435,7 +460,8 @@ mod tests {
                 limits,
             },
         )
-        .unwrap();
+        .unwrap()
+        .entry;
         assert_eq!(under_entry.sections[0].options.len(), first_half);
         assert_eq!(under_entry.interfaces[0].options.len(), under_second);
 
@@ -475,7 +501,8 @@ mod tests {
                 limits,
             },
         )
-        .unwrap();
+        .unwrap()
+        .entry;
         assert_eq!(header_only_entry.sections.len(), 1);
 
         let Err(error) = inspect_path(

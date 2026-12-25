@@ -8569,3 +8569,173 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
         false
     );
 }
+
+#[test]
+fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Writer};
+    use packetcraftr_core::frame::{Frame, LinkType};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let intact_path = dir.path().join("intact.pcapng");
+    let truncated_path = dir.path().join("truncated.pcapng");
+    let header_truncated_path = dir.path().join("header-truncated.pcapng");
+
+    let mut writer = Writer::new(Vec::new(), CaptureFormat::PcapNg, LinkType::ETHERNET).unwrap();
+    for index in 0..2_u64 {
+        let frame = Frame::new(
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index)),
+            LinkType::ETHERNET,
+            vec![u8::try_from(index + 1).unwrap(); 64],
+        )
+        .unwrap();
+        writer.write_frame(&frame).unwrap();
+    }
+    let full_bytes = writer.into_inner();
+    std::fs::write(&intact_path, &full_bytes).unwrap();
+    std::fs::write(&truncated_path, &full_bytes[..full_bytes.len() - 10]).unwrap();
+
+    let mut finite_shb_body = Vec::new();
+    finite_shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    finite_shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    finite_shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    finite_shb_body.extend_from_slice(&40_i64.to_le_bytes());
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65_535_u32.to_le_bytes());
+    let mut header_truncated_bytes = Vec::new();
+    header_truncated_bytes.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &finite_shb_body));
+    header_truncated_bytes.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    std::fs::write(&header_truncated_path, &header_truncated_bytes).unwrap();
+
+    let fail_args = ["files", "info", truncated_path.to_str().unwrap()];
+    let fail_out = run(&fail_args);
+    assert_eq!(fail_out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("--allow-truncated"),
+        "expected --allow-truncated hint on stderr, got: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+
+    let json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    assert_eq!(json_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(json_doc["result"]["files"][0]["packets"], 1);
+    assert_eq!(json_doc["diagnostics"][0]["code"], "capture.truncated");
+
+    let text_args = [
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let text_out = run(&text_args);
+    assert_success(&text_out, &text_args);
+    assert!(
+        String::from_utf8_lossy(&text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+
+    let csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        "--allow-truncated",
+        truncated_path.to_str().unwrap(),
+    ];
+    let csv_out = run(&csv_args);
+    assert_success(&csv_out, &csv_args);
+    assert!(
+        String::from_utf8_lossy(&csv_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+
+    let multi_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--allow-truncated",
+        intact_path.to_str().unwrap(),
+        truncated_path.to_str().unwrap(),
+    ];
+    let multi_json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&multi_json_args), &multi_json_args)).unwrap();
+    assert_eq!(multi_json_doc["result"]["summary"]["files_succeeded"], 2);
+    assert_eq!(multi_json_doc["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        multi_json_doc["diagnostics"][0]["code"],
+        "capture.truncated"
+    );
+    assert!(
+        multi_json_doc["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&truncated_path.display().to_string())
+    );
+
+    let multi_ndjson_args = [
+        "--output",
+        "ndjson",
+        "files",
+        "info",
+        "--allow-truncated",
+        intact_path.to_str().unwrap(),
+        truncated_path.to_str().unwrap(),
+    ];
+    let ndjson_text = assert_success(&run(&multi_ndjson_args), &multi_ndjson_args);
+    let events: Vec<serde_json::Value> = ndjson_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert!(events[0]["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(events[1]["diagnostics"][0]["code"], "capture.truncated");
+    assert!(
+        events[1]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&truncated_path.display().to_string())
+    );
+
+    let header_fail_args = [
+        "files",
+        "info",
+        "--header-only",
+        header_truncated_path.to_str().unwrap(),
+    ];
+    assert_eq!(run(&header_fail_args).status.code(), Some(3));
+
+    let header_ok_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        "--allow-truncated",
+        header_truncated_path.to_str().unwrap(),
+    ];
+    let header_ok_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&header_ok_args), &header_ok_args)).unwrap();
+    assert_eq!(header_ok_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(
+        header_ok_doc["result"]["files"][0]["interfaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(header_ok_doc["diagnostics"][0]["code"], "capture.truncated");
+}

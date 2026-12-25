@@ -16,7 +16,7 @@ pub(crate) use bounded::{
 pub(crate) use capture::{
     CaptureInfoInput, emit_truncation_warning_stderr, labeled_truncation_diagnostic, open_capture,
     open_capture_file, open_capture_for_info, open_capture_hashed, reopen_capture_snapshot,
-    snapshot_capture, truncation_diagnostics,
+    snapshot_capture, truncation_diagnostic, truncation_diagnostics,
 };
 pub(crate) use recipe::{apply_overrides, read_recipe};
 pub(crate) use source::{is_stdin_argument, is_stdin_path};

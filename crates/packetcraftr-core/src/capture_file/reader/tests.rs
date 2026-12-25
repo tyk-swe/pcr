@@ -1105,6 +1105,71 @@ fn next_initial_metadata_record_rejects_section_header_before_finite_boundary() 
             remaining: 32,
         })
     ));
+
+    let idb = {
+        let mut block = Vec::with_capacity(20);
+        block.extend_from_slice(&0x0000_0001_u32.to_le_bytes());
+        block.extend_from_slice(&20_u32.to_le_bytes());
+        block.extend_from_slice(&1_u16.to_le_bytes());
+        block.extend_from_slice(&0_u16.to_le_bytes());
+        block.extend_from_slice(&65_535_u32.to_le_bytes());
+        block.extend_from_slice(&20_u32.to_le_bytes());
+        block
+    };
+
+    let mut zero_eof = Reader::with_limits(Cursor::new(shb(0)), Default::default()).unwrap();
+    assert!(zero_eof.next_initial_metadata_record().unwrap().is_none());
+
+    let mut zero_next_section = shb(0);
+    zero_next_section.extend_from_slice(&shb(-1));
+    let mut reader =
+        Reader::with_limits(Cursor::new(zero_next_section), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
+
+    let mut zero_packet = shb(0);
+    zero_packet.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    zero_packet.extend_from_slice(&32_u32.to_le_bytes());
+    let mut header_reader =
+        Reader::with_limits(Cursor::new(zero_packet.clone()), Default::default()).unwrap();
+    assert!(matches!(
+        header_reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+    let mut full_reader =
+        Reader::with_limits(Cursor::new(zero_packet), Default::default()).unwrap();
+    assert!(matches!(
+        full_reader.next_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+
+    let mut exhausted_after_idb_packet = shb(20);
+    exhausted_after_idb_packet.extend_from_slice(&idb);
+    exhausted_after_idb_packet.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    exhausted_after_idb_packet.extend_from_slice(&32_u32.to_le_bytes());
+    let mut reader =
+        Reader::with_limits(Cursor::new(exhausted_after_idb_packet), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 32,
+            remaining: 0,
+        })
+    ));
+
+    let mut exhausted_after_idb_section = shb(20);
+    exhausted_after_idb_section.extend_from_slice(&idb);
+    exhausted_after_idb_section.extend_from_slice(&shb(-1));
+    let mut reader =
+        Reader::with_limits(Cursor::new(exhausted_after_idb_section), Default::default()).unwrap();
+    assert!(reader.next_initial_metadata_record().unwrap().is_some());
+    assert!(reader.next_initial_metadata_record().unwrap().is_none());
 }
 
 #[test]

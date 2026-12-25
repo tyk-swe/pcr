@@ -194,10 +194,8 @@ pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>
     limits: &ReaderLimits,
 ) -> Result<Option<CaptureRecord>, RecordError> {
     let remaining_in_section = state.remaining_in_section;
-    if remaining_in_section == Some(0) {
-        return Ok(None);
-    }
     if let Some(remaining) = remaining_in_section
+        && remaining != 0
         && remaining < 12
     {
         return Err(Error::SectionRemainderTooSmall { remaining }.into());

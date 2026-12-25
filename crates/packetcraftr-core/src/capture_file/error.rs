@@ -336,7 +336,7 @@ impl Classified for Error {
                     "reduce the capture stream or deliberately raise its finite frame/byte budget",
                 ),
             ),
-            Self::Truncated { .. } => Classification::new(
+            Self::Truncated { .. } | Self::SectionEndedEarly { .. } => Classification::new(
                 crate::error::Code::PacketCaptureFile,
                 Kind::Packet,
                 Some(

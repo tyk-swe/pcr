@@ -24,12 +24,13 @@ pub(super) enum ReaderState {
     PcapNg(PcapNgState),
 }
 
-/// Details recorded when a reader recovers from a truncated trailing record.
+/// Details recorded when a reader recovers from a truncated trailing record or
+/// an early end of a finite-length PCAPNG section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TruncationNotice {
     pub context: &'static str,
-    pub expected: usize,
-    pub actual: usize,
+    pub expected: u64,
+    pub actual: u64,
 }
 
 impl fmt::Display for TruncationNotice {
@@ -43,7 +44,14 @@ impl fmt::Display for TruncationNotice {
 }
 
 pub(super) enum RecordError {
-    ShortRead(TruncationNotice),
+    ShortRead {
+        context: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    SectionEndedEarly {
+        remaining: u64,
+    },
     Other(Error),
 }
 
@@ -54,23 +62,48 @@ impl RecordError {
                 context,
                 expected,
                 actual,
-            } => Self::ShortRead(TruncationNotice {
+            } => Self::ShortRead {
                 context,
                 expected,
                 actual,
-            }),
+            },
             other => Self::Other(other),
         }
     }
 
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::ShortRead(notice) => Error::Truncated {
-                context: notice.context,
-                expected: notice.expected,
-                actual: notice.actual,
+            Self::ShortRead {
+                context,
+                expected,
+                actual,
+            } => Error::Truncated {
+                context,
+                expected,
+                actual,
             },
+            Self::SectionEndedEarly { remaining } => Error::SectionEndedEarly { remaining },
             Self::Other(error) => error,
+        }
+    }
+
+    pub(super) fn into_truncation_notice(self) -> Result<TruncationNotice, Error> {
+        match self {
+            Self::ShortRead {
+                context,
+                expected,
+                actual,
+            } => Ok(TruncationNotice {
+                context,
+                expected: u64::try_from(expected).unwrap_or(u64::MAX),
+                actual: u64::try_from(actual).unwrap_or(u64::MAX),
+            }),
+            Self::SectionEndedEarly { remaining } => Ok(TruncationNotice {
+                context: "pcapng section",
+                expected: remaining,
+                actual: 0,
+            }),
+            Self::Other(error) => Err(error),
         }
     }
 }
@@ -280,12 +313,15 @@ impl<R: Read> Reader<R> {
                 }
                 Ok(record)
             }
-            Err(RecordError::ShortRead(notice))
-                if self.limits.truncation == TruncationPolicy::RecoverTail =>
-            {
-                self.truncation_notice = Some(notice);
+            Err(error) if self.limits.truncation == TruncationPolicy::RecoverTail => {
                 self.finished = true;
-                Ok(None)
+                match error.into_truncation_notice() {
+                    Ok(notice) => {
+                        self.truncation_notice = Some(notice);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => {
                 self.finished = true;

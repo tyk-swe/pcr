@@ -7256,3 +7256,100 @@ fn allow_truncated_warns_on_replay_plan_and_rewrites_finite_pcapng_sections() {
     );
     assert_eq!(exported_reader.next_frame().unwrap(), None);
 }
+
+#[test]
+fn allow_truncated_marks_quic_and_http3_input_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let quic_source = capture_path("quic-demo-v1.pcap");
+    let quic_keys = capture_path("quic-demo.keys");
+    let quic_intact_args = [
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_source.to_str().unwrap(),
+        "--keylog",
+        quic_keys.to_str().unwrap(),
+        "--connection",
+        "0",
+    ];
+    let quic_intact_out = run(&quic_intact_args);
+    assert_success(&quic_intact_out, &quic_intact_args);
+    let quic_intact: serde_json::Value = serde_json::from_slice(&quic_intact_out.stdout).unwrap();
+    assert_eq!(quic_intact["result"]["summary"]["input_incomplete"], false);
+    assert_eq!(quic_intact["result"]["connections"][0]["incomplete"], false);
+
+    let mut quic_truncated = std::fs::read(&quic_source).unwrap();
+    quic_truncated.extend_from_slice(&[0xaa; 10]);
+    let quic_path = dir.path().join("quic-tail-truncated.pcap");
+    std::fs::write(&quic_path, &quic_truncated).unwrap();
+    let export_dir = dir.path().join("quic-export");
+    std::fs::create_dir(&export_dir).unwrap();
+    let quic_args = [
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_path.to_str().unwrap(),
+        "--keylog",
+        quic_keys.to_str().unwrap(),
+        "--allow-truncated",
+        "--connection",
+        "0",
+        "--write",
+        export_dir.to_str().unwrap(),
+    ];
+    let quic_out = run(&quic_args);
+    assert_success(&quic_out, &quic_args);
+    let quic_report: serde_json::Value = serde_json::from_slice(&quic_out.stdout).unwrap();
+    assert_eq!(quic_report["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(quic_report["result"]["summary"]["input_incomplete"], true);
+    assert_eq!(quic_report["result"]["connections"][0]["incomplete"], true);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(export_dir.join("quic-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["connections"][0]["incomplete"], true);
+
+    let http3_source = capture_path("http3-demo.pcapng");
+    let http3_keys = capture_path("http3-demo.keys");
+    let http3_intact_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http3",
+        http3_source.to_str().unwrap(),
+        "--keylog",
+        http3_keys.to_str().unwrap(),
+    ];
+    let http3_intact_out = run(&http3_intact_args);
+    assert_success(&http3_intact_out, &http3_intact_args);
+    let http3_intact: serde_json::Value = serde_json::from_slice(&http3_intact_out.stdout).unwrap();
+    assert_eq!(http3_intact["result"]["summary"]["input_incomplete"], false);
+
+    let mut http3_truncated = std::fs::read(&http3_source).unwrap();
+    http3_truncated.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x40, 0x00]);
+    let http3_path = dir.path().join("http3-tail-truncated.pcapng");
+    std::fs::write(&http3_path, &http3_truncated).unwrap();
+    let http3_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http3",
+        http3_path.to_str().unwrap(),
+        "--keylog",
+        http3_keys.to_str().unwrap(),
+        "--allow-truncated",
+    ];
+    let http3_out = run(&http3_args);
+    assert_success(&http3_out, &http3_args);
+    let http3_report: serde_json::Value = serde_json::from_slice(&http3_out.stdout).unwrap();
+    assert_eq!(http3_report["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(http3_report["result"]["summary"]["input_incomplete"], true);
+    assert!(
+        !http3_report["result"]["connections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -495,8 +495,8 @@ fn recover_tail_handles_mid_header_and_mid_payload_eof_for_pcap_and_pcapng() {
                 notice,
                 TruncationNotice {
                     context: expected_context,
-                    expected: expected_bytes,
-                    actual: actual_bytes,
+                    expected: u64::try_from(expected_bytes).unwrap(),
+                    actual: u64::try_from(actual_bytes).unwrap(),
                 }
             );
             assert!(notice.to_string().contains(expected_context));
@@ -814,4 +814,93 @@ fn recover_tail_rewrite_clears_finite_pcapng_section_lengths() {
         second.bytes()
     );
     assert_eq!(reread.next_frame().unwrap(), None);
+}
+
+#[test]
+fn recover_tail_handles_finite_pcapng_section_ending_at_block_boundary() {
+    use crate::capture_file::{CaptureHeader, Limits, TruncationNotice, TruncationPolicy, rewrite};
+    use crate::error::Classified;
+
+    let first = frame(1_700_002_500, 0, 0x11, 32);
+    let second = frame(1_700_002_501, 0, 0x22, 48);
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    let one = capture(Format::PcapNg, std::slice::from_ref(&first));
+    let mut two = capture(Format::PcapNg, &[first.clone(), second]);
+    set_finite_section_length(&mut two);
+    let remaining = u64::try_from(two.len() - one.len()).unwrap();
+    let boundary_cut = two[..one.len()].to_vec();
+
+    let mut strict =
+        Reader::with_limits(Cursor::new(boundary_cut.clone()), ReaderLimits::default()).unwrap();
+    assert_eq!(strict.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    let err = strict.next_frame().unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SectionEndedEarly { remaining: r } if r == remaining
+    ));
+    assert!(
+        err.classification()
+            .remediation
+            .is_some_and(|hint| hint.contains("--allow-truncated"))
+    );
+    assert_eq!(strict.truncation_notice(), None);
+
+    let mut recovered = Reader::with_limits(Cursor::new(boundary_cut.clone()), recover).unwrap();
+    assert_eq!(
+        recovered.next_frame().unwrap().unwrap().bytes(),
+        first.bytes()
+    );
+    assert_eq!(recovered.next_frame().unwrap(), None);
+    let expected_notice = TruncationNotice {
+        context: "pcapng section",
+        expected: remaining,
+        actual: 0,
+    };
+    assert_eq!(recovered.truncation_notice(), Some(expected_notice));
+    recovered.rewind().unwrap();
+    assert_eq!(recovered.truncation_notice(), None);
+    assert_eq!(
+        recovered.next_frame().unwrap().unwrap().bytes(),
+        first.bytes()
+    );
+    assert_eq!(recovered.next_frame().unwrap(), None);
+    assert_eq!(recovered.truncation_notice(), Some(expected_notice));
+
+    let mut rewrite_reader = Reader::with_limits(Cursor::new(boundary_cut), recover).unwrap();
+    let (rewritten, report) = rewrite(&mut rewrite_reader, Vec::new(), Limits::default()).unwrap();
+    assert_eq!(report.frames, 1);
+    assert_eq!(rewrite_reader.truncation_notice(), Some(expected_notice));
+    let mut reread = Reader::with_limits(Cursor::new(rewritten), ReaderLimits::default()).unwrap();
+    assert!(matches!(
+        reread.header(),
+        CaptureHeader::PcapNg(section) if section.length.is_none()
+    ));
+    assert_eq!(reread.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert_eq!(reread.next_frame().unwrap(), None);
+
+    // Structural section-length errors must still fail closed under RecoverTail.
+    let mut header_before_boundary = two[..one.len()].to_vec();
+    header_before_boundary.extend_from_slice(&capture(Format::PcapNg, &[]));
+    let mut reader = Reader::with_limits(Cursor::new(header_before_boundary), recover).unwrap();
+    assert_eq!(reader.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert!(matches!(
+        reader.next_frame(),
+        Err(Error::SectionHeaderBeforeBoundary { remaining: r }) if r == remaining
+    ));
+    assert_eq!(reader.truncation_notice(), None);
+
+    let mut remainder_too_small = one.clone();
+    let bad_section_len = i64::try_from(one.len() - 28 + 4).unwrap();
+    remainder_too_small[16..24].copy_from_slice(&bad_section_len.to_le_bytes());
+    let mut reader = Reader::with_limits(Cursor::new(remainder_too_small), recover).unwrap();
+    assert_eq!(reader.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert!(matches!(
+        reader.next_frame(),
+        Err(Error::SectionRemainderTooSmall { remaining: 4 })
+    ));
+    assert_eq!(reader.truncation_notice(), None);
 }

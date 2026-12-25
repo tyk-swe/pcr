@@ -167,7 +167,7 @@ pub(in crate::capture_file) fn read_next_pcapng_record<R: Read>(
     let Some(raw_header) = read_pcapng_block_header(reader).map_err(RecordError::from_io_read)?
     else {
         if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
-            return Err(Error::SectionEndedEarly { remaining }.into());
+            return Err(RecordError::SectionEndedEarly { remaining });
         }
         return Ok(None);
     };

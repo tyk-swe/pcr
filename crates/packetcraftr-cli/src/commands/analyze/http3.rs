@@ -160,8 +160,9 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
             "selected HTTP/3 connection or stream is not present",
         ));
     }
+    let truncation = reader.truncation_notice();
     state.summary.frames_read = run.frames_read;
-    state.summary.input_incomplete = run.input_incomplete();
+    state.summary.input_incomplete = run.input_incomplete() || truncation.is_some();
     state.summary.quic_limit_hits = transport.buffer_limit_hits;
     state.summary.quic_evictions = transport.connections_evicted;
     state.summary.quic_unassociated_packets = transport.unassociated_packets;
@@ -172,7 +173,7 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
         Terminal {
             summary: state.summary,
         },
-        crate::input::truncation_diagnostics(reader.truncation_notice()),
+        crate::input::truncation_diagnostics(truncation),
         |terminal| Report {
             connections: state.connections,
             exchanges: state.exchanges,

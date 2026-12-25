@@ -156,6 +156,7 @@ fn finish(
         secrets.poll(&mut collector, invocation, true)?;
         let deadline = invocation.control.io_control();
         let input_incomplete = run.input_incomplete()
+            || truncation.is_some()
             || capture.as_ref().is_some_and(|capture| {
                 !capture.summary.capture_statistics_complete
                     || capture.summary.sources.iter().any(|source| {

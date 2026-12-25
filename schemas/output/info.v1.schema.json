@@ -1,0 +1,463 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:packetcraftr:output:info:v1",
+  "title": "PacketcraftR info output payload v1",
+  "description": "Success payload contract for the files info command. The stable envelope is validated separately.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "command",
+        "payload_schema"
+      ],
+      "properties": {
+        "command": {
+          "const": "info"
+        },
+        "payload_schema": {
+          "const": "packetcraftr.output.info/v1"
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/aggregateSuccessEnvelope"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/infoSuccess"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "urn:packetcraftr:output:common:v1#/$defs/streamSuccessEnvelope"
+            },
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/infoFileEvent"
+                },
+                {
+                  "$ref": "#/$defs/infoComplete"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "infoScanMode": {
+      "type": "string",
+      "enum": [
+        "full",
+        "header_only"
+      ]
+    },
+    "infoCaptureFormat": {
+      "type": "string",
+      "enum": [
+        "pcap",
+        "pcapng"
+      ]
+    },
+    "infoEndianness": {
+      "type": "string",
+      "enum": [
+        "little",
+        "big"
+      ]
+    },
+    "infoCompression": {
+      "type": "string",
+      "enum": [
+        "none",
+        "gzip",
+        "zstd"
+      ]
+    },
+    "infoTimestampResolution": {
+      "type": "object",
+      "required": [
+        "kind",
+        "exponent"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "decimal",
+            "binary"
+          ]
+        },
+        "exponent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoPcapNgOption": {
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "value_hex": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoSection": {
+      "type": "object",
+      "required": [
+        "index",
+        "endianness",
+        "version_major",
+        "version_minor",
+        "comments",
+        "options"
+      ],
+      "properties": {
+        "index": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "endianness": {
+          "$ref": "#/$defs/infoEndianness"
+        },
+        "version_major": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+        },
+        "version_minor": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint16"
+        },
+        "section_length": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "hardware": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "user_application": {
+          "type": "string"
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/infoPcapNgOption"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoInterface": {
+      "type": "object",
+      "required": [
+        "global_id",
+        "link_type",
+        "snap_length",
+        "timestamp_resolution",
+        "timestamp_offset",
+        "comments",
+        "options"
+      ],
+      "properties": {
+        "global_id": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+        },
+        "section": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "local_id": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+        },
+        "link_type": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+        },
+        "snap_length": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint32"
+        },
+        "timestamp_resolution": {
+          "$ref": "#/$defs/infoTimestampResolution"
+        },
+        "timestamp_offset": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "hardware": {
+          "type": "string"
+        },
+        "speed_bps": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "fcs_length_bits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/infoPcapNgOption"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoFileEntry": {
+      "type": "object",
+      "required": [
+        "path",
+        "status"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "error"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/infoCaptureFormat"
+        },
+        "endianness": {
+          "$ref": "#/$defs/infoEndianness"
+        },
+        "compression": {
+          "$ref": "#/$defs/infoCompression"
+        },
+        "file_size": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "packets": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "captured_bytes": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "original_bytes": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "first_timestamp": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/timestamp"
+        },
+        "last_timestamp": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/timestamp"
+        },
+        "duration": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/duration"
+        },
+        "average_packet_size": {
+          "type": "number",
+          "minimum": 0
+        },
+        "packets_per_second": {
+          "type": "number",
+          "minimum": 0
+        },
+        "bytes_per_second": {
+          "type": "number",
+          "minimum": 0
+        },
+        "strict_time_order": {
+          "type": "boolean"
+        },
+        "declares_fcs": {
+          "type": "boolean"
+        },
+        "packet_comments": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/infoSection"
+          }
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/infoInterface"
+          }
+        },
+        "error": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/error"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoSummary": {
+      "type": "object",
+      "required": [
+        "files_total",
+        "files_succeeded",
+        "files_failed"
+      ],
+      "properties": {
+        "files_total": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "files_succeeded": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "files_failed": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoResult": {
+      "type": "object",
+      "required": [
+        "mode",
+        "files",
+        "summary"
+      ],
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/infoScanMode"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/infoFileEntry"
+          }
+        },
+        "summary": {
+          "$ref": "#/$defs/infoSummary"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoCompleteResult": {
+      "type": "object",
+      "required": [
+        "mode",
+        "files_total",
+        "files_succeeded",
+        "files_failed"
+      ],
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/infoScanMode"
+        },
+        "files_total": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "files_succeeded": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        },
+        "files_failed": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/uint64"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoSuccess": {
+      "type": "object",
+      "required": [
+        "command",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "info"
+        },
+        "result": {
+          "$ref": "#/$defs/infoResult"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoFileEvent": {
+      "type": "object",
+      "required": [
+        "command",
+        "event",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "info"
+        },
+        "event": {
+          "const": "file"
+        },
+        "result": {
+          "$ref": "#/$defs/infoFileEntry"
+        }
+      },
+      "additionalProperties": true
+    },
+    "infoComplete": {
+      "type": "object",
+      "required": [
+        "command",
+        "event",
+        "result"
+      ],
+      "properties": {
+        "command": {
+          "const": "info"
+        },
+        "event": {
+          "const": "complete"
+        },
+        "result": {
+          "$ref": "#/$defs/infoCompleteResult"
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -178,6 +178,17 @@ impl Source {
     pub(super) fn is_regular_file(&self) -> bool {
         matches!(self, Self::File(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()))
     }
+
+    pub(super) fn regular_file_len(&self) -> Option<u64> {
+        match self {
+            Self::File(file) => file
+                .metadata()
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| metadata.len()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

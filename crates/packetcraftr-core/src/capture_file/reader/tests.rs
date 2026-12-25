@@ -955,3 +955,53 @@ fn recover_tail_handles_finite_pcapng_section_ending_at_block_boundary() {
     ));
     assert_eq!(reader.truncation_notice(), None);
 }
+
+#[test]
+fn next_initial_metadata_record_stops_before_packet_blocks() {
+    use crate::capture_file::{MetadataBlockKind, RecordKind};
+
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::ETHERNET).unwrap();
+    let packet = frame(10, 0, 0xaa, 64);
+    writer.write_frame(&packet).unwrap();
+    let full = writer.into_inner();
+
+    // Truncate inside the packet block body: a full scan fails, while reading only
+    // initial metadata stops at the packet block header and succeeds.
+    let truncated = full[..full.len() - 10].to_vec();
+    let mut full_reader =
+        Reader::with_limits(Cursor::new(truncated.clone()), Default::default()).unwrap();
+    assert!(full_reader.next_frame().is_err());
+
+    let mut header_reader =
+        Reader::with_limits(Cursor::new(truncated), Default::default()).unwrap();
+    let mut interface_blocks = 0;
+    while let Some(record) = header_reader.next_initial_metadata_record().unwrap() {
+        if matches!(
+            record.kind,
+            RecordKind::Metadata(MetadataBlockKind::InterfaceDescription { .. })
+        ) {
+            interface_blocks += 1;
+        }
+    }
+    assert_eq!(interface_blocks, 1);
+    assert_eq!(header_reader.interfaces().len(), 1);
+    assert_eq!(header_reader.interfaces()[0].link_type, LinkType::ETHERNET);
+    assert!(!header_reader.declares_fcs());
+    assert!(
+        header_reader
+            .next_initial_metadata_record()
+            .unwrap()
+            .is_none()
+    );
+
+    // Classic PCAP already exposes its interface from the global header and returns None.
+    let pcap_bytes = capture(Format::Pcap, &[packet]);
+    let mut pcap_reader = Reader::with_limits(Cursor::new(pcap_bytes), Default::default()).unwrap();
+    assert_eq!(pcap_reader.interfaces().len(), 1);
+    assert!(
+        pcap_reader
+            .next_initial_metadata_record()
+            .unwrap()
+            .is_none()
+    );
+}

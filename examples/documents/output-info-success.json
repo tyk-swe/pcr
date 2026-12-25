@@ -1,0 +1,60 @@
+{
+  "schema": "packetcraftr.output/v23",
+  "payload_schema": "packetcraftr.output.info/v1",
+  "command": "info",
+  "mode": "aggregate",
+  "status": "success",
+  "result": {
+    "mode": "full",
+    "files": [
+      {
+        "path": "examples/captures/dns-response.pcap",
+        "status": "ok",
+        "format": "pcap",
+        "endianness": "little",
+        "compression": "none",
+        "file_size": 165,
+        "sha256": "a10c9e78550c126be6a736b406f895a641f51a22d08b820fee606139bf99956d",
+        "packets": 1,
+        "captured_bytes": 125,
+        "original_bytes": 125,
+        "first_timestamp": {
+          "unix_seconds": 123,
+          "nanoseconds": 456789000
+        },
+        "last_timestamp": {
+          "unix_seconds": 123,
+          "nanoseconds": 456789000
+        },
+        "duration": {
+          "secs": 0,
+          "nanos": 0
+        },
+        "average_packet_size": 125.0,
+        "strict_time_order": true,
+        "declares_fcs": false,
+        "packet_comments": 0,
+        "interfaces": [
+          {
+            "global_id": 0,
+            "link_type": 228,
+            "snap_length": 65535,
+            "timestamp_resolution": {
+              "kind": "decimal",
+              "exponent": 6
+            },
+            "timestamp_offset": 0,
+            "comments": [],
+            "options": []
+          }
+        ]
+      }
+    ],
+    "summary": {
+      "files_total": 1,
+      "files_succeeded": 1,
+      "files_failed": 0
+    }
+  },
+  "diagnostics": []
+}

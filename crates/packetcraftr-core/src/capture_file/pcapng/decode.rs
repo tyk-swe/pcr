@@ -185,3 +185,42 @@ pub(in crate::capture_file) fn read_next_pcapng_record<R: Read>(
         read,
     )?))
 }
+
+pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>(
+    reader: &mut R,
+    state: &mut PcapNgState,
+    all_interfaces: &mut Vec<Interface>,
+    limits: &ReaderLimits,
+) -> Result<Option<CaptureRecord>, RecordError> {
+    let remaining_in_section = state.remaining_in_section;
+    if remaining_in_section == Some(0) {
+        return Ok(None);
+    }
+    if let Some(remaining) = remaining_in_section
+        && remaining < 12
+    {
+        return Err(Error::SectionRemainderTooSmall { remaining }.into());
+    }
+    let Some(raw_header) = read_pcapng_block_header(reader).map_err(RecordError::from_io_read)?
+    else {
+        if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
+            return Err(RecordError::SectionEndedEarly { remaining });
+        }
+        return Ok(None);
+    };
+    if raw_header[..4] == PCAPNG_SECTION_HEADER {
+        return Ok(None);
+    }
+    let block_type = crate::capture_file::wire::decode_u32(state.endianness, &raw_header[..4])?;
+    if framing::packet_block_kind(block_type).is_some() {
+        return Ok(None);
+    }
+    let block = framing::read(reader, raw_header, state, limits)?;
+    Ok(Some(record::decode(
+        block,
+        state,
+        all_interfaces,
+        limits,
+        PacketRead::Record,
+    )?))
+}

@@ -20,7 +20,7 @@ pub mod semantics;
 pub mod transport;
 pub mod tunnel;
 
-pub use catalog::{BuiltinProtocol, MatcherKind, UnknownProtocolName};
+pub use catalog::{BuiltinProtocol, UnknownProtocolName};
 pub use common::{
     CHECKSUM_FAILURE_CODES, ChecksumAccumulator, GRE_CHECKSUM, ICMPV4_CHECKSUM, ICMPV6_CHECKSUM,
     IGMP_CHECKSUM, IPV4_CHECKSUM, SCTP_CHECKSUM, TCP_CHECKSUM, UDP_CHECKSUM, VRRP_CHECKSUM,

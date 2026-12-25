@@ -171,7 +171,7 @@ macro_rules! define_builtin_protocol {
                 match self { $(Self::$variant => &[$($alias),*]),* }
             }
 
-            pub const fn matcher_kind(self) -> MatcherKind {
+            const fn matcher_kind(self) -> MatcherKind {
                 match self { $(Self::$variant => MatcherKind::$matcher),* }
             }
 
@@ -314,7 +314,7 @@ macro_rules! define_builtin_protocol {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatcherKind {
+enum MatcherKind {
     None,
     ReverseFlow,
     EchoV4,

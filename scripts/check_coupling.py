@@ -42,7 +42,7 @@ CEILINGS = {
     "public_items_netio": 15,
     "public_items_packetcraftr": 26,
     "public_items_cli": 2,
-    "catalog_public_items": 24,
+    "catalog_public_items": 23,
 }
 
 # Layer downcasts live only in the identity extraction, the typed container

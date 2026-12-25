@@ -2751,3 +2751,201 @@ fn split_preserves_leading_dsb_across_chunks_and_rejects_late_dsb_after_closed_c
         "expected TransformMetadata error when trailing DSB exceeds max_bytes, got {err:?}"
     );
 }
+
+#[test]
+fn tcp_decryptor_retains_pre_app_records_for_late_handshake_dsb_and_app_only_fallback() {
+    use crate::analysis::application::{DecryptedTlsPolicy, TcpStreamFilter};
+    use crate::analysis::pipeline::{Options as PipelineOptions, run as run_pipeline};
+    use crate::analysis::reassembly::tcp::Event as TcpEvent;
+
+    let h2_client = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    let h2_server = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    let (cap, full_keylog) = build_tls13_capture_builder(Some(b"h2"), h2_client, h2_server);
+
+    // Only server app key is loaded initially; client preface is unavailable and
+    // SERVER_HANDSHAKE_TRAFFIC_SECRET arrives in a trailing DSB after the server frames.
+    let server_app_only: String = full_keylog
+        .lines()
+        .filter(|line| line.starts_with("SERVER_TRAFFIC_SECRET_0 "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let server_hs_only: String = full_keylog
+        .lines()
+        .filter(|line| line.starts_with("SERVER_HANDSHAKE_TRAFFIC_SECRET "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::IPV4).unwrap();
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, server_app_only.as_bytes())
+        .unwrap();
+    for frame in &cap.frames {
+        writer.write_frame(frame).unwrap();
+    }
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, server_hs_only.as_bytes())
+        .unwrap();
+    let pcapng = writer.into_inner();
+
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut h2_filter = TcpStreamFilter::with_decrypted_tls(
+        vec![80, 8080],
+        AppLimits::default(),
+        DecryptedTlsPolicy::Http2,
+    );
+    let mut h1_filter = TcpStreamFilter::with_decrypted_tls(
+        vec![80, 8080],
+        AppLimits::default(),
+        DecryptedTlsPolicy::Http1,
+    );
+
+    let mut decrypted_server_alpn = Vec::new();
+    let mut h2_admitted = 0usize;
+    let mut h1_admitted = 0usize;
+    let options = PipelineOptions {
+        tcp_events: true,
+        track_sources: true,
+        decrypt_tls: true,
+        ..PipelineOptions::default()
+    };
+    let summary = run_pipeline(&mut reader, builtin::registry(), &options, |record| {
+        for ev in record.tcp_events {
+            if ev.decrypted_tls && matches!(ev.event, TcpEvent::Data { .. }) {
+                decrypted_server_alpn.push(ev.tls_alpn.clone());
+            }
+        }
+        for ev in h2_filter.observe(&record).unwrap() {
+            if matches!(ev, crate::analysis::application::Event::Data(_)) {
+                h2_admitted += 1;
+            }
+        }
+        for ev in h1_filter.observe(&record).unwrap() {
+            if matches!(ev, crate::analysis::application::Event::Data(_)) {
+                h1_admitted += 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    for ev in &summary.trailing_tcp_events {
+        if ev.decrypted_tls && matches!(ev.event, TcpEvent::Data { .. }) {
+            decrypted_server_alpn.push(ev.tls_alpn.clone());
+        }
+    }
+    for ev in h2_filter
+        .trailing(&summary.trailing_tcp_events, summary.frames_read)
+        .unwrap()
+    {
+        if matches!(ev, crate::analysis::application::Event::Data(_)) {
+            h2_admitted += 1;
+        }
+    }
+    for ev in h1_filter
+        .trailing(&summary.trailing_tcp_events, summary.frames_read)
+        .unwrap()
+    {
+        if matches!(ev, crate::analysis::application::Event::Data(_)) {
+            h1_admitted += 1;
+        }
+    }
+    assert_eq!(
+        decrypted_server_alpn,
+        vec![Some(Bytes::from_static(b"h2"))],
+        "expected retained server EncryptedExtensions to recover h2 ALPN on late handshake DSB"
+    );
+    assert_eq!(
+        h2_admitted, 1,
+        "expected HTTP/2 decrypted stream filter to admit server stream once late DSB recovers h2 ALPN"
+    );
+    assert_eq!(
+        h1_admitted, 0,
+        "expected HTTP/1 decrypted stream filter to reject h2-ALPN server stream"
+    );
+
+    // App-only keylog (no handshake secret ever arrives) still decrypts a large HTTP/1
+    // response exceeding MAX_DIRECTION_BUFFER by falling back to skipping unkeyed handshake records.
+    let suite_code = 0x1301_u16;
+    let suite = Tls13Suite::from_cipher_suite(suite_code).unwrap();
+    let client_random = [0xcc; 32];
+    let server_random = [0xdd; 32];
+    let c_hs_secret = Secret(vec![0x12; 32]);
+    let s_hs_secret = Secret(vec![0x23; 32]);
+    let c_app_secret = Secret(vec![0x34; 32]);
+    let s_app_secret = Secret(vec![0x45; 32]);
+    let http_app_only = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&client_random),
+        hex(&c_app_secret.0),
+        hex(&client_random),
+        hex(&s_app_secret.0),
+    );
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut http_cap = TcpCaptureBuilder::new(55009, 443);
+    http_cap.client_data(&client_hello_wire(client_random, vec![suite_code], true));
+    let mut server_flight = server_hello_wire(server_random, suite_code, true);
+    let mut s_hs_plain = handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+    s_hs_plain.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]));
+    server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &s_hs_plain,
+        0,
+    )));
+    http_cap.server_data(&server_flight);
+    http_cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0x66; 32]),
+        0,
+    )));
+    let request = b"GET /large HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    http_cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        request,
+        0,
+    )));
+    let large_body = vec![b'X'; 300 * 1024];
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        large_body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&large_body);
+    for chunk in response.chunks(16 * 1024) {
+        http_cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+            CONTENT_TYPE_APPLICATION_DATA,
+            chunk,
+            0,
+        )));
+    }
+    http_cap.fin();
+    let http_pcapng = http_cap.to_pcapng(Some(http_app_only.as_bytes()));
+
+    let http_collector = HttpCollector::new(AppLimits::default(), [80], 1024 * 1024).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        http_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&http_pcapng), Default::default()).unwrap();
+    let mut messages = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |event| {
+                if let HttpEvent::Message(msg) = event {
+                    messages.push(msg);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].body_bytes, large_body.len() as u64);
+}

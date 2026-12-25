@@ -108,12 +108,19 @@ impl PendingDirectionEvent {
 }
 
 #[derive(Debug)]
+struct QueuedDirectionEvent {
+    order: u64,
+    item: PendingDirectionEvent,
+}
+
+#[derive(Debug)]
 pub(super) struct DecryptingState {
     first_flow: ScopedFlowKey,
     first: DecryptingDirection,
     reverse: DecryptingDirection,
     pending: Vec<PendingDecryptEvent>,
     alpn: Option<Bytes>,
+    next_order: u64,
 }
 
 impl DecryptingState {
@@ -132,14 +139,21 @@ impl DecryptingState {
             reverse: DecryptingDirection::from_detecting(reverse_detect, reverse_cipher),
             pending,
             alpn,
+            next_order: 0,
         }
     }
 
-    fn dir(&mut self, flow: &ScopedFlowKey) -> &mut DecryptingDirection {
+    fn alloc_order(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        order
+    }
+
+    fn side_of(&self, flow: &ScopedFlowKey) -> Side {
         if *flow == self.first_flow {
-            &mut self.first
+            Side::First
         } else {
-            &mut self.reverse
+            Side::Reverse
         }
     }
 
@@ -168,19 +182,69 @@ impl DecryptingState {
         keylog: &KeyLog,
         output: &mut Vec<TcpEventRecord>,
     ) -> bool {
-        self.first.refresh_keys(keylog, &mut self.alpn, output);
-        self.reverse.refresh_keys(keylog, &mut self.alpn, output);
+        let first_ready = !self.first.failed && self.first.cipher.refresh_keys(keylog);
+        let reverse_ready = !self.reverse.failed && self.reverse.cipher.refresh_keys(keylog);
+        self.drain_pending(first_ready, reverse_ready, output);
         self.is_complete()
     }
 
     pub(super) fn flush_pending(&mut self, output: &mut Vec<TcpEventRecord>) {
+        self.fallback_skip_unkeyed_handshake(output);
         self.first.drop_pending_and_fail(&self.alpn, output);
         self.reverse.drop_pending_and_fail(&self.alpn, output);
     }
 
     pub(super) fn drop_buffers_on_budget(&mut self, output: &mut Vec<TcpEventRecord>) {
-        self.first.drop_all_buffers(&self.alpn, output);
-        self.reverse.drop_all_buffers(&self.alpn, output);
+        self.fallback_skip_unkeyed_handshake(output);
+        if self.first.retained_bytes() > 0 {
+            self.first.drop_all_buffers(&self.alpn, output);
+        }
+        if self.reverse.retained_bytes() > 0 {
+            self.reverse.drop_all_buffers(&self.alpn, output);
+        }
+    }
+
+    fn fallback_skip_unkeyed_handshake(&mut self, output: &mut Vec<TcpEventRecord>) -> bool {
+        let first_ready = !self.first.failed && self.first.cipher.enable_unkeyed_handshake_skip();
+        let reverse_ready =
+            !self.reverse.failed && self.reverse.cipher.enable_unkeyed_handshake_skip();
+        if !first_ready && !reverse_ready {
+            return false;
+        }
+        self.drain_pending(first_ready, reverse_ready, output);
+        true
+    }
+
+    fn drain_pending(
+        &mut self,
+        mut first_ready: bool,
+        mut reverse_ready: bool,
+        output: &mut Vec<TcpEventRecord>,
+    ) {
+        loop {
+            let next_side = match (
+                first_ready.then(|| self.first.front_order()).flatten(),
+                reverse_ready.then(|| self.reverse.front_order()).flatten(),
+            ) {
+                (Some(a), Some(b)) => Some(if a <= b { Side::First } else { Side::Reverse }),
+                (Some(_), None) => Some(Side::First),
+                (None, Some(_)) => Some(Side::Reverse),
+                (None, None) => None,
+            };
+            let Some(side) = next_side else {
+                break;
+            };
+            let blocked = match side {
+                Side::First => self.first.step_pending(&mut self.alpn, output),
+                Side::Reverse => self.reverse.step_pending(&mut self.alpn, output),
+            };
+            if blocked {
+                match side {
+                    Side::First => first_ready = false,
+                    Side::Reverse => reverse_ready = false,
+                }
+            }
+        }
     }
 
     pub(super) fn drain_all(&mut self, output: &mut Vec<TcpEventRecord>) -> bool {
@@ -193,23 +257,18 @@ impl DecryptingState {
                     sources,
                     meta,
                 } => {
-                    let mut alpn = self.alpn.clone();
-                    self.dir_by_side(side)
-                        .apply_record(record, sources, meta, &mut alpn, output);
-                    self.alpn = alpn;
+                    self.apply_record_on(side, record, sources, meta, output);
                 }
                 PendingDecryptEvent::Event(mut record) => {
-                    let flow = event_flow(&record.event).clone();
-                    let alpn = self.alpn.clone();
-                    let dir = self.dir(&flow);
+                    let side = self.side_of(event_flow(&record.event));
                     if is_terminal(&record.event) {
-                        dir.closed = true;
+                        self.dir_by_side(side).closed = true;
                     }
-                    if !dir.pending.is_empty() {
-                        dir.queue_event(record, &alpn, output);
+                    if !self.dir_by_side(side).pending.is_empty() {
+                        self.queue_event_on(side, record, output);
                     } else {
                         record.decrypted_tls = true;
-                        record.tls_alpn = alpn;
+                        record.tls_alpn = self.alpn.clone();
                         output.push(record);
                     }
                 }
@@ -226,6 +285,7 @@ impl DecryptingState {
         output: &mut Vec<TcpEventRecord>,
     ) -> Result<bool, provenance::Error> {
         let delivery_frame = record.delivery_frame.unwrap_or(frame_number);
+        let side = self.side_of(flow);
         match &record.event {
             TcpEvent::Data {
                 bytes,
@@ -241,48 +301,217 @@ impl DecryptingState {
                     flow: flow.clone(),
                     sequence: *sequence,
                 };
-                let mut alpn = self.alpn.clone();
-                let result = self
-                    .dir(flow)
-                    .push_bytes(bytes, sources, &meta, &mut alpn, output);
-                self.alpn = alpn;
-                result?;
+                self.push_bytes_on(side, bytes, sources, &meta, output)?;
                 Ok(false)
             }
             TcpEvent::Closed { .. } | TcpEvent::Evicted { .. } => {
-                let alpn = self.alpn.clone();
-                let dir = self.dir(flow);
-                dir.closed = true;
-                if !dir.pending.is_empty() {
-                    dir.queue_event(record, &alpn, output);
+                self.dir_by_side(side).closed = true;
+                if !self.dir_by_side(side).pending.is_empty() {
+                    self.queue_event_on(side, record, output);
                 } else {
                     record.decrypted_tls = true;
-                    record.tls_alpn = alpn;
+                    record.tls_alpn = self.alpn.clone();
                     output.push(record);
                 }
                 Ok(self.is_complete())
             }
             TcpEvent::Gap { .. } => {
+                let dir_ready = {
+                    let dir = self.dir_by_side(side);
+                    !dir.failed && dir.cipher.enable_unkeyed_handshake_skip()
+                };
+                if dir_ready {
+                    self.drain_pending(side == Side::First, side == Side::Reverse, output);
+                }
                 let alpn = self.alpn.clone();
-                let dir = self.dir(flow);
-                dir.drop_all_buffers(&alpn, output);
+                self.dir_by_side(side).drop_all_buffers(&alpn, output);
                 record.decrypted_tls = true;
                 record.tls_alpn = alpn;
                 output.push(record);
                 Ok(false)
             }
             TcpEvent::Retransmission { .. } => {
-                let alpn = self.alpn.clone();
-                let dir = self.dir(flow);
-                if !dir.pending.is_empty() {
-                    dir.queue_event(record, &alpn, output);
+                if !self.dir_by_side(side).pending.is_empty() {
+                    self.queue_event_on(side, record, output);
                 } else {
                     record.decrypted_tls = true;
-                    record.tls_alpn = alpn;
+                    record.tls_alpn = self.alpn.clone();
                     output.push(record);
                 }
                 Ok(false)
             }
+        }
+    }
+
+    fn push_bytes_on(
+        &mut self,
+        side: Side,
+        bytes: &[u8],
+        delivery_sources: &DataSources,
+        meta: &TcpEventMeta,
+        output: &mut Vec<TcpEventRecord>,
+    ) -> Result<(), provenance::Error> {
+        {
+            let alpn = self.alpn.clone();
+            let dir = self.dir_by_side(side);
+            if dir.failed {
+                return Ok(());
+            }
+            if dir.record_buf.len().saturating_add(bytes.len()) > MAX_DIRECTION_BUFFER {
+                dir.drop_all_buffers(&alpn, output);
+                return Ok(());
+            }
+            dir.record_buf.extend_from_slice(bytes);
+            dir.sources.push(bytes.len(), delivery_sources);
+        }
+        loop {
+            let next = {
+                let alpn = self.alpn.clone();
+                let dir = self.dir_by_side(side);
+                if dir.record_buf.is_empty() {
+                    break;
+                }
+                match parse_record(&dir.record_buf) {
+                    Outcome::Complete { consumed, value } => {
+                        dir.record_buf.advance(consumed);
+                        let record_sources = dir.sources.take(consumed)?;
+                        Some((value, record_sources))
+                    }
+                    Outcome::NeedMore { .. } => None,
+                    Outcome::Malformed(_) => {
+                        dir.drop_all_buffers(&alpn, output);
+                        None
+                    }
+                }
+            };
+            let Some((value, record_sources)) = next else {
+                break;
+            };
+            self.apply_record_on(side, value, record_sources, meta.clone(), output);
+            let dir = self.dir_by_side(side);
+            if dir.failed {
+                dir.record_buf.clear();
+                dir.sources.clear();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_record_on(
+        &mut self,
+        side: Side,
+        record: Record,
+        sources: Option<SourceSet>,
+        meta: TcpEventMeta,
+        output: &mut Vec<TcpEventRecord>,
+    ) {
+        if self.dir_by_side(side).failed {
+            return;
+        }
+        if !self.dir_by_side(side).pending.is_empty() {
+            self.queue_record_on(side, record, sources, meta, output);
+            return;
+        }
+        let outcome = self.dir_by_side(side).cipher.decrypt(&record);
+        match outcome {
+            CipherOutput::ApplicationData(plaintext) => {
+                if self.alpn.is_none() {
+                    self.alpn = self.dir_by_side(side).cipher.alpn();
+                }
+                emit_plaintext(plaintext, sources, &meta, &self.alpn, output);
+            }
+            CipherOutput::Control => {
+                if self.alpn.is_none() {
+                    self.alpn = self.dir_by_side(side).cipher.alpn();
+                }
+            }
+            CipherOutput::NeedKey => {
+                self.queue_record_on(side, record, sources, meta, output);
+            }
+            CipherOutput::Failed => {
+                self.dir_by_side(side).failed = true;
+            }
+        }
+    }
+
+    fn queue_record_on(
+        &mut self,
+        side: Side,
+        record: Record,
+        sources: Option<SourceSet>,
+        meta: TcpEventMeta,
+        output: &mut Vec<TcpEventRecord>,
+    ) {
+        let item = PendingDirectionEvent::Record {
+            record,
+            sources,
+            meta,
+        };
+        let charge = item.charge();
+        if self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
+            if self.fallback_skip_unkeyed_handshake(output) {
+                let PendingDirectionEvent::Record {
+                    record,
+                    sources,
+                    meta,
+                } = item
+                else {
+                    unreachable!("record variant matched");
+                };
+                self.apply_record_on(side, record, sources, meta, output);
+                return;
+            }
+            let alpn = self.alpn.clone();
+            self.dir_by_side(side).drop_pending_and_fail(&alpn, output);
+            return;
+        }
+        let order = self.alloc_order();
+        let dir = self.dir_by_side(side);
+        dir.pending_bytes = dir.pending_bytes.saturating_add(charge);
+        dir.pending.push_back(QueuedDirectionEvent { order, item });
+    }
+
+    fn queue_event_on(
+        &mut self,
+        side: Side,
+        mut record: TcpEventRecord,
+        output: &mut Vec<TcpEventRecord>,
+    ) {
+        let item = PendingDirectionEvent::Event(record);
+        let charge = item.charge();
+        if self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
+            if self.fallback_skip_unkeyed_handshake(output) {
+                let PendingDirectionEvent::Event(mut ev) = item else {
+                    unreachable!("event variant matched");
+                };
+                if !self.dir_by_side(side).pending.is_empty() {
+                    self.queue_event_on(side, ev, output);
+                } else {
+                    ev.decrypted_tls = true;
+                    ev.tls_alpn = self.alpn.clone();
+                    output.push(ev);
+                }
+                return;
+            }
+            let alpn = self.alpn.clone();
+            self.dir_by_side(side).drop_pending_and_fail(&alpn, output);
+            if let PendingDirectionEvent::Event(mut ev) = item {
+                ev.decrypted_tls = true;
+                ev.tls_alpn = alpn;
+                output.push(ev);
+            }
+            return;
+        }
+        let order = self.alloc_order();
+        let dir = self.dir_by_side(side);
+        if let PendingDirectionEvent::Event(ev) = item {
+            record = ev;
+            dir.pending_bytes = dir.pending_bytes.saturating_add(charge);
+            dir.pending.push_back(QueuedDirectionEvent {
+                order,
+                item: PendingDirectionEvent::Event(record),
+            });
         }
     }
 }
@@ -292,7 +521,7 @@ struct DecryptingDirection {
     cipher: DirectionCipher,
     record_buf: BytesMut,
     sources: SourceSpanQueue,
-    pending: VecDeque<PendingDirectionEvent>,
+    pending: VecDeque<QueuedDirectionEvent>,
     pending_bytes: usize,
     failed: bool,
     closed: bool,
@@ -318,187 +547,68 @@ impl DecryptingDirection {
             .saturating_add(self.cipher.buffered_bytes())
     }
 
-    fn push_bytes(
-        &mut self,
-        bytes: &[u8],
-        delivery_sources: &DataSources,
-        meta: &TcpEventMeta,
-        alpn: &mut Option<Bytes>,
-        output: &mut Vec<TcpEventRecord>,
-    ) -> Result<(), provenance::Error> {
-        if self.failed {
-            return Ok(());
-        }
-        if self.record_buf.len().saturating_add(bytes.len()) > MAX_DIRECTION_BUFFER {
-            self.drop_all_buffers(alpn, output);
-            return Ok(());
-        }
-        self.record_buf.extend_from_slice(bytes);
-        self.sources.push(bytes.len(), delivery_sources);
-        loop {
-            if self.record_buf.is_empty() {
-                break;
-            }
-            match parse_record(&self.record_buf) {
-                Outcome::Complete { consumed, value } => {
-                    self.record_buf.advance(consumed);
-                    let record_sources = self.sources.take(consumed)?;
-                    self.apply_record(value, record_sources, meta.clone(), alpn, output);
-                    if self.failed {
-                        self.record_buf.clear();
-                        self.sources.clear();
-                        break;
-                    }
-                }
-                Outcome::NeedMore { .. } => break,
-                Outcome::Malformed(_) => {
-                    self.drop_all_buffers(alpn, output);
-                    break;
-                }
-            }
-        }
-        Ok(())
+    fn front_order(&self) -> Option<u64> {
+        self.pending.front().map(|queued| queued.order)
     }
 
-    fn apply_record(
-        &mut self,
-        record: Record,
-        sources: Option<SourceSet>,
-        meta: TcpEventMeta,
-        alpn: &mut Option<Bytes>,
-        output: &mut Vec<TcpEventRecord>,
-    ) {
-        if self.failed {
-            return;
-        }
-        if !self.pending.is_empty() {
-            self.queue_record(record, sources, meta, alpn, output);
-            return;
-        }
-        match self.cipher.decrypt(&record) {
-            CipherOutput::ApplicationData(plaintext) => {
-                if alpn.is_none() {
-                    *alpn = self.cipher.alpn();
-                }
-                emit_plaintext(plaintext, sources, &meta, alpn, output);
-            }
-            CipherOutput::Control => {
-                if alpn.is_none() {
-                    *alpn = self.cipher.alpn();
-                }
-            }
-            CipherOutput::NeedKey => {
-                self.queue_record(record, sources, meta, alpn, output);
-            }
-            CipherOutput::Failed => {
-                self.failed = true;
-            }
-        }
-    }
-
-    fn queue_record(
-        &mut self,
-        record: Record,
-        sources: Option<SourceSet>,
-        meta: TcpEventMeta,
-        alpn: &Option<Bytes>,
-        output: &mut Vec<TcpEventRecord>,
-    ) {
-        let item = PendingDirectionEvent::Record {
-            record,
-            sources,
-            meta,
+    fn step_pending(&mut self, alpn: &mut Option<Bytes>, output: &mut Vec<TcpEventRecord>) -> bool {
+        let Some(queued) = self.pending.pop_front() else {
+            return true;
         };
-        let charge = item.charge();
-        if self.pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
-            self.drop_pending_and_fail(alpn, output);
-            return;
-        }
-        self.pending_bytes = self.pending_bytes.saturating_add(charge);
-        self.pending.push_back(item);
-    }
-
-    fn queue_event(
-        &mut self,
-        mut record: TcpEventRecord,
-        alpn: &Option<Bytes>,
-        output: &mut Vec<TcpEventRecord>,
-    ) {
-        let item = PendingDirectionEvent::Event(record);
-        let charge = item.charge();
-        if self.pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
-            self.drop_pending_and_fail(alpn, output);
-            if let PendingDirectionEvent::Event(mut ev) = item {
+        let charge = queued.item.charge();
+        if self.failed {
+            self.pending_bytes = self.pending_bytes.saturating_sub(charge);
+            if let PendingDirectionEvent::Event(mut ev) = queued.item {
                 ev.decrypted_tls = true;
                 ev.tls_alpn = alpn.clone();
                 output.push(ev);
             }
-            return;
+            return false;
         }
-        if let PendingDirectionEvent::Event(ev) = item {
-            record = ev;
-            self.pending_bytes = self.pending_bytes.saturating_add(charge);
-            self.pending.push_back(PendingDirectionEvent::Event(record));
-        }
-    }
-
-    fn refresh_keys(
-        &mut self,
-        keylog: &KeyLog,
-        alpn: &mut Option<Bytes>,
-        output: &mut Vec<TcpEventRecord>,
-    ) {
-        if self.failed || !self.cipher.refresh_keys(keylog) || self.pending.is_empty() {
-            return;
-        }
-        let mut remaining = std::mem::take(&mut self.pending);
-        self.pending_bytes = 0;
-        while let Some(item) = remaining.pop_front() {
-            if self.failed {
-                if let PendingDirectionEvent::Event(mut ev) = item {
-                    ev.decrypted_tls = true;
-                    ev.tls_alpn = alpn.clone();
-                    output.push(ev);
+        match queued.item {
+            PendingDirectionEvent::Record {
+                record,
+                sources,
+                meta,
+            } => match self.cipher.decrypt(&record) {
+                CipherOutput::ApplicationData(plaintext) => {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(charge);
+                    if alpn.is_none() {
+                        *alpn = self.cipher.alpn();
+                    }
+                    emit_plaintext(plaintext, sources, &meta, alpn, output);
+                    false
                 }
-                continue;
-            }
-            match item {
-                PendingDirectionEvent::Record {
-                    record,
-                    sources,
-                    meta,
-                } => match self.cipher.decrypt(&record) {
-                    CipherOutput::ApplicationData(plaintext) => {
-                        if alpn.is_none() {
-                            *alpn = self.cipher.alpn();
-                        }
-                        emit_plaintext(plaintext, sources, &meta, alpn, output);
+                CipherOutput::Control => {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(charge);
+                    if alpn.is_none() {
+                        *alpn = self.cipher.alpn();
                     }
-                    CipherOutput::Control => {
-                        if alpn.is_none() {
-                            *alpn = self.cipher.alpn();
-                        }
-                    }
-                    CipherOutput::NeedKey => {
-                        remaining.push_front(PendingDirectionEvent::Record {
+                    false
+                }
+                CipherOutput::NeedKey => {
+                    self.pending.push_front(QueuedDirectionEvent {
+                        order: queued.order,
+                        item: PendingDirectionEvent::Record {
                             record,
                             sources,
                             meta,
-                        });
-                        self.pending_bytes =
-                            remaining.iter().map(PendingDirectionEvent::charge).sum();
-                        self.pending = remaining;
-                        break;
-                    }
-                    CipherOutput::Failed => {
-                        self.failed = true;
-                    }
-                },
-                PendingDirectionEvent::Event(mut ev) => {
-                    ev.decrypted_tls = true;
-                    ev.tls_alpn = alpn.clone();
-                    output.push(ev);
+                        },
+                    });
+                    true
                 }
+                CipherOutput::Failed => {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(charge);
+                    self.failed = true;
+                    false
+                }
+            },
+            PendingDirectionEvent::Event(mut ev) => {
+                self.pending_bytes = self.pending_bytes.saturating_sub(charge);
+                ev.decrypted_tls = true;
+                ev.tls_alpn = alpn.clone();
+                output.push(ev);
+                false
             }
         }
     }
@@ -507,8 +617,8 @@ impl DecryptingDirection {
         if self.pending.is_empty() {
             return;
         }
-        for item in self.pending.drain(..) {
-            if let PendingDirectionEvent::Event(mut ev) = item {
+        for queued in self.pending.drain(..) {
+            if let PendingDirectionEvent::Event(mut ev) = queued.item {
                 ev.decrypted_tls = true;
                 ev.tls_alpn = alpn.clone();
                 output.push(ev);

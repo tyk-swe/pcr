@@ -58,6 +58,13 @@ impl DirectionCipher {
             Self::Tls12(_) => 0,
         }
     }
+
+    pub(super) fn enable_unkeyed_handshake_skip(&mut self) -> bool {
+        match self {
+            Self::Tls13(dir) => dir.enable_unkeyed_handshake_skip(),
+            Self::Tls12(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +84,7 @@ pub(super) struct Tls13Direction {
     app: Option<Tls13Cipher>,
     epoch: Tls13Epoch,
     decrypted_any: bool,
+    skip_unkeyed_handshake: bool,
     negotiated_alpn: Option<Bytes>,
     handshake_buf: BytesMut,
 }
@@ -104,9 +112,22 @@ impl Tls13Direction {
             app,
             epoch,
             decrypted_any: false,
+            skip_unkeyed_handshake: false,
             negotiated_alpn: None,
             handshake_buf: BytesMut::new(),
         }
+    }
+
+    fn enable_unkeyed_handshake_skip(&mut self) -> bool {
+        if self.epoch == Tls13Epoch::Application
+            || self.handshake.is_some()
+            || self.app.is_none()
+            || self.skip_unkeyed_handshake
+        {
+            return false;
+        }
+        self.skip_unkeyed_handshake = true;
+        true
     }
 
     fn refresh_keys(&mut self, keylog: &KeyLog) -> bool {
@@ -223,7 +244,10 @@ impl Tls13Direction {
                 self.epoch = Tls13Epoch::Application;
                 return self.handle_app_inner(inner_type, plaintext);
             }
-            return CipherOutput::Control;
+            if self.skip_unkeyed_handshake {
+                return CipherOutput::Control;
+            }
+            return CipherOutput::NeedKey;
         }
         CipherOutput::NeedKey
     }

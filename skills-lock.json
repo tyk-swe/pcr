@@ -1,0 +1,47 @@
+{
+  "skills": {
+    "file-pr": {
+      "commit": "1b7c50ecfdd85154180fa0282a75a7f635ea451e",
+      "computedHash": "f5a81bf91ea05a08ca28f43a4c2814a4384610bdcb546f6babcc1ee850ce9b9d",
+      "skillPath": "skills/file-pr/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    },
+    "full-send": {
+      "commit": "b4260d887cf22bd26617cdf86847138577d46414",
+      "computedHash": "2ac352684c06c240232a4102b11c8a7a8789e155e08fb1817d688ed99c012d56",
+      "skillPath": "skills/full-send/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    },
+    "full-stop": {
+      "commit": "b4260d887cf22bd26617cdf86847138577d46414",
+      "computedHash": "b59c8daf23b4f18e1f07fbfa2f8e45b95d9fd26b4b5d6bfd4741de30b0acacd5",
+      "skillPath": "skills/full-stop/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    },
+    "leaving-pr-comments": {
+      "commit": "1b7c50ecfdd85154180fa0282a75a7f635ea451e",
+      "computedHash": "9f449a959f0ec725163fe81aba820eb31ef7fd1959e6bbdfe3a176719367b0f5",
+      "skillPath": "skills/leaving-pr-comments/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    },
+    "modernize": {
+      "commit": "b4260d887cf22bd26617cdf86847138577d46414",
+      "computedHash": "0dfcef28bf1f2455748351c498ca3b67fc75e9cdf59524430c909c3965fdcd33",
+      "skillPath": "skills/modernize/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    },
+    "takeover": {
+      "commit": "11e37a74d0a6868c121cd0910ab2b3bd9873b92a",
+      "computedHash": "3cd3b50b50005459839f9c77614a3e707121f3aad20b7b23c203813b6cf7b4fc",
+      "skillPath": "skills/takeover/SKILL.md",
+      "source": "t3dotgg/tstack",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

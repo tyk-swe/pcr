@@ -164,6 +164,16 @@ pub(super) fn run(
     run(invocation)
 }
 
+pub(super) fn emit_empty_notice(frames_read: u64) -> Result<(), CliError> {
+    if frames_read == 0 {
+        return crate::terminal::emit_stderr_message("capture contains 0 frames");
+    }
+    let noun = if frames_read == 1 { "frame" } else { "frames" };
+    crate::terminal::emit_stderr_message(&format!(
+        "0 of {frames_read} {noun} matched the active filter or selection; relax --filter, --frames, --every, --start-epoch, or --stop-epoch"
+    ))
+}
+
 fn validate_dissect_format(dissect: bool, format: Format) -> Result<(), CliError> {
     if dissect && !matches!(format, Format::Text | Format::Ndjson) {
         return Err(CliError::from_classification(

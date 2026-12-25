@@ -41,6 +41,9 @@ pub(super) fn run(
         render_record(invocation, record, format, stream, tree.as_deref_mut())?;
         frames_matched = increment_counter(frames_matched, "read matched-frame count")?;
     }
+    if format == Format::Text && frames_matched == 0 {
+        super::emit_empty_notice(budget.frames())?;
+    }
     if format == Format::Ndjson {
         stream.complete_published(Published::new(
             super::output::Event::from(super::output::Totals::from((&budget, frames_matched))),

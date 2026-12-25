@@ -135,10 +135,9 @@ pub(super) fn run(
     if let Some(index) = selected_stream
         && outcome.selected_absent()
     {
-        return Err(CliError::new(
-            Kind::Usage,
-            format!("--stream tcp:{index} is not present"),
-        ));
+        return Err(CliError::stream_not_present(format!(
+            "--stream tcp:{index} is not present"
+        )));
     }
 
     let (selected, omitted) = state.counts();

@@ -26,6 +26,8 @@ pub(crate) const CliInputSource: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.input_source");
 pub(crate) const CliOutputFormat: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.output_format");
+pub(crate) const CliStreamNotPresent: packetcraftr_core::error::Code =
+    packetcraftr_core::error::Code::new("cli.stream_not_present");
 pub(crate) const CliTopic: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.topic");
 pub(crate) const CliTreeRequiresDissect: packetcraftr_core::error::Code =

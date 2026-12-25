@@ -126,6 +126,10 @@ impl Projector {
         self.projection.requirements()
     }
 
+    pub(crate) const fn emitted(&self) -> u64 {
+        self.count
+    }
+
     pub(crate) fn emit(
         &mut self,
         source_frame: u64,

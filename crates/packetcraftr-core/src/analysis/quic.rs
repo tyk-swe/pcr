@@ -8,7 +8,7 @@ mod reset;
 mod state;
 mod transport;
 
-use crate::analysis::{FrameRecord, ScopedFlowKey, adapter, scope, session};
+use crate::analysis::{FlowKey, FrameRecord, ScopedFlowKey, adapter, scope, session};
 use crate::error::BoundaryError;
 pub use crate::protocol::application::quic::Error;
 use crate::protocol::application::quic::{Packet, PacketKind, Version, parse_packet};
@@ -19,13 +19,27 @@ pub use model::{
     TransportParameter,
 };
 use state::{Observation, Pending, PendingReason, State};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 type CidIndex = BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<(u64, Direction)>>>;
+type CidLengthIndex = BTreeMap<u32, CidLengths>;
+type ZeroCidPathIndex = BTreeMap<(u32, FlowKey), BTreeSet<(u64, Direction)>>;
 type ResetIndex = BTreeMap<(u32, [u8; 16]), BTreeSet<u64>>;
 
-fn index_cid(cids: &mut CidIndex, scope: u32, id: &[u8], owner: (u64, Direction)) {
+#[derive(Default)]
+struct CidLengths {
+    mask: u32,
+    counts: [usize; 21],
+}
+
+fn index_cid(
+    cids: &mut CidIndex,
+    cid_lengths: &mut CidLengthIndex,
+    scope: u32,
+    id: &[u8],
+    owner: (u64, Direction),
+) {
     let ids = cids.entry(scope).or_default();
     match ids.get_mut(id) {
         Some(owners) => {
@@ -33,22 +47,47 @@ fn index_cid(cids: &mut CidIndex, scope: u32, id: &[u8], owner: (u64, Direction)
         }
         None => {
             ids.insert(id.to_vec(), BTreeSet::from([owner]));
+            if let Some(len) = (id.len() <= 20).then_some(id.len()) {
+                let entry = cid_lengths.entry(scope).or_default();
+                entry.counts[len] += 1;
+                entry.mask |= 1u32 << len;
+            }
         }
     }
 }
 
-fn unindex_cid(cids: &mut CidIndex, scope: u32, id: &[u8], owner: &(u64, Direction)) {
+fn unindex_cid(
+    cids: &mut CidIndex,
+    cid_lengths: &mut CidLengthIndex,
+    scope: u32,
+    id: &[u8],
+    owner: &(u64, Direction),
+) {
     let Some(ids) = cids.get_mut(&scope) else {
         return;
     };
+    let mut removed_id = false;
     if let Some(owners) = ids.get_mut(id) {
         owners.remove(owner);
         if owners.is_empty() {
             ids.remove(id);
+            removed_id = true;
         }
     }
     if ids.is_empty() {
         cids.remove(&scope);
+    }
+    if removed_id
+        && id.len() <= 20
+        && let Some(entry) = cid_lengths.get_mut(&scope)
+    {
+        entry.counts[id.len()] = entry.counts[id.len()].saturating_sub(1);
+        if entry.counts[id.len()] == 0 {
+            entry.mask &= !(1u32 << id.len());
+            if entry.mask == 0 {
+                cid_lengths.remove(&scope);
+            }
+        }
     }
 }
 
@@ -68,11 +107,15 @@ pub struct Collector {
     refreshed_revision: u64,
     states: BTreeMap<u64, State>,
     cids: CidIndex,
+    cid_lengths: CidLengthIndex,
+    zero_cid_paths: ZeroCidPathIndex,
     resets: ResetIndex,
     lru: BTreeSet<(SystemTime, u64)>,
     summary: Summary,
     memory: usize,
-    reset_candidates: VecDeque<reset::Candidate>,
+    next_reset_id: u64,
+    reset_candidates: BTreeMap<u64, reset::Candidate>,
+    reset_candidate_tokens: ResetIndex,
     reset_memory: usize,
     next_connection: u64,
     capture_incomplete: bool,
@@ -93,11 +136,15 @@ impl Collector {
             refreshed_revision: 0,
             states: BTreeMap::new(),
             cids: BTreeMap::new(),
+            cid_lengths: BTreeMap::new(),
+            zero_cid_paths: BTreeMap::new(),
             resets: BTreeMap::new(),
             lru: BTreeSet::new(),
             summary: Summary::default(),
             memory: 0,
-            reset_candidates: VecDeque::new(),
+            next_reset_id: 0,
+            reset_candidates: BTreeMap::new(),
+            reset_candidate_tokens: BTreeMap::new(),
             reset_memory: 0,
             next_connection: 0,
             capture_incomplete: false,
@@ -298,9 +345,11 @@ impl Collector {
                 &self.limits,
                 false,
             );
+            let attempted_epoch = state.level_epoch(direction, packet.kind);
             self.handle_result(&mut state, result, &packet, input.number, |reason| {
                 Pending {
                     reason,
+                    kind: packet.kind,
                     bytes: Bytes::copy_from_slice(packet.bytes),
                     direction,
                     dcid_length: length,
@@ -308,10 +357,13 @@ impl Collector {
                     timestamp: input.timestamp,
                     flow: input.flow.flow.clone(),
                     keylog_revision: self.keylog.revision(),
+                    attempted_epoch,
                 }
             });
             self.retry(&mut state);
-            self.replay_resets(&mut state);
+            if state.reset_index_dirty && !self.reset_candidates.is_empty() {
+                self.replay_resets(&mut state);
+            }
             self.summary.decrypted_packets += state.report.metrics.decrypted_packets - before;
             self.store(index, state);
             self.enforce_memory(&mut events);
@@ -388,10 +440,26 @@ impl Collector {
         }
         state.key_revision = self.keylog.revision();
         state.context_changed = false;
+        if state.pending_len() == 0 {
+            return;
+        }
         for _ in 0..self.limits.max_pending_packets {
+            state.install_keys(&self.keylog);
             let mut progressed = false;
             let pending = state.take_pending();
             for mut item in pending {
+                let epoch = state.level_epoch(item.direction, item.kind);
+                let early_secret_changed = item.kind == PacketKind::ZeroRtt
+                    && item.keylog_revision != self.keylog.revision()
+                    && state
+                        .random
+                        .and_then(|r| self.keylog.get(&r, keylog::Label::Early))
+                        .is_some();
+                if epoch == item.attempted_epoch && !early_secret_changed {
+                    item.keylog_revision = self.keylog.revision();
+                    state.push_pending(item);
+                    continue;
+                }
                 let Ok(packet) = parse_packet(&item.bytes, Some(item.dcid_length)) else {
                     continue;
                 };
@@ -420,6 +488,7 @@ impl Collector {
                             PendingReason::MissingSecrets
                         };
                         item.keylog_revision = self.keylog.revision();
+                        item.attempted_epoch = state.level_epoch(item.direction, item.kind);
                         state.push_pending(item);
                     }
                     Ok(true) => progressed = true,
@@ -434,9 +503,10 @@ impl Collector {
                     }
                 }
             }
-            if !progressed {
+            if !progressed || !state.context_changed {
                 break;
             }
+            state.context_changed = false;
         }
         state.context_changed = false;
     }
@@ -461,7 +531,9 @@ impl Collector {
             };
             let before = state.report.metrics.decrypted_packets;
             self.retry(&mut state);
-            self.replay_resets(&mut state);
+            if state.reset_index_dirty && !self.reset_candidates.is_empty() {
+                self.replay_resets(&mut state);
+            }
             self.summary.decrypted_packets += state.report.metrics.decrypted_packets - before;
             self.store(index, state);
             crate::analysis::session::check(deadline)?;
@@ -500,9 +572,31 @@ impl Collector {
     fn store(&mut self, index: u64, mut state: State) {
         let scope = state.report.scope.id.get();
         for cid in &state.cids[state.indexed_cids..] {
-            index_cid(&mut self.cids, scope, &cid.id, (index, cid.owner.reverse()));
+            let owner = (index, cid.owner.reverse());
+            index_cid(&mut self.cids, &mut self.cid_lengths, scope, &cid.id, owner);
+            if cid.id.is_empty() {
+                for path in &state.report.paths[..state.indexed_paths] {
+                    self.zero_cid_paths
+                        .entry((scope, path.clone()))
+                        .or_default()
+                        .insert(owner);
+                }
+            }
         }
         state.indexed_cids = state.cids.len();
+        if state.indexed_paths < state.report.paths.len() {
+            for path in &state.report.paths[state.indexed_paths..] {
+                for cid in &state.cids {
+                    if cid.id.is_empty() {
+                        self.zero_cid_paths
+                            .entry((scope, path.clone()))
+                            .or_default()
+                            .insert((index, cid.owner.reverse()));
+                    }
+                }
+            }
+            state.indexed_paths = state.report.paths.len();
+        }
         if state.reset_index_dirty {
             let tokens: BTreeSet<_> = state
                 .cids
@@ -552,12 +646,25 @@ impl Collector {
         let state = self.states.remove(&index)?;
         let scope = state.report.scope.id.get();
         for cid in &state.cids {
+            let owner = (index, cid.owner.reverse());
             unindex_cid(
                 &mut self.cids,
+                &mut self.cid_lengths,
                 scope,
                 &cid.id,
-                &(index, cid.owner.reverse()),
+                &owner,
             );
+            if cid.id.is_empty() {
+                for path in &state.report.paths[..state.indexed_paths] {
+                    let key = (scope, path.clone());
+                    if let Some(entries) = self.zero_cid_paths.get_mut(&key) {
+                        entries.remove(&owner);
+                        if entries.is_empty() {
+                            self.zero_cid_paths.remove(&key);
+                        }
+                    }
+                }
+            }
         }
         for &token in &state.indexed_tokens {
             self.unindex_reset(scope, token, index);
@@ -610,27 +717,31 @@ impl Collector {
         });
     }
     fn match_id(&self, flow: &ScopedFlowKey, id: &[u8]) -> Association {
-        let Some(candidates) = self.cids.get(&flow.scope.get()).and_then(|ids| ids.get(id)) else {
+        let scope = flow.scope.get();
+        if id.is_empty() {
+            let mut matches = Vec::new();
+            if let Some(entries) = self.zero_cid_paths.get(&(scope, flow.flow.clone())) {
+                matches.extend(
+                    entries
+                        .iter()
+                        .copied()
+                        .filter(|(_, dir)| *dir == Direction::Client),
+                );
+            }
+            if let Some(entries) = self.zero_cid_paths.get(&(scope, flow.flow.reverse())) {
+                matches.extend(
+                    entries
+                        .iter()
+                        .copied()
+                        .filter(|(_, dir)| *dir == Direction::Server),
+                );
+            }
+            return self.choose(flow, &matches, 0);
+        }
+        let Some(candidates) = self.cids.get(&scope).and_then(|ids| ids.get(id)) else {
             return Association::None;
         };
-        let matches: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|(index, direction)| {
-                if !id.is_empty() {
-                    return true;
-                }
-                self.states.get(index).is_some_and(|s| {
-                    s.report.paths.iter().any(|path| {
-                        if *direction == Direction::Client {
-                            *path == flow.flow
-                        } else {
-                            path.reverse() == flow.flow
-                        }
-                    })
-                })
-            })
-            .collect();
+        let matches: Vec<_> = candidates.iter().copied().collect();
         self.choose(flow, &matches, id.len())
     }
     fn choose(
@@ -676,11 +787,13 @@ impl Collector {
         }
     }
     fn match_initial_source(&self, flow: &ScopedFlowKey, packet: &Packet<'_>) -> Association {
-        let Some(candidates) = self
-            .cids
-            .get(&flow.scope.get())
-            .and_then(|ids| ids.get(packet.scid))
-        else {
+        let scope = flow.scope.get();
+        let candidates = if packet.scid.is_empty() {
+            self.zero_cid_paths.get(&(scope, flow.flow.clone()))
+        } else {
+            self.cids.get(&scope).and_then(|ids| ids.get(packet.scid))
+        };
+        let Some(candidates) = candidates else {
             return Association::None;
         };
         let matches: Vec<_> = candidates
@@ -689,16 +802,20 @@ impl Collector {
                 let state = self.states.get(index)?;
                 (*direction == Direction::Server
                     && !state.report.closed
-                    && state.version.wire() == packet.version
-                    && (!packet.scid.is_empty() || state.report.paths.contains(&flow.flow)))
-                .then_some((*index, Direction::Client))
+                    && state.version.wire() == packet.version)
+                    .then_some((*index, Direction::Client))
             })
             .collect();
         self.choose(flow, &matches, packet.dcid.len())
     }
     fn match_short(&self, flow: &ScopedFlowKey, bytes: &[u8]) -> Association {
+        let Some(mut mask) = self.cid_lengths.get(&flow.scope.get()).map(|l| l.mask) else {
+            return Association::None;
+        };
         let mut found = Vec::new();
-        for length in 0..=20 {
+        while mask != 0 {
+            let length = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(id) = bytes.get(1..1 + length) else {
                 break;
             };

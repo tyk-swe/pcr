@@ -56,6 +56,7 @@ impl State {
             self.learn_cid(packet.scid, Direction::Server, None, limits, number);
             for p in &mut self.protections {
                 p.previous_initial = p.initial.take();
+                p.level_epochs[0] += 1;
             }
             self.context_changed = true;
             return Ok(true);
@@ -122,6 +123,14 @@ impl State {
         }
         if p.largest[space].is_none_or(|largest| opened.number > largest) {
             p.largest[space] = Some(opened.number);
+            match space {
+                0 => p.level_epochs[0] += 1,
+                1 => p.level_epochs[1] += 1,
+                _ => {
+                    p.level_epochs[2] += 1;
+                    p.level_epochs[3] += 1;
+                }
+            }
             self.context_changed = true;
         }
         p.seen[space].insert(opened.number);

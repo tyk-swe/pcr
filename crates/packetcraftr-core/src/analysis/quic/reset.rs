@@ -1,6 +1,7 @@
 use super::{Collector, Datagram, State};
 use crate::analysis::{ScopedFlowKey, scope};
 use bytes::Bytes;
+use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 pub(super) struct Candidate {
@@ -29,15 +30,17 @@ impl Candidate {
             truncated: self.truncated,
         }
     }
-    fn matches(&self, state: &State) -> bool {
-        self.scope.id == state.report.scope.id
-            && state
-                .cids
-                .iter()
-                .any(|cid| !cid.retired && cid.token == Some(self.token))
-    }
 }
 impl Collector {
+    fn unindex_reset_candidate(&mut self, scope: u32, token: [u8; 16], id: u64) {
+        let key = (scope, token);
+        if let Some(ids) = self.reset_candidate_tokens.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.reset_candidate_tokens.remove(&key);
+            }
+        }
+    }
     pub(super) fn queue_reset(&mut self, input: &Datagram<'_>, bytes: &[u8], counted: bool) {
         let Some((prefix, token)) = bytes.split_last_chunk::<16>() else {
             return;
@@ -63,56 +66,82 @@ impl Collector {
                 break;
             }
         }
-        self.reset_candidates.push_back(Candidate {
-            number: input.number,
-            timestamp: input.timestamp,
-            flow: input.flow.clone(),
-            scope: input.scope.clone(),
-            bytes: Bytes::copy_from_slice(bytes),
-            token: *token,
-            sources: input.source_frames.to_vec(),
-            truncated: input.truncated,
-            counted,
-        });
+        let id = self.next_reset_id;
+        self.next_reset_id += 1;
+        let scope_id = input.scope.id.get();
+        self.reset_candidates.insert(
+            id,
+            Candidate {
+                number: input.number,
+                timestamp: input.timestamp,
+                flow: input.flow.clone(),
+                scope: input.scope.clone(),
+                bytes: Bytes::copy_from_slice(bytes),
+                token: *token,
+                sources: input.source_frames.to_vec(),
+                truncated: input.truncated,
+                counted,
+            },
+        );
+        self.reset_candidate_tokens
+            .entry((scope_id, *token))
+            .or_default()
+            .insert(id);
         self.reset_memory = self.reset_memory.saturating_add(size);
     }
     pub(super) fn drop_reset(&mut self) -> bool {
-        let Some(candidate) = self.reset_candidates.pop_front() else {
+        let Some((id, candidate)) = self.reset_candidates.pop_first() else {
             return false;
         };
+        self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
         self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
         self.summary.buffer_limit_hits += 1;
         true
     }
     pub(super) fn expire_resets(&mut self, now: SystemTime) {
-        let candidates = std::mem::take(&mut self.reset_candidates);
-        for candidate in candidates {
+        while let Some((_, candidate)) = self.reset_candidates.first_key_value() {
             if now
                 .duration_since(candidate.timestamp)
                 .is_ok_and(|age| age >= self.limits.idle_expiry)
             {
-                self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
+                if let Some((id, candidate)) = self.reset_candidates.pop_first() {
+                    self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
+                    self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
+                }
             } else {
-                self.reset_candidates.push_back(candidate);
+                break;
             }
         }
     }
     pub(super) fn replay_resets(&mut self, state: &mut State) {
-        let candidates = std::mem::take(&mut self.reset_candidates);
-        for candidate in candidates {
-            if !candidate.matches(state)
-                || self
-                    .resets
-                    .get(&(candidate.scope.id.get(), candidate.token))
-                    .is_some_and(|entries| {
-                        entries
-                            .iter()
-                            .any(|&index| index != state.report.connection)
-                    })
-            {
-                self.reset_candidates.push_back(candidate);
+        if self.reset_candidates.is_empty() {
+            return;
+        }
+        let scope = state.report.scope.id.get();
+        let mut matched_ids = BTreeSet::new();
+        for cid in &state.cids {
+            if cid.retired {
                 continue;
             }
+            let Some(token) = cid.token else {
+                continue;
+            };
+            if self.resets.get(&(scope, token)).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|&index| index != state.report.connection)
+            }) {
+                continue;
+            }
+            if let Some(ids) = self.reset_candidate_tokens.get(&(scope, token)) {
+                matched_ids.extend(ids.iter().copied());
+            }
+        }
+        for id in matched_ids {
+            let Some(candidate) = self.reset_candidates.remove(&id) else {
+                continue;
+            };
+            self.unindex_reset_candidate(candidate.scope.id.get(), candidate.token, id);
             self.reset_memory = self.reset_memory.saturating_sub(candidate.memory());
             state.record_sources(&candidate.input(), &self.limits);
             state.report.metrics.packets += 1;

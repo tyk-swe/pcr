@@ -79,6 +79,7 @@ impl State {
                         self.report.ja4 = Some(tls::ja4(&hello, tls::Transport::Quic));
                         self.report.client_hello_frame = Some(frame);
                         self.hello_time = Some(timestamp);
+                        self.protections[Direction::Client.index()].level_epochs[2] += 1;
                         self.context_changed = true;
                         for extension in &hello.extensions {
                             if extension.kind == 0x39 {
@@ -204,6 +205,7 @@ impl State {
                     if cid.owner == Direction::Server && cid.sequence == Some(0) {
                         self.reset_index_dirty |= cid.token != Some(token) && !cid.retired;
                         cid.token = Some(token);
+                        self.protections[Direction::Server.index()].level_epochs[3] += 1;
                         self.context_changed = true;
                     }
                 }

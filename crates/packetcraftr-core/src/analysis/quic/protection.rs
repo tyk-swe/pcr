@@ -22,11 +22,17 @@ impl State {
                 protection.handshake = log
                     .get(&random, handshake)
                     .and_then(|s| Keys::new(suite, self.version, s).ok());
+                if protection.handshake.is_some() {
+                    protection.level_epochs[1] += 1;
+                }
             }
             if protection.application.is_none() {
                 protection.application = log
                     .get(&random, traffic)
                     .and_then(|s| Keys::new(suite, self.version, s).ok());
+                if protection.application.is_some() {
+                    protection.level_epochs[3] += 1;
+                }
             }
         }
     }
@@ -84,6 +90,7 @@ impl State {
                     };
                     if let Ok(opened) = keys.open(packet, largest) {
                         protection.early = Some(keys);
+                        protection.level_epochs[2] += 1;
                         return Ok(Some(opened));
                     }
                 }
@@ -125,6 +132,7 @@ impl State {
                 protection.previous = protection.application.replace(next);
                 protection.key_phase = opened.key_phase;
                 protection.generation_start = Some(opened.number);
+                protection.level_epochs[3] += 1;
                 self.report.metrics.key_updates += 1;
                 self.context_changed = true;
                 Ok(Some(opened))

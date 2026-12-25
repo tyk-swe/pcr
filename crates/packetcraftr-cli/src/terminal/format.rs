@@ -1,9 +1,14 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod node;
+
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
+
+pub(crate) use node::Node;
 
 use super::sanitize::terminal_safe;
 
@@ -49,21 +54,23 @@ pub(crate) fn format_hex_dump(bytes: &[u8], indent: &str) -> String {
     out
 }
 
-/// Renders a JSON value as indented `key: value` lines.
+/// Renders a serialized value as indented `key: value` lines.
 ///
-/// Arrays render as hex only inside a `{"type": "bytes" | "mac", "value": [...]}` field, and
+/// Integer arrays render as hex only as the `value` of a `{"type": "bytes" | "mac"}` field, and
 /// strings that could read as another value, such as `"false"` or `"a, b"`, keep JSON quotes.
-pub(crate) fn format_value(value: &Value, indent: usize) -> String {
+pub(crate) fn format_value(value: &Node, indent: usize) -> String {
     let mut out = String::new();
     match value {
-        Value::Object(map) if !map.is_empty() => write_entries(&mut out, map, indent, false),
-        Value::Array(items) if !items.is_empty() => {
-            match format_inline_array(items, indent * INDENT_STEP) {
+        Node::Map(entries) if !entries.is_empty() => {
+            write_entries(&mut out, entries, indent, false);
+        }
+        Node::List(_) | Node::Bytes(_) if !is_empty(value) => {
+            match format_inline_array(value, indent * INDENT_STEP) {
                 Some(inline) => {
                     write_indent(&mut out, indent);
                     out.push_str(&inline);
                 }
-                None => write_items(&mut out, items, indent),
+                None => write_items(&mut out, value, indent),
             }
         }
         scalar => {
@@ -74,7 +81,7 @@ pub(crate) fn format_value(value: &Value, indent: usize) -> String {
     out
 }
 
-pub(crate) fn format_labeled_value(key: &str, value: &Value, indent: usize) -> String {
+pub(crate) fn format_labeled_value(key: &str, value: &Node, indent: usize) -> String {
     let mut out = String::new();
     write_indent(&mut out, indent);
     write_entry(&mut out, key, value, indent, false);
@@ -82,12 +89,12 @@ pub(crate) fn format_labeled_value(key: &str, value: &Value, indent: usize) -> S
 }
 
 /// With `first_inline`, the first entry continues a `- ` list marker already on the line.
-fn write_entries(out: &mut String, map: &Map<String, Value>, indent: usize, first_inline: bool) {
-    let typed_bytes = map
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "bytes" | "mac"));
-    for (index, (key, value)) in map.iter().enumerate() {
+fn write_entries(out: &mut String, entries: &[(String, Node)], indent: usize, first_inline: bool) {
+    let typed_bytes = entries.iter().any(|(key, value)| {
+        key == "type"
+            && matches!(value, Node::Scalar(Value::String(kind)) if kind == "bytes" || kind == "mac")
+    });
+    for (index, (key, value)) in entries.iter().enumerate() {
         if index > 0 {
             out.push('\n');
         }
@@ -98,30 +105,29 @@ fn write_entries(out: &mut String, map: &Map<String, Value>, indent: usize, firs
     }
 }
 
-fn write_entry(out: &mut String, key: &str, value: &Value, indent: usize, bytes: bool) {
+fn write_entry(out: &mut String, key: &str, value: &Node, indent: usize, bytes: bool) {
     let safe_key = terminal_safe(key);
     out.push_str(&safe_key);
     out.push(':');
     match value {
-        Value::Object(map) if !map.is_empty() => {
+        Node::Map(entries) if !entries.is_empty() => {
             out.push('\n');
-            write_entries(out, map, indent + 1, false);
+            write_entries(out, entries, indent + 1, false);
         }
-        Value::Array(items) if !items.is_empty() => {
-            if let Some(bytes) = bytes.then(|| as_bytes(items)).flatten() {
-                out.push(' ');
-                write_bytes(out, &bytes, indent);
-                return;
-            }
+        Node::Bytes(data) if bytes => {
+            out.push(' ');
+            write_bytes(out, data, indent);
+        }
+        Node::List(_) | Node::Bytes(_) if !is_empty(value) => {
             let prefix_width = indent * INDENT_STEP + safe_key.len() + 2;
-            match format_inline_array(items, prefix_width) {
+            match format_inline_array(value, prefix_width) {
                 Some(inline) => {
                     out.push(' ');
                     out.push_str(&inline);
                 }
                 None => {
                     out.push('\n');
-                    write_items(out, items, indent + 1);
+                    write_items(out, value, indent + 1);
                 }
             }
         }
@@ -132,16 +138,18 @@ fn write_entry(out: &mut String, key: &str, value: &Value, indent: usize, bytes:
     }
 }
 
-fn write_items(out: &mut String, items: &[Value], indent: usize) {
-    for (index, item) in items.iter().enumerate() {
+fn write_items(out: &mut String, list: &Node, indent: usize) {
+    for (index, item) in items(list).enumerate() {
         if index > 0 {
             out.push('\n');
         }
         write_indent(out, indent);
         out.push_str("- ");
-        match item {
-            Value::Object(map) if !map.is_empty() => write_entries(out, map, indent + 1, true),
-            Value::Array(nested) if !nested.is_empty() => {
+        match &*item {
+            Node::Map(entries) if !entries.is_empty() => {
+                write_entries(out, entries, indent + 1, true);
+            }
+            nested @ (Node::List(_) | Node::Bytes(_)) if !is_empty(nested) => {
                 match format_inline_array(nested, (indent + 1) * INDENT_STEP) {
                     Some(inline) => out.push_str(&inline),
                     None => {
@@ -152,6 +160,27 @@ fn write_items(out: &mut String, items: &[Value], indent: usize) {
             }
             scalar => write_scalar(out, scalar),
         }
+    }
+}
+
+fn items(list: &Node) -> Box<dyn Iterator<Item = Cow<'_, Node>> + '_> {
+    match list {
+        Node::List(items) => Box::new(items.iter().map(Cow::Borrowed)),
+        Node::Bytes(bytes) => Box::new(
+            bytes
+                .iter()
+                .map(|&byte| Cow::Owned(Node::Scalar(Value::from(byte)))),
+        ),
+        Node::Scalar(_) | Node::Map(_) => Box::new(std::iter::empty()),
+    }
+}
+
+fn is_empty(list: &Node) -> bool {
+    match list {
+        Node::List(items) => items.is_empty(),
+        Node::Bytes(bytes) => bytes.is_empty(),
+        Node::Map(entries) => entries.is_empty(),
+        Node::Scalar(_) => false,
     }
 }
 
@@ -176,41 +205,37 @@ fn write_hex(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn as_bytes(items: &[Value]) -> Option<Vec<u8>> {
-    items
-        .iter()
-        .map(|item| item.as_u64().and_then(|number| u8::try_from(number).ok()))
-        .collect()
-}
-
-fn format_inline_array(items: &[Value], prefix_width: usize) -> Option<String> {
+fn format_inline_array(list: &Node, prefix_width: usize) -> Option<String> {
     let mut inline = String::from("[");
-    for (index, item) in items.iter().enumerate() {
-        if matches!(item, Value::Array(_) | Value::Object(_)) {
+    for (index, item) in items(list).enumerate() {
+        if matches!(&*item, Node::List(_) | Node::Bytes(_) | Node::Map(_)) {
             return None;
         }
         if index > 0 {
             inline.push_str(", ");
         }
-        write_scalar(&mut inline, item);
+        write_scalar(&mut inline, &item);
+        if prefix_width + inline.len() >= INLINE_ARRAY_MAX_WIDTH {
+            return None;
+        }
     }
     inline.push(']');
     (prefix_width + inline.len() <= INLINE_ARRAY_MAX_WIDTH).then_some(inline)
 }
 
-fn write_scalar(out: &mut String, value: &Value) {
+fn write_scalar(out: &mut String, value: &Node) {
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => {
+        Node::Scalar(Value::Null) => out.push_str("null"),
+        Node::Scalar(Value::Bool(flag)) => {
             let _ = write!(out, "{flag}");
         }
-        Value::Number(number) => {
+        Node::Scalar(Value::Number(number)) => {
             let _ = write!(out, "{number}");
         }
-        Value::String(text) if is_plain(text) => out.push_str(text),
-        Value::String(_) => out.push_str(&terminal_safe(&value.to_string())),
-        Value::Array(_) => out.push_str("[]"),
-        Value::Object(_) => out.push_str("{}"),
+        Node::Scalar(Value::String(text)) if is_plain(text) => out.push_str(text),
+        Node::Scalar(text @ Value::String(_)) => out.push_str(&terminal_safe(&text.to_string())),
+        Node::Scalar(Value::Array(_)) | Node::List(_) | Node::Bytes(_) => out.push_str("[]"),
+        Node::Scalar(Value::Object(_)) | Node::Map(_) => out.push_str("{}"),
     }
 }
 
@@ -233,6 +258,10 @@ fn write_indent(out: &mut String, indent: usize) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn node(value: &Value) -> Node {
+        Node::of(value).unwrap()
+    }
 
     #[test]
     fn hex_dump_formats_full_and_partial_rows_with_offsets_and_ascii() {
@@ -292,7 +321,7 @@ mod tests {
             "empty_map": {}
         });
         assert_eq!(
-            format_value(&value, 1),
+            format_value(&node(&value), 1),
             [
                 "  empty_list: []",
                 "  empty_map: {}",
@@ -325,7 +354,7 @@ mod tests {
             "note": "line1\nline2\u{1b}[31m\u{202e}"
         });
         assert_eq!(
-            format_value(&value, 1),
+            format_value(&node(&value), 1),
             [
                 "  note: \"line1\\nline2\\u001b[31m\\u{202e}\"",
                 "  payload:",
@@ -349,7 +378,7 @@ mod tests {
             "out_of_range": {"type": "bytes", "value": [1, 256]}
         });
         assert_eq!(
-            format_value(&value, 0),
+            format_value(&node(&value), 0),
             [
                 "bytes: [1, 2, 3, 4]",
                 "frames: [1, 2, 3, 4]",
@@ -365,7 +394,7 @@ mod tests {
             ]
             .join("\n")
         );
-        assert_eq!(format_value(&json!([1, 2, 3, 4]), 0), "[1, 2, 3, 4]");
+        assert_eq!(format_value(&node(&json!([1, 2, 3, 4])), 0), "[1, 2, 3, 4]");
     }
 
     #[test]
@@ -385,7 +414,7 @@ mod tests {
             "plain": "api.example.test:443"
         });
         assert_eq!(
-            format_value(&value, 0),
+            format_value(&node(&value), 0),
             [
                 "bytes_text: \"4142 (2 bytes)\"",
                 "count: 7",
@@ -410,7 +439,7 @@ mod tests {
             .map(|index| format!("host{index:02}.test"))
             .collect();
         let value = json!({ "names": names, "rows": [{"a": 1, "b": [true]}] });
-        let rendered = format_value(&value, 0);
+        let rendered = format_value(&node(&value), 0);
         assert!(
             rendered.starts_with("names:\n  - host00.test\n  - host01.test\n"),
             "{rendered}"
@@ -428,7 +457,7 @@ mod tests {
             "min_attempts": 6,
             "min_interval_seconds": 1.0
         });
-        let rendered = format_labeled_value("thresholds", &thresholds, 1);
+        let rendered = format_labeled_value("thresholds", &node(&thresholds), 1);
         assert_eq!(
             rendered,
             "  thresholds:\n    max_cv: 0.1\n    min_attempts: 6\n    min_interval_seconds: 1.0"

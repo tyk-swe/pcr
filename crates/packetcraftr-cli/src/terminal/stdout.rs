@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use packetcraftr_core::budget::Interrupted;
 use packetcraftr_core::error::Kind;
 
-use super::format::{format_hex_dump, format_labeled_value, format_value};
+use super::format::{Node, format_hex_dump, format_labeled_value, format_value};
 use super::sanitize::{terminal_document, terminal_safe};
 use super::style::{style_document, style_summary_line, style_warning_line};
 use crate::errors::CliError;
@@ -103,7 +103,10 @@ pub(crate) fn write_labeled_value(
     value: &serde_json::Value,
     indent: usize,
 ) -> Result<(), CliError> {
-    emit_stdout_document(invocation, &format_labeled_value(key, value, indent))
+    let text = Node::of(value)
+        .map(|value| format_labeled_value(key, &value, indent))
+        .map_err(|error| CliError::new(Kind::Internal, format!("cannot render {key}: {error}")))?;
+    emit_stdout_document(invocation, &text)
 }
 
 pub(crate) fn write_details(
@@ -115,7 +118,7 @@ pub(crate) fn write_details(
     if !presentation.verbose {
         return Ok(());
     }
-    let text = serde_json::to_value(value)
+    let text = Node::of(value)
         .map(|value| format_value(&value, 1))
         .map_err(|error| {
             CliError::new(Kind::Internal, format!("cannot render {label}: {error}"))

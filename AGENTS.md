@@ -42,7 +42,7 @@ Never use test commands or the like as "Proof of Fix". We prefer running the aff
 
 If you ever write any human-facing text (pull requests, issues, commit messages, discussion posts, github comments, release notes, docs, etc.), always follow these guidelines to sound less AI-y:
 
-- don't use emojis
+- don't use emojis, except for the robot emoji banner required by the `leaving-pr-comments` skill
 - don't use "—". Don't use ";" or ":" unless it would be nonsensical not to. Instead, reach for ",", ".", conjunction words, etc. in descending order of preference: vary among them, weighted toward the front of the list, and skip "," where it would cause a comma splice or the sentence is getting long. Overusing any one of them also feels AI-y. A word cap does not penalize you for adding more sentences
 - don't use the pattern "It's not X, it's Y", "You're not X, you're Y", etc.
 - unless explicitly asked, don't use bulleted or numbered lists unless it would be nonsensical not to. Instead, prefer prose
@@ -64,11 +64,9 @@ If a lint check flags mutable data structures, refactor the code to follow funct
 
 Every lint or type suppression must name the exact rule and carry a reason comment
 
-Do not add AI attribution to commit messages. Never put a `/` in a branch name. Do not add AI attribution to PR descriptions or comments. Do not create a new PR/branch off the existing PR to fix/add something that is related and could've just been committed directly to the existing PR's branch
+Do not add AI attribution to commit messages. Never put a `/` in a branch name. Follow the `file-pr`, `sol-loop`, and `leaving-pr-comments` skills for PR descriptions and GitHub comments. Do not create a new PR/branch off the existing PR to fix/add something that is related and could've just been committed directly to the existing PR's branch
 
 When working on a PR, keep the PR description in sync with new commits being made
-
-All GitHub comments must be human-readable and 15-25 words max
 
 Do not put names of customers or customer company names in code, PR descriptions, issue bodies, etc. This means never mention literally any company name. Especially if you're about to say a sentence mentioning that the reason the PR exists was a feature/bug fix/etc. requested by a company. That's the indication that you should replace that company name with "the customer". e.g. not "Feature request from Acme (#1234)" but "Feature request from a customer (#1234)". The only exception is for publicly known providers or vendors only IF we're adding support for that provider/vendor in general and NOT if that PR or whatnot was a request by one of them, and they're actually one of our customers.
 
@@ -114,6 +112,10 @@ Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, sim
 Before requesting maintainer review, verify the current PR tip passes required CI and any configured code coverage checks and has acceptable reviews from any review bots configured for the PR. Inspect warnings and findings, fix actionable issues, and rerun the affected checks and reviewers after changes. Record evidence for any false positive or unavailable review. Never treat a pending or missing bot result as a pass. Do not lower coverage thresholds or relax lint or type-checking limits to satisfy a check
 
 Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
+
+## Agent skills
+
+Skills live in `.agents/skills/` as the canonical copy, with `.claude/skills/` and `.devin/skills/` symlinking to it, and Codex, OpenCode and Muse Code reading `.agents/skills/` directly. Update lockfile skills with `npx skills@latest update`. `sol-loop` and `babysit-pr` are local forks of `t3dotgg/tstack` without lockfile entries (adding local `codex exec` and `@codex review` PR fallbacks plus `chatgpt-codex-connector` support), so refresh them by hand from upstream and keep the local changes. Do not also install the Claude Code or Codex plugin for these skills, or every skill will appear twice in that harness
 
 ## Pull requests
 

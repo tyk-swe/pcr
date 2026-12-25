@@ -129,14 +129,11 @@ pub(super) fn run(
         .map_err(CliError::classified)?;
     // Stream indices are assigned before filtering, including frames without payload.
     if pass.selected_absent() {
-        return Err(CliError::new(
-            Kind::Usage,
-            format!(
-                "--stream {}:{} is not present",
-                selector.transport.as_str(),
-                selector.index
-            ),
-        ));
+        return Err(CliError::stream_not_present(format!(
+            "--stream {}:{} is not present",
+            selector.transport.as_str(),
+            selector.index
+        )));
     }
     let outcome = pass.finish(&mut sink).map_err(CliError::classified)?;
     let summary = outcome.summary;

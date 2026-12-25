@@ -110,7 +110,12 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
                 projector.emit_frame(frames, &evaluation, invocation)?;
             }
         }
-        projector.finish(invocation, frames, bytes)
+        let emitted = projector.emitted();
+        projector.finish(invocation, frames, bytes)?;
+        if format == Format::Text && emitted == 0 {
+            super::emit_empty_notice(frames)?;
+        }
+        Ok(())
     };
     if batch {
         return crate::terminal::batched_raw(invocation, run);

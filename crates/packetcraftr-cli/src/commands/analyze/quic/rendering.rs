@@ -19,6 +19,7 @@ pub(super) struct State {
     output_limit: usize,
     remaining: usize,
     exporter: Option<Exporter>,
+    keylog_hint_emitted: bool,
 }
 impl State {
     pub(super) fn new(args: &Args, invocation: &Invocation) -> Result<Self, CliError> {
@@ -33,6 +34,7 @@ impl State {
                 .as_deref()
                 .map(|path| Exporter::new(invocation, path, args.max_output_connections))
                 .transpose()?,
+            keylog_hint_emitted: false,
         })
     }
     pub(super) fn mark_capture_incomplete(&mut self) {
@@ -212,6 +214,18 @@ impl State {
                         invocation,
                         format_args!("frame={} {} {}", d.frame, d.code, d.message),
                     )?;
+                    if args.keylog.is_none()
+                        && !self.keylog_hint_emitted
+                        && d.code == "missing_secrets"
+                    {
+                        write_stdout_line(
+                            invocation,
+                            format_args!(
+                                "hint: pass --keylog PATH with NSS TLS secrets to decrypt QUIC traffic"
+                            ),
+                        )?;
+                        self.keylog_hint_emitted = true;
+                    }
                 }
             }
             Format::Ndjson => {

@@ -5697,3 +5697,174 @@ fn files_read_stream_filter_without_field_mentions_files_read_field() {
     ]);
     assert_eq!(stdout(&with_field), "frame.number\n1\n");
 }
+
+fn write_empty_pcap() -> tempfile::NamedTempFile {
+    let file = tempfile::Builder::new().suffix(".pcap").tempfile().unwrap();
+    let mut header = Vec::with_capacity(24);
+    header.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    header.extend_from_slice(&0i32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&65535u32.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    std::fs::write(file.path(), header).unwrap();
+    file
+}
+
+#[test]
+fn files_read_text_reports_empty_capture_and_zero_matches_on_stderr() {
+    let empty = write_empty_pcap();
+    let empty_path = empty.path().to_str().unwrap();
+
+    let output = run(&["files", "read", empty_path]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("0 frames"), "{stderr}");
+
+    let output = run(&["files", "read", empty_path, "--field", "frame.number"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "frame.number\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("0 frames"), "{stderr}");
+
+    let output = run(&["--output", "ndjson", "files", "read", empty_path]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let dns = capture_path("dns-response.pcap");
+    let dns_path = dns.to_str().unwrap();
+
+    let output = run(&["files", "read", dns_path, "--filter", "tcp"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("0 of 1 frame") && stderr.contains("--filter"),
+        "{stderr}"
+    );
+
+    for field in ["frame.number", "tcp.stream"] {
+        let output = run(&[
+            "files", "read", dns_path, "--field", field, "--filter", "tcp",
+        ]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), format!("{field}\n"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("0 of 1 frame") && stderr.contains("--filter"),
+            "{field}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn quic_text_hints_keylog_only_when_missing_secrets_without_keylog() {
+    let capture = capture_path("quic-demo-v1.pcap");
+    let capture_str = capture.to_str().unwrap();
+
+    let args = ["analyze", "quic", capture_str];
+    let text = assert_success(&run(&args), &args);
+    assert!(text.contains("missing_secrets"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("--keylog"))
+            .count(),
+        1,
+        "{text}"
+    );
+
+    let keys = capture_path("quic-demo.keys");
+    let with_keys = [
+        "analyze",
+        "quic",
+        capture_str,
+        "--keylog",
+        keys.to_str().unwrap(),
+    ];
+    let decrypted = assert_success(&run(&with_keys), &with_keys);
+    assert!(!decrypted.contains("--keylog"), "{decrypted}");
+
+    let empty_keys = tempfile::NamedTempFile::new().unwrap();
+    let with_empty_keys = [
+        "analyze",
+        "quic",
+        capture_str,
+        "--keylog",
+        empty_keys.path().to_str().unwrap(),
+    ];
+    let still_missing = assert_success(&run(&with_empty_keys), &with_empty_keys);
+    assert!(still_missing.contains("missing_secrets"), "{still_missing}");
+    assert!(!still_missing.contains("--keylog"), "{still_missing}");
+}
+
+#[test]
+fn absent_stream_and_quic_selectors_include_remediation() {
+    let dns = capture_path("dns-response.pcap");
+    let dns_path = dns.to_str().unwrap();
+
+    for subcommand in ["follow", "tls", "http"] {
+        let text_output = run(&["analyze", subcommand, dns_path, "--stream", "tcp:0"]);
+        assert_eq!(text_output.status.code(), Some(2));
+        assert!(text_output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&text_output.stderr);
+        assert!(
+            stderr.contains("cli.stream_not_present")
+                && stderr.contains("help:")
+                && stderr.contains("analyze stats"),
+            "{subcommand}: {stderr}"
+        );
+
+        let json_output = run(&[
+            "--output", "json", "analyze", subcommand, dns_path, "--stream", "tcp:0",
+        ]);
+        assert_eq!(json_output.status.code(), Some(2));
+        assert!(json_output.stderr.is_empty());
+        assert_error(&json_output, "cli.stream_not_present");
+        let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+        let remediation = report["error"]["remediation"]
+            .as_str()
+            .expect("remediation string");
+        assert!(
+            remediation.contains("analyze stats"),
+            "{subcommand}: {remediation}"
+        );
+    }
+
+    let quic = capture_path("quic-demo-v1.pcap");
+    let quic_path = quic.to_str().unwrap();
+
+    let text_output = run(&["analyze", "quic", quic_path, "--connection", "999"]);
+    assert_eq!(text_output.status.code(), Some(2));
+    assert!(text_output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&text_output.stderr);
+    assert!(
+        stderr.contains("cli.stream_not_present")
+            && stderr.contains("help:")
+            && stderr.contains("--connection")
+            && stderr.contains("--stream"),
+        "{stderr}"
+    );
+
+    let json_output = run(&[
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_path,
+        "--connection",
+        "999",
+    ]);
+    assert_eq!(json_output.status.code(), Some(2));
+    assert!(json_output.stderr.is_empty());
+    assert_error(&json_output, "cli.stream_not_present");
+    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    let remediation = report["error"]["remediation"]
+        .as_str()
+        .expect("remediation string");
+    assert!(
+        remediation.contains("--connection") && remediation.contains("--stream"),
+        "{remediation}"
+    );
+}

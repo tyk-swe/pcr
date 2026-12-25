@@ -73,6 +73,18 @@ impl CliError {
         )
     }
 
+    pub(crate) fn stream_not_present(message: impl Into<String>) -> Self {
+        Self::from_classification(
+            Classification::new(
+                crate::code::CliStreamNotPresent,
+                Kind::Usage,
+                Some("run `packetcraftr analyze stats` to list available stream indices"),
+            ),
+            message,
+            Vec::new(),
+        )
+    }
+
     pub(crate) fn from_classification(
         classification: Classification,
         message: impl Into<String>,

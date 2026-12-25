@@ -177,7 +177,9 @@ pub(super) fn inspect<C: analysis::Collector>(
         )
         .map_err(CliError::classified)?;
     if outcome.selected_absent() {
-        return Err(CliError::new(Kind::Usage, "selected stream is not present"));
+        return Err(CliError::stream_not_present(
+            "selected stream is not present",
+        ));
     }
     Ok(outcome)
 }

@@ -21,7 +21,7 @@ use crate::{
 use arguments::Args;
 use packetcraftr_core::{
     analysis::{self, quic},
-    error::{BoundaryError, Kind},
+    error::{BoundaryError, Classification, Kind},
 };
 
 impl commands::Spec for Args {
@@ -161,9 +161,14 @@ fn finish(
             })
             .map_err(CliError::classified)?;
         if (args.connection.is_some() || args.stream.is_some()) && state.selected == 0 {
-            return Err(CliError::new(
-                Kind::Usage,
+            return Err(CliError::from_classification(
+                Classification::new(
+                    crate::code::CliStreamNotPresent,
+                    Kind::Usage,
+                    Some("omit --connection and --stream to inspect available QUIC connections"),
+                ),
                 "no QUIC connection or stream matched the selectors",
+                Vec::new(),
             ));
         }
         state.publish()?;

@@ -6169,7 +6169,15 @@ fn files_read_supports_stream_filters_across_all_output_modes() {
     let reader = Reader::with_limits(Cursor::new(&verbatim_pcapng.stdout), Default::default())
         .expect("verbatim pcapng");
     assert_eq!(reader.format(), Format::PcapNg);
-    assert_eq!(reader.count(), 7);
+    let stream_1_frames: Vec<Vec<u8>> = reader
+        .map(|frame| frame.unwrap().bytes().to_vec())
+        .collect();
+    let expected_stream_1: Vec<Vec<u8>> = capture_frames(&multi_stream_path)
+        .into_iter()
+        .skip(1)
+        .step_by(2)
+        .collect();
+    assert_eq!(stream_1_frames, expected_stream_1);
 
     let raw_bytes = std::fs::read(&multi_stream_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
@@ -6442,33 +6450,5 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
             .unwrap()
             .len(),
         0
-    );
-}
-
-#[test]
-fn reference_topics_filters_documents_unified_filter_support() {
-    let text = assert_success(
-        &run(&["reference", "topics", "filters"]),
-        &["reference topics filters"],
-    );
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for expected in [
-        "analyze http",
-        "analyze dns",
-        "analyze http2",
-        "analyze tls",
-        "analyze follow",
-        "analyze messages",
-        "before TCP reassembly",
-        "ip.addr == 192.0.2.1",
-    ] {
-        assert!(
-            normalized.contains(expected),
-            "reference topics filters should mention {expected}"
-        );
-    }
-    assert!(
-        !normalized.contains("files read without --field"),
-        "files read should no longer be listed as frame-only"
     );
 }

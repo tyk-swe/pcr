@@ -1,7 +1,6 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeSet;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::sync::Arc;
 
@@ -154,7 +153,7 @@ impl CaptureOutput {
                 &mut snapshot,
                 destination,
                 limits.stream_limits(),
-                |number, _| Ok(selected_frames.contains(&number)),
+                |number, _| Ok(selected_frames.contains(number)),
             )
             .map(|_| ())
             .map_err(CliError::classified),
@@ -163,10 +162,34 @@ impl CaptureOutput {
                 limits,
                 format,
                 destination,
-                |number, _| Ok(selected_frames.contains(&number)),
+                |number, _| Ok(selected_frames.contains(number)),
             )
             .map(drop),
         }
+    }
+}
+
+/// One bit per source frame, so the index stays far smaller than the staged capture.
+#[derive(Default)]
+struct FrameMask(Vec<u64>);
+
+impl FrameMask {
+    fn slot(number: u64) -> (usize, u64) {
+        let word = usize::try_from(number / u64::from(u64::BITS)).unwrap_or(usize::MAX);
+        (word, 1 << (number % u64::from(u64::BITS)))
+    }
+
+    fn insert(&mut self, number: u64) {
+        let (word, bit) = Self::slot(number);
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= bit;
+    }
+
+    fn contains(&self, number: u64) -> bool {
+        let (word, bit) = Self::slot(number);
+        self.0.get(word).is_some_and(|bits| bits & bit != 0)
     }
 }
 
@@ -177,9 +200,9 @@ fn collect_stream_frames(
     filter: &Filter,
     registry: &Arc<Registry>,
     control: &Control,
-) -> Result<BTreeSet<u64>, CliError> {
+) -> Result<FrameMask, CliError> {
     let options = observation_options(control, selection.bounds, limits);
-    let mut selected_frames = BTreeSet::new();
+    let mut selected_frames = FrameMask::default();
     core::analysis::run_observations(reader, Arc::clone(registry), &options, |record| {
         if !selection.frames.keeps(record.number) {
             return Ok(());

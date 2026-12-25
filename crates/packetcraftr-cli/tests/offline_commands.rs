@@ -8298,3 +8298,113 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
         std::fs::read_to_string(docs_dir.join("completions/packetcraftr.bash")).unwrap();
     assert!(bash_completion.contains("info"));
 }
+
+#[test]
+fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    shb_body.extend_from_slice(&build_pcapng_option(2, b"test-hw"));
+    shb_body.extend_from_slice(&build_pcapng_option(2988, b"custom-section-tag"));
+    shb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    idb_body.extend_from_slice(&build_pcapng_option(
+        6,
+        &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+    ));
+    idb_body.extend_from_slice(&build_pcapng_option(11, b"tcp port 443"));
+    idb_body.extend_from_slice(&build_pcapng_option(2989, &[0xde, 0xad, 0xbe, 0xef]));
+    idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut epb_body = Vec::new();
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&0_u32.to_le_bytes());
+    epb_body.extend_from_slice(&1_000_000_u32.to_le_bytes());
+    epb_body.extend_from_slice(&20_u32.to_le_bytes());
+    epb_body.extend_from_slice(&20_u32.to_le_bytes());
+    epb_body.extend_from_slice(&[0xaa_u8; 20]);
+    epb_body.extend_from_slice(&build_pcapng_option(1, b"first packet note"));
+    epb_body.extend_from_slice(&build_pcapng_option(1, b"second packet note"));
+    epb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let mut capture = Vec::new();
+    capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0006, &epb_body));
+
+    let capture_file = dir.path().join("options-and-packet-comments.pcapng");
+    std::fs::write(&capture_file, &capture).unwrap();
+    let missing_file = dir.path().join("missing.pcapng");
+
+    let csv_out = run(&[
+        "--output",
+        "csv",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+        missing_file.to_str().unwrap(),
+    ]);
+    assert!(!csv_out.status.success());
+    let csv_text = stdout(&csv_out);
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 3);
+    let headers: Vec<&str> = csv_lines[0].split(',').collect();
+    let packet_comments_col = headers
+        .iter()
+        .position(|col| *col == "packet_comments")
+        .expect("full CSV header should include packet_comments column");
+    let ok_fields: Vec<&str> = csv_lines[1].split(',').collect();
+    let err_fields: Vec<&str> = csv_lines[2].split(',').collect();
+    assert_eq!(ok_fields.len(), headers.len());
+    assert_eq!(err_fields.len(), headers.len());
+    assert_eq!(ok_fields[packet_comments_col], "2");
+    assert_eq!(err_fields[packet_comments_col], "");
+
+    let text_args = ["files", "info", capture_file.to_str().unwrap()];
+    let text = assert_success(&run(&text_args), &text_args);
+    assert!(text.contains("Packet comments:     2"), "{text}");
+    assert!(
+        text.contains("  Option:            shb_hardware (2) = test-hw"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            code 2988 = custom-section-tag"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            if_macaddr (6) = 0x001122334455"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            if_filter (11) = tcp port 443"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Option:            code 2989 = 0xdeadbeef"),
+        "{text}"
+    );
+
+    let header_text_args = [
+        "files",
+        "info",
+        "--header-only",
+        capture_file.to_str().unwrap(),
+    ];
+    let header_text = assert_success(&run(&header_text_args), &header_text_args);
+    assert!(
+        header_text.contains("  Option:            code 2988 = custom-section-tag"),
+        "{header_text}"
+    );
+    assert!(
+        header_text.contains("  Option:            if_macaddr (6) = 0x001122334455"),
+        "{header_text}"
+    );
+}

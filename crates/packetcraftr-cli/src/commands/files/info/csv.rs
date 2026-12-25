@@ -53,6 +53,7 @@ pub(super) fn write_header(mode: ScanMode) -> Result<(), CliError> {
             "bytes_per_second",
             "strict_time_order",
             "declares_fcs",
+            "packet_comments",
             "sections",
             "interfaces",
             "comments",
@@ -160,6 +161,10 @@ pub(super) fn write_entry(mode: ScanMode, entry: &FileEntry) -> Result<(), CliEr
                 .map(|b| b.to_string())
                 .unwrap_or_default(),
             declares_fcs,
+            entry
+                .packet_comments
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             sections,
             interfaces,
             comments,

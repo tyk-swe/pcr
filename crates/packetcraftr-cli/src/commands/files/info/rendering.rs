@@ -1,7 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::output::{EntryStatus, FileEntry, Interface, Section};
+use super::output::{EntryStatus, FileEntry, Interface, PcapNgOption, Section};
 use crate::errors::CliError;
 use crate::terminal::{duration_text, terminal_safe, write_stdout_line};
 
@@ -159,6 +159,9 @@ fn render_section(
             format_args!("  Comment:           {}", terminal_safe(comment)),
         )?;
     }
+    for option in &section.options {
+        render_option(invocation, option)?;
+    }
     Ok(())
 }
 
@@ -224,7 +227,29 @@ fn render_interface(
             format_args!("  Comment:           {}", terminal_safe(comment)),
         )?;
     }
+    for option in &interface.options {
+        render_option(invocation, option)?;
+    }
     Ok(())
+}
+
+fn render_option(
+    invocation: &crate::invocation::Invocation,
+    option: &PcapNgOption,
+) -> Result<(), CliError> {
+    let label = match &option.name {
+        Some(name) => format!("{} ({})", terminal_safe(name), option.code),
+        None => format!("code {}", option.code),
+    };
+    let value = match (&option.value, &option.value_hex) {
+        (Some(text), _) => terminal_safe(text),
+        (None, Some(hex)) => format!("0x{}", terminal_safe(hex)),
+        (None, None) => String::new(),
+    };
+    write_stdout_line(
+        invocation,
+        format_args!("  Option:            {label} = {value}"),
+    )
 }
 
 const fn yes_no(value: bool) -> &'static str {

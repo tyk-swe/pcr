@@ -106,6 +106,9 @@ impl Clock for VirtualClock {
     }
 
     fn sleep(&self, delay: Duration, _: &Deadline) -> Result<(), Self::Error> {
+        if delay <= Duration::from_millis(1) {
+            std::thread::sleep(delay);
+        }
         let mut guard = self.state.lock().unwrap();
         guard.0 += delay;
         guard.1 += delay;
@@ -410,12 +413,12 @@ fn admission_held_wakes_when_retained_worker_drops_lease() {
 
 #[test]
 fn synthetic_clock_advances_via_clock_sleep_without_1ms_cap() {
-    let mut request = scan_request("192.0.2.1", &[80, 443], Duration::from_secs(1), 1, None);
-    request.probes_per_second = Some(10); // 100ms pacing delay between probes
+    let mut request = scan_request("192.0.2.1", &[80, 443], Duration::from_secs(5), 1, None);
+    request.probes_per_second = Some(1);
     let clock = VirtualClock::new();
     let clock_for_deadline = clock.clone();
     let mut deadline =
-        Deadline::with_time_source(Duration::from_secs(10), move || clock_for_deadline.now());
+        Deadline::with_time_source(Duration::from_secs(30), move || clock_for_deadline.now());
     let mut authorizer = AllowAll;
     let provider = Arc::new(InstantOkProvider);
     let mut probes = Vec::new();
@@ -437,9 +440,7 @@ fn synthetic_clock_advances_via_clock_sleep_without_1ms_cap() {
     .unwrap();
     assert_eq!(probes.len(), 2);
     assert_eq!(report.stats.connections_succeeded, 2);
-    assert!(report.stats.elapsed >= Duration::from_millis(100));
-    // Once no active handle is in flight, the remaining pacing delay is slept in
-    // one `clock.sleep` call rather than chopped into 1ms ticks.
+    assert!(report.stats.elapsed >= Duration::from_secs(1));
     assert!(
         clock
             .sleeps()

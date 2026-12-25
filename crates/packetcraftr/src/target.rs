@@ -17,7 +17,7 @@ pub use model::{
     Error, Family, Hostname, ResolvedZone, ScopedAddress, SelectedAddress, Target, Zone,
     requires_scope,
 };
-pub use resolver::{Authorized, BlockingResolver, Resolver, SystemResolver};
+pub use resolver::{Authorized, Resolver, SystemResolver};
 pub(crate) use resolver::{ResolveTarget, distinct_addresses, valid_zone_interface};
 pub(crate) use selection::MAX_CANDIDATES;
 pub use selection::{Network, Selection, SelectionError, Specification};

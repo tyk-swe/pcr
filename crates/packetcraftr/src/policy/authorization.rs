@@ -263,11 +263,7 @@ impl Policy {
                     self.authorize_hostname(hostname)?;
                     distinct_addresses(
                         hostname,
-                        resolver.resolve_controlled(
-                            hostname,
-                            self.max_resolved_addresses,
-                            deadline,
-                        )?,
+                        resolver.resolve(hostname, self.max_resolved_addresses, deadline)?,
                         self.max_resolved_addresses,
                     )?
                     .into_iter()
@@ -523,7 +519,12 @@ mod tests {
     fn resolution_failure_preserves_error_details() {
         struct FailingResolver;
         impl Resolver for FailingResolver {
-            fn resolve(&self, hostname: &Hostname, _: usize) -> Result<Vec<IpAddr>, TargetError> {
+            fn resolve(
+                &self,
+                hostname: &Hostname,
+                _: usize,
+                _: &Deadline,
+            ) -> Result<Vec<IpAddr>, TargetError> {
                 Err(TargetError::Resolver {
                     hostname: hostname.to_string(),
                     source: std::io::Error::other("resolver unavailable").into(),
@@ -589,11 +590,7 @@ mod tests {
 
         struct Late(Cancellation);
         impl Resolver for Late {
-            fn resolve(&self, _: &Hostname, _: usize) -> Result<Vec<IpAddr>, TargetError> {
-                unreachable!("test resolver is only called through resolve_controlled")
-            }
-
-            fn resolve_controlled(
+            fn resolve(
                 &self,
                 _: &Hostname,
                 _: usize,

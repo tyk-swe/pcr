@@ -46,29 +46,16 @@ impl Authorized {
     }
 }
 
-/// Injectable hostname resolver. Implementations must stop once `limit`
-/// distinct addresses have been selected and report a typed overflow.
-/// The legacy `resolve` callback is synchronous. `resolve_controlled` checks
-/// control around that callback but cannot interrupt it. Override it with a
-/// cooperative implementation or use [`BlockingResolver`] for owned isolation.
+/// Injectable hostname resolver. Implementations must honor `deadline`, stop
+/// once `limit` distinct addresses have been selected, and report a typed
+/// overflow.
 pub trait Resolver: Send + Sync {
-    fn resolve(&self, hostname: &Hostname, limit: usize) -> Result<Vec<IpAddr>, Error>;
-
-    fn resolve_controlled(
+    fn resolve(
         &self,
         hostname: &Hostname,
         limit: usize,
         deadline: &packetcraftr_core::budget::Deadline,
-    ) -> Result<Vec<IpAddr>, Error> {
-        deadline
-            .enforce()
-            .map_err(packetcraftr_core::error::BoundaryError::from_error)?;
-        let result = self.resolve(hostname, limit);
-        deadline
-            .enforce()
-            .map_err(packetcraftr_core::error::BoundaryError::from_error)?;
-        result
-    }
+    ) -> Result<Vec<IpAddr>, Error>;
 
     fn resolve_zone(
         &self,
@@ -91,15 +78,7 @@ pub(crate) trait ResolveTarget {
 pub struct SystemResolver;
 
 impl Resolver for SystemResolver {
-    fn resolve(&self, hostname: &Hostname, limit: usize) -> Result<Vec<IpAddr>, Error> {
-        self.resolve_controlled(
-            hostname,
-            limit,
-            &packetcraftr_core::budget::Deadline::new(packetcraftr_netio::deadline::MAX_WAIT),
-        )
-    }
-
-    fn resolve_controlled(
+    fn resolve(
         &self,
         hostname: &Hostname,
         limit: usize,
@@ -121,60 +100,6 @@ impl Resolver for SystemResolver {
                 source,
             })?;
         resolve_zone_from(zone, interfaces.into_iter().map(|info| info.id))
-    }
-}
-
-/// An owned adapter for legacy blocking hostname resolvers. At most
-/// `netio::resolution::MAX_PENDING_LOOKUPS` invocations remain unfinished, also
-/// charged to the native root. Zone callbacks retain their cooperative contract.
-#[derive(Debug)]
-pub struct BlockingResolver<R>(std::sync::Arc<R>);
-
-impl<R> Clone for BlockingResolver<R> {
-    fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
-    }
-}
-
-impl<R> BlockingResolver<R> {
-    pub fn new(resolver: R) -> Self {
-        Self(std::sync::Arc::new(resolver))
-    }
-}
-
-impl<R: Resolver + 'static> Resolver for BlockingResolver<R> {
-    fn resolve(&self, hostname: &Hostname, limit: usize) -> Result<Vec<IpAddr>, Error> {
-        self.resolve_controlled(
-            hostname,
-            limit,
-            &packetcraftr_core::budget::Deadline::new(packetcraftr_netio::deadline::MAX_WAIT),
-        )
-    }
-
-    fn resolve_controlled(
-        &self,
-        hostname: &Hostname,
-        limit: usize,
-        deadline: &packetcraftr_core::budget::Deadline,
-    ) -> Result<Vec<IpAddr>, Error> {
-        let resolver = std::sync::Arc::clone(&self.0);
-        let hostname = hostname.clone();
-        Ok(packetcraftr_netio::resolution::blocking_lookup(
-            deadline,
-            move || {
-                resolver
-                    .resolve(&hostname, limit)
-                    .map_err(packetcraftr_core::error::BoundaryError::from_error)
-            },
-        )?)
-    }
-
-    fn resolve_zone(
-        &self,
-        zone: &Zone,
-        deadline: &packetcraftr_core::budget::Deadline,
-    ) -> Result<packetcraftr_netio::interface::Id, Error> {
-        self.0.resolve_zone(zone, deadline)
     }
 }
 

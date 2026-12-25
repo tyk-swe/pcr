@@ -108,7 +108,7 @@ fn ipv4(
         .map(u16::try_from)
         .transpose()
         .map_err(|_| Error::Invalid(InvalidInput::Ipv4Identification))?
-        .unwrap_or(ipv4.identification());
+        .unwrap_or_else(|| ipv4.identification());
     let flags = ipv4.flags_and_offset();
     let payload = &ip[header_len..length];
     let mut position = 0;

@@ -268,8 +268,8 @@ fn reverse_fragment_payload_copying_scales_linearly() {
                 .unwrap();
             if let PushOutcome::Accepted(_) = outcome {
                 let payload = reassembler.aggregate_payload_bytes();
-                let fixed =
-                    *baseline.get_or_insert(reassembler.aggregate_memory_charge() - payload);
+                let fixed = *baseline
+                    .get_or_insert_with(|| reassembler.aggregate_memory_charge() - payload);
                 assert!(reassembler.aggregate_memory_charge() <= fixed + 2 * payload);
             } else {
                 assert_eq!(index, 0);

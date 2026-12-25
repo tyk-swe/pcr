@@ -48,13 +48,13 @@ pub(super) fn plan_push(
         .segment_count
         .saturating_sub(state.pending.len())
         .checked_mul(super::PENDING_SEGMENT_METADATA_CHARGE)
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     let peak = transient_base_memory_charge
         .checked_add(
             planned
                 .missing_pages
                 .checked_mul(PAGE_CHARGE)
-                .ok_or(limits.aggregate_byte_error())?,
+                .ok_or_else(|| limits.aggregate_byte_error())?,
         )
         .and_then(|value| {
             value.checked_add(if planned.merge.direct_output {
@@ -71,7 +71,7 @@ pub(super) fn plan_push(
                 0
             })
         })
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     if peak > limits.max_aggregate_bytes {
         return Err(limits.aggregate_byte_error().into());
     }
@@ -85,7 +85,7 @@ pub(super) fn plan_push(
         let end = incoming
             .payload_start
             .checked_add(incoming.payload.len())
-            .ok_or(limits.flow_byte_error())?;
+            .ok_or_else(|| limits.flow_byte_error())?;
         Some(incoming.payload_start..end)
     } else {
         None
@@ -162,7 +162,7 @@ fn normalize_payload<'a>(
         retransmitted = retransmitted.saturating_add(consumed);
         payload_start = payload_start
             .checked_add(consumed)
-            .ok_or(limits.flow_byte_error())?;
+            .ok_or_else(|| limits.flow_byte_error())?;
         payload = rest;
         offset = state.next_offset;
     }
@@ -189,10 +189,10 @@ fn validate_sequence_bounds(
     let window_end = state
         .next_offset
         .checked_add(limits.max_bytes_per_flow as u64)
-        .ok_or(limits.flow_byte_error())?;
+        .ok_or_else(|| limits.flow_byte_error())?;
     let remaining_end = offset
         .checked_add(payload.len() as u64)
-        .ok_or(limits.flow_byte_error())?;
+        .ok_or_else(|| limits.flow_byte_error())?;
     if let Some(final_offset) = state.fin_offset {
         if let Some(new_offset) = fin_offset
             && new_offset != final_offset
@@ -244,17 +244,17 @@ fn plan_merge_and_accounting(
         incoming.payload_start,
         state.next_offset,
     )
-    .ok_or(limits.flow_byte_error())?;
+    .ok_or_else(|| limits.flow_byte_error())?;
     let pending_bytes = state
         .pending_bytes
         .checked_add(merge.added_bytes)
         .filter(|bytes| *bytes <= limits.max_bytes_per_flow)
-        .ok_or(limits.flow_byte_error())?;
+        .ok_or_else(|| limits.flow_byte_error())?;
     validate_pending_final_offset(state, incoming)?;
     let final_next_offset = state
         .next_offset
         .checked_add(merge.emitted_segment_bytes as u64)
-        .ok_or(limits.flow_byte_error())?;
+        .ok_or_else(|| limits.flow_byte_error())?;
     let final_fin_offset = state.fin_offset.or(incoming.fin_offset);
     let closed = segment.rst || final_fin_offset.is_some_and(|offset| final_next_offset >= offset);
     let (missing_pages, final_page_count) = if merge.emitted_segment_bytes != 0 {
@@ -276,12 +276,12 @@ fn plan_merge_and_accounting(
                 .pages
                 .len()
                 .checked_add(missing)
-                .ok_or(limits.aggregate_byte_error())?,
+                .ok_or_else(|| limits.aggregate_byte_error())?,
         )
     };
     let storage_bytes = final_page_count
         .checked_mul(PAGE_CHARGE)
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     let insert = (segment.sources.is_some() && !merge.direct_output)
         .then_some(merge.offset..incoming.remaining_end);
     let take = (merge.emitted_segment_bytes != 0 && merge.added_bytes != 0 && !merge.direct_output)

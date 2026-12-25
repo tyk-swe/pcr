@@ -94,7 +94,7 @@ impl Options {
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {

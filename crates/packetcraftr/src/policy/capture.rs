@@ -52,7 +52,7 @@ impl CaptureBudget {
             .frames
             .checked_add(1)
             .filter(|frames| *frames <= self.max_frames)
-            .ok_or(Error::PacketLimit {
+            .ok_or_else(|| Error::PacketLimit {
                 actual: self.frames.saturating_add(1),
                 limit: self.max_frames,
             })?;
@@ -60,7 +60,7 @@ impl CaptureBudget {
             .bytes
             .checked_add(frame_bytes)
             .filter(|bytes| *bytes <= self.max_bytes)
-            .ok_or(Error::ByteLimit {
+            .ok_or_else(|| Error::ByteLimit {
                 actual: self.bytes.saturating_add(frame_bytes),
                 limit: self.max_bytes,
             })?;

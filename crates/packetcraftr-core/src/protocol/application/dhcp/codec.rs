@@ -206,7 +206,7 @@ impl Budget {
 pub(super) fn take(bytes: &[u8], offset: usize, length: usize) -> Result<&[u8], Error> {
     bytes
         .get(offset..offset.saturating_add(length))
-        .ok_or(Error::Truncated {
+        .ok_or_else(|| Error::Truncated {
             offset,
             needed: length,
             available: bytes.len().saturating_sub(offset),

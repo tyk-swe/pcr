@@ -116,7 +116,7 @@ impl ByteBudget {
         let next = self
             .retained
             .checked_add(bytes)
-            .ok_or(byte_limit(u64::MAX, self.limit))?;
+            .ok_or_else(|| byte_limit(u64::MAX, self.limit))?;
         if next > self.limit {
             return Err(byte_limit(next, self.limit));
         }
@@ -282,7 +282,7 @@ fn build_case(
             let next_built_bytes = counters
                 .built_bytes
                 .checked_add(built.bytes.len() as u64)
-                .ok_or(byte_limit(u64::MAX, budget.limit()))?;
+                .ok_or_else(|| byte_limit(u64::MAX, budget.limit()))?;
             if next_built_bytes > budget.limit() {
                 return Err(byte_limit(next_built_bytes, budget.limit()));
             }
@@ -354,7 +354,7 @@ fn retained_case_value_bytes(
     let limit = total_byte_limit(limits);
     let mut total = (mutation.protocol.len() as u64)
         .checked_add(mutation.field.len() as u64)
-        .ok_or(byte_limit(u64::MAX, limit))?;
+        .ok_or_else(|| byte_limit(u64::MAX, limit))?;
     for value in std::iter::once(&mutation.original)
         .chain(std::iter::once(&mutation.value))
         .chain(shrink_values)
@@ -363,7 +363,7 @@ fn retained_case_value_bytes(
     }
     total
         .checked_add(packet_reflected_value_bytes(recipe, limits)?)
-        .ok_or(byte_limit(u64::MAX, limit))
+        .ok_or_else(|| byte_limit(u64::MAX, limit))
 }
 
 fn packet_reflected_value_bytes(packet: &Packet, limits: Limits) -> Result<u64, Error> {
@@ -388,7 +388,7 @@ fn charge_value(total: u64, value: &field::Value, limits: Limits) -> Result<u64,
         .map_err(|reason| value_limit_error(reason, limits))?;
     total
         .checked_add(u64::try_from(size).unwrap_or(u64::MAX))
-        .ok_or(byte_limit(u64::MAX, limit))
+        .ok_or_else(|| byte_limit(u64::MAX, limit))
 }
 
 fn value_limit_error(reason: ValueLimit, limits: Limits) -> Error {

@@ -68,7 +68,7 @@ pub(super) fn plan_push_accounting(
     );
     let prospective_retained = final_pending_bytes
         .checked_add(prospective_history)
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     // A closed generation never enters the flow table, but its buffers remain budgeted.
     let prospective_memory = memory_charge_parts(
         storage_bytes,
@@ -77,13 +77,13 @@ pub(super) fn plan_push_accounting(
         history_allocation,
         retains_flow_state,
     )
-    .ok_or(limits.aggregate_byte_error())?;
+    .ok_or_else(|| limits.aggregate_byte_error())?;
     let prospective_aggregate_bytes = aggregate_base_bytes
         .checked_add(prospective_retained)
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     let prospective_aggregate_memory = aggregate_base_memory_charge
         .checked_add(prospective_memory)
-        .ok_or(limits.aggregate_byte_error())?;
+        .ok_or_else(|| limits.aggregate_byte_error())?;
     if prospective_aggregate_bytes > limits.max_aggregate_bytes
         || prospective_aggregate_memory > limits.max_aggregate_bytes
     {

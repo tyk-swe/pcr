@@ -8739,3 +8739,157 @@ fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
     );
     assert_eq!(header_ok_doc["diagnostics"][0]["code"], "capture.truncated");
 }
+
+#[test]
+fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    let shb = build_pcapng_block(0x0a0d_0d0a, &shb_body);
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65_535_u32.to_le_bytes());
+    let idb = build_pcapng_block(0x0000_0001, &idb_body);
+
+    let make_spb = |payload: &[u8]| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(payload);
+        let pad = (4 - (payload.len() % 4)) % 4;
+        body.extend(std::iter::repeat_n(0_u8, pad));
+        build_pcapng_block(0x0000_0003, &body)
+    };
+    let make_epb = |ts_micros: u64| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&((ts_micros >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&(ts_micros as u32).to_le_bytes());
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        build_pcapng_block(0x0000_0006, &body)
+    };
+
+    let spb_only_path = dir.path().join("spb-only.pcapng");
+    let mut spb_only = Vec::new();
+    spb_only.extend_from_slice(&shb);
+    spb_only.extend_from_slice(&idb);
+    spb_only.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    spb_only.extend_from_slice(&make_spb(&[5, 6, 7, 8]));
+    std::fs::write(&spb_only_path, &spb_only).unwrap();
+
+    let spb_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        spb_only_path.to_str().unwrap(),
+    ];
+    let spb_json: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&spb_json_args), &spb_json_args)).unwrap();
+    assert_eq!(spb_json["result"]["files"][0]["packets"], 2);
+    assert!(
+        spb_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let spb_text_args = ["files", "info", spb_only_path.to_str().unwrap()];
+    let spb_text = assert_success(&run(&spb_text_args), &spb_text_args);
+    assert!(!spb_text.contains("Strict time order:"));
+
+    let spb_csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        spb_only_path.to_str().unwrap(),
+    ];
+    let spb_csv = assert_success(&run(&spb_csv_args), &spb_csv_args);
+    let mut spb_lines = spb_csv.lines();
+    let header_cols: Vec<&str> = spb_lines.next().unwrap().split(',').collect();
+    let row_cols: Vec<&str> = spb_lines.next().unwrap().split(',').collect();
+    let strict_col = header_cols
+        .iter()
+        .position(|col| *col == "strict_time_order")
+        .unwrap();
+    assert_eq!(row_cols[strict_col], "");
+
+    let empty_path = dir.path().join("empty.pcapng");
+    let mut empty = Vec::new();
+    empty.extend_from_slice(&shb);
+    empty.extend_from_slice(&idb);
+    std::fs::write(&empty_path, &empty).unwrap();
+    let empty_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        empty_path.to_str().unwrap(),
+    ];
+    let empty_json: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&empty_args), &empty_args)).unwrap();
+    assert_eq!(empty_json["result"]["files"][0]["packets"], 0);
+    assert!(
+        empty_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let mixed_ordered_path = dir.path().join("mixed-ordered.pcapng");
+    let mut mixed_ordered = Vec::new();
+    mixed_ordered.extend_from_slice(&shb);
+    mixed_ordered.extend_from_slice(&idb);
+    mixed_ordered.extend_from_slice(&make_epb(1_000_000));
+    mixed_ordered.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    mixed_ordered.extend_from_slice(&make_epb(2_000_000));
+    std::fs::write(&mixed_ordered_path, &mixed_ordered).unwrap();
+    let mixed_ordered_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        mixed_ordered_path.to_str().unwrap(),
+    ];
+    let mixed_ordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&mixed_ordered_args),
+        &mixed_ordered_args,
+    ))
+    .unwrap();
+    assert!(
+        mixed_ordered_json["result"]["files"][0]
+            .get("strict_time_order")
+            .is_none()
+    );
+
+    let mixed_unordered_path = dir.path().join("mixed-unordered.pcapng");
+    let mut mixed_unordered = Vec::new();
+    mixed_unordered.extend_from_slice(&shb);
+    mixed_unordered.extend_from_slice(&idb);
+    mixed_unordered.extend_from_slice(&make_epb(2_000_000));
+    mixed_unordered.extend_from_slice(&make_spb(&[1, 2, 3, 4]));
+    mixed_unordered.extend_from_slice(&make_epb(1_000_000));
+    std::fs::write(&mixed_unordered_path, &mixed_unordered).unwrap();
+    let mixed_unordered_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        mixed_unordered_path.to_str().unwrap(),
+    ];
+    let mixed_unordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&mixed_unordered_args),
+        &mixed_unordered_args,
+    ))
+    .unwrap();
+    assert_eq!(
+        mixed_unordered_json["result"]["files"][0]["strict_time_order"],
+        false
+    );
+}

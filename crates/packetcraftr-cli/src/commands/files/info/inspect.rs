@@ -186,6 +186,7 @@ pub(super) fn inspect_path(
     let mut last_timestamp: Option<SystemTime> = None;
     let mut previous_timestamp: Option<SourceTimestamp> = None;
     let mut strict_time_order = true;
+    let mut saw_untimed_packet = false;
 
     while let Some(record) = reader
         .next_record_flooring()
@@ -248,13 +249,18 @@ pub(super) fn inspect_path(
                             None => timestamp,
                         });
                     }
-                    if let Some(source) = source_timestamp {
-                        if let Some(previous) = previous_timestamp
-                            && source <= previous
-                        {
-                            strict_time_order = false;
+                    match source_timestamp {
+                        Some(source) => {
+                            if let Some(previous) = previous_timestamp
+                                && source <= previous
+                            {
+                                strict_time_order = false;
+                            }
+                            previous_timestamp = Some(source);
                         }
-                        previous_timestamp = Some(source);
+                        None => {
+                            saw_untimed_packet = true;
+                        }
                     }
                 }
             }
@@ -295,6 +301,14 @@ pub(super) fn inspect_path(
         ),
     };
 
+    let strict_time_order = if !strict_time_order {
+        Some(false)
+    } else if previous_timestamp.is_some() && !saw_untimed_packet {
+        Some(true)
+    } else {
+        None
+    };
+
     Ok(InspectedFile {
         entry: FileEntry {
             path: path.display().to_string(),
@@ -313,7 +327,7 @@ pub(super) fn inspect_path(
             average_packet_size,
             packets_per_second,
             bytes_per_second,
-            strict_time_order: Some(strict_time_order),
+            strict_time_order,
             declares_fcs: Some(reader.declares_fcs()),
             packet_comments: Some(packet_comments),
             sections,

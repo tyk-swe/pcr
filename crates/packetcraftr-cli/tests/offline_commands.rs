@@ -7933,6 +7933,10 @@ fn files_info_reports_pcap_pcapng_gzip_zstd_options_and_no_hash() {
     let no_hash_doc: serde_json::Value =
         serde_json::from_str(&assert_success(&run(&no_hash_args), &no_hash_args)).unwrap();
     assert!(no_hash_doc["result"]["files"][0].get("sha256").is_none());
+    assert_eq!(
+        no_hash_doc["result"]["files"][0]["file_size"],
+        rich_bytes.len() as u64
+    );
     assert_eq!(no_hash_doc["result"]["files"][0]["packets"], 2);
 
     // Text output surfaces comments, options, and metadata cleanly.
@@ -7975,6 +7979,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
     assert_eq!(doc["result"]["mode"], "header_only");
     let entry = &doc["result"]["files"][0];
     assert_eq!(entry["format"], "pcapng");
+    assert_eq!(entry["file_size"], (rich.len() - 40) as u64);
     assert_eq!(entry["declares_fcs"], true);
     assert_eq!(entry["interfaces"][0]["name"], "eth0");
     for scan_field in [
@@ -8033,6 +8038,149 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
     assert!(records[0]["result"].get("packets").is_none());
     assert_eq!(records[1]["event"], "complete");
     assert_eq!(records[1]["result"]["mode"], "header_only");
+
+    let build_epb_pcapng = |timestamps_us: &[u64], epb_flags: Option<u32>| {
+        let mut shb_body = Vec::new();
+        shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        shb_body.extend_from_slice(&1_u16.to_le_bytes());
+        shb_body.extend_from_slice(&0_u16.to_le_bytes());
+        shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+
+        let mut idb_body = Vec::new();
+        idb_body.extend_from_slice(&1_u16.to_le_bytes());
+        idb_body.extend_from_slice(&0_u16.to_le_bytes());
+        idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+
+        let mut capture = Vec::new();
+        capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+        capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+        for &ts_us in timestamps_us {
+            let payload = [0xaa_u8; 20];
+            let mut body = Vec::new();
+            body.extend_from_slice(&0_u32.to_le_bytes());
+            body.extend_from_slice(&((ts_us >> 32) as u32).to_le_bytes());
+            body.extend_from_slice(&(ts_us as u32).to_le_bytes());
+            body.extend_from_slice(&20_u32.to_le_bytes());
+            body.extend_from_slice(&20_u32.to_le_bytes());
+            body.extend_from_slice(&payload);
+            if let Some(flags) = epb_flags {
+                body.extend_from_slice(&build_pcapng_option(2, &flags.to_le_bytes()));
+                body.extend_from_slice(&build_pcapng_option(0, &[]));
+            }
+            capture.extend_from_slice(&build_pcapng_block(0x0000_0006, &body));
+        }
+        capture
+    };
+
+    let epb_fcs_path = dir.path().join("epb-fcs.pcapng");
+    std::fs::write(&epb_fcs_path, build_epb_pcapng(&[1_000_000], Some(2 << 5))).unwrap();
+
+    let epb_header_json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_doc: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&epb_header_json_args),
+        &epb_header_json_args,
+    ))
+    .unwrap();
+    assert!(
+        epb_header_doc["result"]["files"][0]
+            .get("declares_fcs")
+            .is_none()
+    );
+
+    let epb_header_text_args = [
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_text = assert_success(&run(&epb_header_text_args), &epb_header_text_args);
+    assert!(!epb_header_text.contains("Declared FCS:"));
+
+    let epb_header_csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "info",
+        "--header-only",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_header_csv = assert_success(&run(&epb_header_csv_args), &epb_header_csv_args);
+    let epb_csv_fields: Vec<&str> = epb_header_csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(epb_csv_fields[6], "");
+
+    let epb_full_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        epb_fcs_path.to_str().unwrap(),
+    ];
+    let epb_full_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&epb_full_args), &epb_full_args)).unwrap();
+    assert_eq!(epb_full_doc["result"]["files"][0]["declares_fcs"], true);
+
+    let pcap_src = capture_path("dns-response.pcap");
+    let pcap_header_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        pcap_src.to_str().unwrap(),
+    ];
+    let pcap_header_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&pcap_header_args), &pcap_header_args)).unwrap();
+    assert_eq!(pcap_header_doc["result"]["files"][0]["declares_fcs"], false);
+
+    let equal_ts_path = dir.path().join("equal-timestamps.pcapng");
+    std::fs::write(
+        &equal_ts_path,
+        build_epb_pcapng(&[1_000_000, 1_000_000], None),
+    )
+    .unwrap();
+    let equal_ts_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        equal_ts_path.to_str().unwrap(),
+    ];
+    let equal_ts_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&equal_ts_args), &equal_ts_args)).unwrap();
+    assert_eq!(
+        equal_ts_doc["result"]["files"][0]["strict_time_order"],
+        false
+    );
+
+    let increasing_ts_path = dir.path().join("increasing-timestamps.pcapng");
+    std::fs::write(
+        &increasing_ts_path,
+        build_epb_pcapng(&[1_000_000, 2_000_000], None),
+    )
+    .unwrap();
+    let increasing_ts_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        increasing_ts_path.to_str().unwrap(),
+    ];
+    let increasing_ts_doc: serde_json::Value = serde_json::from_str(&assert_success(
+        &run(&increasing_ts_args),
+        &increasing_ts_args,
+    ))
+    .unwrap();
+    assert_eq!(
+        increasing_ts_doc["result"]["files"][0]["strict_time_order"],
+        true
+    );
 }
 
 #[test]

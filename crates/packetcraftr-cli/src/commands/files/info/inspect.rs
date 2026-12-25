@@ -96,6 +96,10 @@ pub(super) fn inspect_path(
                 ));
             }
         }
+        let declares_fcs = match format {
+            CaptureFormat::Pcap => Some(reader.declares_fcs()),
+            CaptureFormat::PcapNg => reader.declares_fcs().then_some(true),
+        };
         return Ok(FileEntry {
             path: path.display().to_string(),
             status: EntryStatus::Ok,
@@ -114,7 +118,7 @@ pub(super) fn inspect_path(
             packets_per_second: None,
             bytes_per_second: None,
             strict_time_order: None,
-            declares_fcs: Some(reader.declares_fcs()),
+            declares_fcs,
             packet_comments: None,
             sections,
             interfaces,
@@ -171,7 +175,7 @@ pub(super) fn inspect_path(
                             None => timestamp,
                         });
                         if let Some(previous) = previous_timestamp
-                            && timestamp < previous
+                            && timestamp <= previous
                         {
                             strict_time_order = false;
                         }

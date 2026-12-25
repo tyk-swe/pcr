@@ -83,7 +83,7 @@ pub(super) fn run(
     arguments.tree.validate_format(format)?;
     let registry = arguments.decode.registry()?;
     if arguments.fields.is_empty() && matches!(format, Format::Ndjson | Format::Csv) {
-        return Err(crate::field_projection::missing_fields_error());
+        return Err(crate::field_projection::missing_fields_error(format));
     }
     let projector = crate::field_projection::Projector::prepare(
         &arguments.fields,

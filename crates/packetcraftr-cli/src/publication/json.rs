@@ -38,7 +38,7 @@ pub(crate) fn write_pretty_json_buffered(
     result
 }
 
-fn emit_json_to(
+pub(crate) fn emit_json_to(
     invocation: &crate::invocation::Invocation,
     value: &impl Serialize,
     writer: impl Write,

@@ -5,14 +5,12 @@ use std::path::PathBuf;
 
 use clap::Args;
 use packetcraftr_core::analysis;
-use packetcraftr_core::error::Kind;
 use packetcraftr_core::protocol::identity::EncapsulationIdentifier;
 
 use crate::command_options::{DecodeArgs, OfflineLimitsArgs};
 use crate::commands::offline_analysis::prepare;
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Report first-hop identity conflicts observed in one capture: IPv4 addresses claimed by more than one ARP sender MAC, DHCPv4 Offer/ACK server identities, DHCPv6 Advertise/Reply server identities, and IPv6 Router Advertisement sources. Multiple legitimate servers or routers can exist, so counts are observations to reconcile with the authorized design, not proof that a server is rogue. No packets are sent and no names are resolved.
@@ -66,13 +64,6 @@ impl Generate for FirstHop {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("first-hop prints text only, not --output {format}"),
-            ));
-        }
         let prepared = prepare(self.limits, None, &self.decode)?;
         let mut reader = prepared.open(invocation, &self.path)?;
         let options = prepared.options(invocation);

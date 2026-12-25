@@ -5,17 +5,19 @@
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ArgMatches;
-use packetcraftr_core::error::Kind;
+use packetcraftr_core::error::{Classification, Kind};
 
+use super::registry::Entry;
 use super::{CommandExit, Generate, Spec};
 use crate::command_options::Bounded;
 use crate::errors::{CANCELLED_EXIT_CODE, CliError};
 use crate::invocation::{Invocation, StreamEncoder};
 use crate::output;
 use crate::output::contract::{Command, Format};
-use crate::publication::{emit_json, stdout_stream};
+use crate::publication::{emit_json, output_timeout, stdout_stream, write_unattributed_error};
 use crate::resources::Preset;
 use crate::terminal::{emit_stderr_error, report_structured_error};
 
@@ -36,7 +38,24 @@ pub(crate) struct Launch<'a> {
 }
 
 impl Launch<'_> {
-    pub(super) fn generate(self, arguments: impl Generate) -> ExitCode {
+    pub(super) fn generate(self, entry: Entry, arguments: impl Generate) -> ExitCode {
+        self.generate_with(
+            entry,
+            arguments,
+            emit_json,
+            |invocation, error, timeout| write_unattributed_error(invocation, None, error, timeout),
+            emit_stderr_error,
+        )
+    }
+
+    fn generate_with(
+        self,
+        entry: Entry,
+        arguments: impl Generate,
+        json: impl FnOnce(&Invocation, &output::envelope::Envelope<()>) -> Result<(), CliError>,
+        ndjson: impl FnOnce(&Invocation, output::envelope::Error, Duration) -> Result<(), CliError>,
+        stderr: impl Fn(&CliError) -> Result<(), CliError>,
+    ) -> ExitCode {
         let invocation = crate::invocation::Invocation::new(
             self.format,
             StreamEncoder::unattributed(std::io::stdout()),
@@ -44,21 +63,25 @@ impl Launch<'_> {
             crate::cancellation::signal().clone(),
             None,
         );
-        let result = if self.format == Format::Text {
-            self.validate_output_options()
-        } else {
-            Ok(())
-        }
-        .and_then(|()| crate::cancellation::install())
-        .and_then(|()| arguments.generate(&invocation, self.command_factory))
-        .and_then(|status| {
-            invocation
-                .control
-                .check_cancelled()
-                .map(|()| status)
-                .map_err(CliError::classified)
-        });
-        generation_exit(&invocation, result, emit_stderr_error)
+        let result = require_generate_format(entry, self.format)
+            .and_then(|()| self.validate_output_options())
+            .and_then(|()| crate::cancellation::install())
+            .and_then(|()| arguments.generate(&invocation, self.command_factory))
+            .and_then(|status| {
+                invocation
+                    .control
+                    .check_cancelled()
+                    .map(|()| status)
+                    .map_err(CliError::classified)
+            });
+        generation_exit_with(
+            &invocation,
+            result,
+            output_timeout(self.output_timeout_ms),
+            json,
+            ndjson,
+            stderr,
+        )
     }
 
     pub(super) fn publish<T: Spec>(
@@ -108,19 +131,13 @@ impl Launch<'_> {
             diagnostics,
         );
         if format == Format::Ndjson {
-            let stream = match stdout_stream(
-                &invocation,
-                command,
-                std::time::Duration::from_millis(
-                    self.output_timeout_ms
-                        .unwrap_or(crate::resources::OUTPUT_TIMEOUT_MS),
-                ),
-            ) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    return stderr_failure(&error, error.exit_code(), emit_stderr_error);
-                }
-            };
+            let stream =
+                match stdout_stream(&invocation, command, output_timeout(self.output_timeout_ms)) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        return stderr_failure(&error, error.exit_code(), emit_stderr_error);
+                    }
+                };
             invocation = invocation.with_output(stream);
         }
         invocation.output = invocation.output.with_presentation(self.presentation);
@@ -266,9 +283,55 @@ fn command_failure_with(
     }
 }
 
+fn require_generate_format(entry: Entry, format: Format) -> Result<(), CliError> {
+    if entry.formats.contains(&format) {
+        return Ok(());
+    }
+    let supported = entry
+        .formats
+        .iter()
+        .copied()
+        .map(Format::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remediation = if entry.formats == [Format::Text] {
+        "choose text output"
+    } else {
+        "choose one of the formats listed for this command"
+    };
+    Err(CliError::from_classification(
+        Classification::new(crate::code::CliOutputFormat, Kind::Usage, Some(remediation)),
+        format!(
+            "{} does not support {format} output; choose {supported}",
+            entry.path()
+        ),
+        Vec::new(),
+    ))
+}
+
+#[cfg(test)]
 fn generation_exit(
     invocation: &Invocation,
     result: Result<CommandExit, CliError>,
+    timeout: Duration,
+    stderr: impl Fn(&CliError) -> Result<(), CliError>,
+) -> ExitCode {
+    generation_exit_with(
+        invocation,
+        result,
+        timeout,
+        emit_json,
+        |invocation, error, timeout| write_unattributed_error(invocation, None, error, timeout),
+        stderr,
+    )
+}
+
+fn generation_exit_with(
+    invocation: &Invocation,
+    result: Result<CommandExit, CliError>,
+    timeout: Duration,
+    json: impl FnOnce(&Invocation, &output::envelope::Envelope<()>) -> Result<(), CliError>,
+    ndjson: impl FnOnce(&Invocation, output::envelope::Error, Duration) -> Result<(), CliError>,
     stderr: impl Fn(&CliError) -> Result<(), CliError>,
 ) -> ExitCode {
     match result {
@@ -276,9 +339,26 @@ fn generation_exit(
         Err(error) if is_clean_text_broken_pipe(invocation, &error) => ExitCode::SUCCESS,
         Err(error) => {
             let exit_code = failure_exit(invocation, &error);
-            match stderr(&error) {
-                Ok(()) => ExitCode::from(exit_code),
-                Err(write_error) => ExitCode::from(write_error.exit_code()),
+            let invocation = &invocation.terminal();
+            match invocation.format {
+                Format::Json => report_structured_error(
+                    error,
+                    exit_code,
+                    |error| {
+                        json(
+                            invocation,
+                            &output::envelope::Envelope::<()>::error(None, error.output_error()),
+                        )
+                    },
+                    stderr,
+                ),
+                Format::Ndjson => report_structured_error(
+                    error,
+                    exit_code,
+                    |error| ndjson(invocation, error.output_error(), timeout),
+                    stderr,
+                ),
+                _ => stderr_failure(&error, exit_code, stderr),
             }
         }
     }

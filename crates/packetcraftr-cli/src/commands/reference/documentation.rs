@@ -11,7 +11,6 @@ use packetcraftr_core::error::{Classification, Kind};
 
 use crate::errors::CliError;
 use crate::invocation::Invocation;
-use crate::output::contract::Format;
 use crate::output::envelope::source_causes;
 use crate::staged_output::StagedFile;
 
@@ -28,18 +27,6 @@ impl crate::commands::Generate for Args {
         invocation: &Invocation,
         command_factory: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::from_classification(
-                Classification::new(
-                    crate::code::CliOutputFormat,
-                    Kind::Usage,
-                    Some("choose text output"),
-                ),
-                format!("reference documentation does not support {format} output; choose text"),
-                Vec::new(),
-            ));
-        }
         run_with(
             &self,
             invocation,

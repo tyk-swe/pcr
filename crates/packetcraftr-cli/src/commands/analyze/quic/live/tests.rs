@@ -273,6 +273,7 @@ fn live_quic_finalization_failure_retains_capture_statistics() {
         &invocation,
         outcome.run,
         Some(outcome.capture),
+        None,
         outcome.collector,
         outcome.secrets,
         outcome.state,

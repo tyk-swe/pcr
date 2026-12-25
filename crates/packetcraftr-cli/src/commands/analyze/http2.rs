@@ -131,7 +131,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
     }
     let (mut frames, mut messages, mut issues, mut connections) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let outcome = inspect_with_budget(
+    let (outcome, truncation) = inspect_with_budget(
         invocation,
         Inspection {
             path: &args.path,
@@ -206,6 +206,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
         invocation,
         Command::Http2,
         complete,
+        crate::input::truncation_diagnostics(truncation),
         |complete| wire::Report::from((frames, messages, issues, connections, complete)),
         rendering::render_complete,
     )

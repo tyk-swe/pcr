@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fmt;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use super::classic::{PcapState, pcap_layout, read_next_pcap_record, read_pcap_he
 use super::error::Error;
 use super::format::{Endianness, Format};
 use super::header::{CaptureHeader, Interface, PcapNgOption, Section};
-use super::limits::ReaderLimits;
+use super::limits::{ReaderLimits, TruncationPolicy};
 use super::pcapng::{PcapNgState, read_next_pcapng_record, read_section_header_after_type};
 use super::record::{CaptureRecord, MetadataBlockKind, RecordKind};
 use super::wire::{PCAPNG_SECTION_HEADER, Subnanosecond, read_exact_or_eof};
@@ -21,6 +22,96 @@ pub(super) const DECLARED_FCS: &str = "declared frame check sequence";
 pub(super) enum ReaderState {
     Pcap(PcapState),
     PcapNg(PcapNgState),
+}
+
+/// Details recorded when a reader recovers from a truncated trailing record or
+/// an early end of a finite-length PCAPNG section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TruncationNotice {
+    pub context: &'static str,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+impl fmt::Display for TruncationNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "truncated {}: expected {} bytes, found {}; recovered preceding complete records",
+            self.context, self.expected, self.actual
+        )
+    }
+}
+
+pub(super) enum RecordError {
+    ShortRead {
+        context: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    SectionEndedEarly {
+        remaining: u64,
+    },
+    Other(Error),
+}
+
+impl RecordError {
+    pub(super) fn from_io_read(error: Error) -> Self {
+        match error {
+            Error::Truncated {
+                context,
+                expected,
+                actual,
+            } => Self::ShortRead {
+                context,
+                expected,
+                actual,
+            },
+            other => Self::Other(other),
+        }
+    }
+
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::ShortRead {
+                context,
+                expected,
+                actual,
+            } => Error::Truncated {
+                context,
+                expected,
+                actual,
+            },
+            Self::SectionEndedEarly { remaining } => Error::SectionEndedEarly { remaining },
+            Self::Other(error) => error,
+        }
+    }
+
+    pub(super) fn into_truncation_notice(self) -> Result<TruncationNotice, Error> {
+        match self {
+            Self::ShortRead {
+                context,
+                expected,
+                actual,
+            } => Ok(TruncationNotice {
+                context,
+                expected: u64::try_from(expected).unwrap_or(u64::MAX),
+                actual: u64::try_from(actual).unwrap_or(u64::MAX),
+            }),
+            Self::SectionEndedEarly { remaining } => Ok(TruncationNotice {
+                context: "pcapng section",
+                expected: remaining,
+                actual: 0,
+            }),
+            Self::Other(error) => Err(error),
+        }
+    }
+}
+
+impl From<Error> for RecordError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
 }
 
 /// Streaming capture reader; construction consumes only the container header.
@@ -33,6 +124,7 @@ pub struct Reader<R> {
     limits: ReaderLimits,
     scratch: Vec<u8>,
     finished: bool,
+    truncation_notice: Option<TruncationNotice>,
     cancellation: Option<Cancellation>,
     deadline: Option<Arc<Deadline>>,
 }
@@ -121,6 +213,7 @@ impl<R: Read> Reader<R> {
             limits,
             scratch,
             finished: false,
+            truncation_notice: None,
             cancellation: None,
             deadline,
         })
@@ -173,8 +266,17 @@ impl<R: Read> Reader<R> {
         self.limits
     }
 
+    pub(crate) fn allows_tail_recovery(&self) -> bool {
+        self.limits.truncation == TruncationPolicy::RecoverTail
+    }
+
     pub fn header(&self) -> &CaptureHeader {
         &self.header
+    }
+
+    #[must_use]
+    pub fn truncation_notice(&self) -> Option<TruncationNotice> {
+        self.truncation_notice
     }
 
     /// Fails with [`Error::TransformMetadata`] when a record read so far
@@ -211,9 +313,19 @@ impl<R: Read> Reader<R> {
                 }
                 Ok(record)
             }
+            Err(error) if self.limits.truncation == TruncationPolicy::RecoverTail => {
+                self.finished = true;
+                match error.into_truncation_notice() {
+                    Ok(notice) => {
+                        self.truncation_notice = Some(notice);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => {
                 self.finished = true;
-                Err(error)
+                Err(error.into_error())
             }
         }
     }
@@ -221,7 +333,7 @@ impl<R: Read> Reader<R> {
     fn read_record(
         &mut self,
         read: super::pcapng::PacketRead,
-    ) -> Result<Option<CaptureRecord>, Error> {
+    ) -> Result<Option<CaptureRecord>, RecordError> {
         self.check_interrupted()?;
         let record = match &mut self.state {
             ReaderState::Pcap(state) => {
@@ -236,7 +348,11 @@ impl<R: Read> Reader<R> {
                 read,
             ),
         }
-        .map_err(|error| self.check_interrupted().err().unwrap_or(error))?;
+        .map_err(|error| {
+            self.check_interrupted()
+                .err()
+                .map_or(error, RecordError::Other)
+        })?;
         self.check_interrupted()?;
         self.declares_fcs |= record.as_ref().is_some_and(|record| {
             record.packet_declares_fcs
@@ -317,6 +433,7 @@ impl<R: Read + Seek> Reader<R> {
         self.interfaces = fresh.interfaces;
         self.declares_fcs = fresh.declares_fcs;
         self.scratch = fresh.scratch;
+        self.truncation_notice = None;
         self.check_interrupted()?;
         self.finished = false;
         Ok(())

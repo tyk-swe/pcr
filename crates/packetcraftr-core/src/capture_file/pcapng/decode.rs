@@ -10,6 +10,7 @@ use crate::capture_file::{
     header::{Interface, Section},
     limits::{MetadataRun, ReaderLimits},
     pcapng::packet::PacketRead,
+    reader::RecordError,
     record::{CaptureRecord, MetadataBlockKind, RecordKind},
     wire::PCAPNG_SECTION_HEADER,
 };
@@ -114,12 +115,12 @@ fn read_section_record<R: Read>(
     all_interfaces: &[Interface],
     limits: &ReaderLimits,
     scratch: &mut Vec<u8>,
-) -> Result<CaptureRecord, Error> {
+) -> Result<CaptureRecord, RecordError> {
     if let Some(remaining) = state
         .remaining_in_section
         .filter(|remaining| *remaining != 0)
     {
-        return Err(Error::SectionHeaderBeforeBoundary { remaining });
+        return Err(Error::SectionHeaderBeforeBoundary { remaining }.into());
     }
     let header = read_section_header_with_length(
         reader,
@@ -155,17 +156,18 @@ pub(in crate::capture_file) fn read_next_pcapng_record<R: Read>(
     limits: &ReaderLimits,
     scratch: &mut Vec<u8>,
     read: PacketRead,
-) -> Result<Option<CaptureRecord>, Error> {
+) -> Result<Option<CaptureRecord>, RecordError> {
     let remaining_in_section = state.remaining_in_section;
     if let Some(remaining) = remaining_in_section
         && remaining != 0
         && remaining < 12
     {
-        return Err(Error::SectionRemainderTooSmall { remaining });
+        return Err(Error::SectionRemainderTooSmall { remaining }.into());
     }
-    let Some(raw_header) = read_pcapng_block_header(reader)? else {
+    let Some(raw_header) = read_pcapng_block_header(reader).map_err(RecordError::from_io_read)?
+    else {
         if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
-            return Err(Error::SectionEndedEarly { remaining });
+            return Err(RecordError::SectionEndedEarly { remaining });
         }
         return Ok(None);
     };
@@ -175,5 +177,11 @@ pub(in crate::capture_file) fn read_next_pcapng_record<R: Read>(
             .map(Some);
     }
     let block = framing::read(reader, raw_header, state, limits)?;
-    record::decode(block, state, all_interfaces, limits, read).map(Some)
+    Ok(Some(record::decode(
+        block,
+        state,
+        all_interfaces,
+        limits,
+        read,
+    )?))
 }

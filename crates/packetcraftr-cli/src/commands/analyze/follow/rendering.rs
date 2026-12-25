@@ -130,13 +130,15 @@ pub(super) fn render_aggregate(
     state: State,
     ip_reassembly: &analysis::IpReassemblyReport,
     written: Vec<super::write::Written>,
+    extra_diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
-    let diagnostics = omitted_diagnostic(
+    let mut diagnostics = omitted_diagnostic(
         "follow.chunks_omitted",
         "payload chunk(s)",
         state.retained.omitted(),
         "--max-frames",
     );
+    diagnostics.extend(extra_diagnostics);
     let report = super::output::Report::try_from((
         selector,
         summary,
@@ -161,6 +163,7 @@ pub(super) fn render_stream(
     ip_reassembly: &analysis::IpReassemblyReport,
     stream: &StreamEncoder,
     written: Vec<super::write::Written>,
+    diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
     let report = super::output::Report::try_from((
         selector,
@@ -173,7 +176,7 @@ pub(super) fn render_stream(
             .collect(),
     ))
     .map_err(CliError::classified)?;
-    Ok(stream.complete_published(Published::new(report, Vec::new()))?)
+    Ok(stream.complete_published(Published::new(report, diagnostics))?)
 }
 
 pub(super) fn render_payload_warning(summary: &Summary) -> Result<(), CliError> {

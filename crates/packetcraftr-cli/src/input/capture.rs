@@ -6,7 +6,42 @@ use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 
 use packetcraftr_core as core;
-use packetcraftr_core::capture_file::{Reader, ReaderLimits};
+use packetcraftr_core::capture_file::{Reader, ReaderLimits, TruncationNotice, TruncationPolicy};
+use packetcraftr_core::diagnostic::{Diagnostic, Severity};
+
+pub(crate) const TRUNCATION_DIAGNOSTIC_CODE: &str = "capture.truncated";
+
+pub(crate) fn truncation_diagnostic(notice: TruncationNotice) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Warning,
+        TRUNCATION_DIAGNOSTIC_CODE,
+        notice.to_string(),
+    )
+}
+
+pub(crate) fn labeled_truncation_diagnostic(
+    label: impl std::fmt::Display,
+    notice: TruncationNotice,
+) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Warning,
+        TRUNCATION_DIAGNOSTIC_CODE,
+        format!("{label}: {notice}"),
+    )
+}
+
+pub(crate) fn truncation_diagnostics(notice: Option<TruncationNotice>) -> Vec<Diagnostic> {
+    notice.into_iter().map(truncation_diagnostic).collect()
+}
+
+pub(crate) fn emit_truncation_warning_stderr(
+    notice: Option<TruncationNotice>,
+) -> Result<(), CliError> {
+    if let Some(notice) = notice {
+        crate::terminal::render_diagnostics_stderr(&[truncation_diagnostic(notice)])?;
+    }
+    Ok(())
+}
 
 use super::bounded::{InputKind, open_file, redirected_stdin};
 use super::fingerprint::{self, Fingerprint};
@@ -157,11 +192,17 @@ fn bounded_reader<R: Read>(
     limits: OfflineCaptureLimits,
 ) -> Result<Reader<R>, CliError> {
     let bounds = limits.reader_bounds();
+    let truncation = if bounds.allow_truncated {
+        TruncationPolicy::RecoverTail
+    } else {
+        TruncationPolicy::FailClosed
+    };
     Reader::with_control(
         source,
         ReaderLimits {
             max_size: bounds.max_frame_bytes,
             max_interfaces_per_section: bounds.max_interfaces,
+            truncation,
             ..ReaderLimits::default()
         },
         Some(control.io_control()),
@@ -187,6 +228,7 @@ mod tests {
                 max_decoded_bytes: 1_000_000,
                 max_frame_bytes: 100_000,
                 max_interfaces: 16,
+                allow_truncated: false,
             },
         }
         .limits()
@@ -273,5 +315,42 @@ mod tests {
         );
         assert_eq!(output_batch_for(false, false, true), OutputBatch::None);
         assert_eq!(output_batch_for(true, true, false), OutputBatch::None);
+    }
+
+    #[test]
+    fn snapshot_capture_recovers_finite_section_length_pcapng() {
+        let mut bytes = capture(Format::PcapNg);
+        let section_body_len = i64::try_from(bytes.len() - 28).unwrap();
+        bytes[16..24].copy_from_slice(&section_body_len.to_le_bytes());
+        bytes.truncate(bytes.len() - 5);
+
+        let recover_limits = OfflineCaptureLimitsArgs {
+            max_frames: 500,
+            max_bytes: 1_000_000,
+            reader: CaptureReaderBoundsArgs {
+                max_encoded_bytes: 1_000_000,
+                max_decoded_bytes: 1_000_000,
+                max_frame_bytes: 100_000,
+                max_interfaces: 16,
+                allow_truncated: true,
+            },
+        }
+        .limits()
+        .unwrap();
+
+        let control = super::super::source::test_control(None, Default::default());
+        let mut source = bounded_reader(&control, Cursor::new(bytes), recover_limits).unwrap();
+        let mut snapshot = snapshot_capture(
+            &control,
+            &mut source,
+            recover_limits,
+            recover_limits.stream_limits(),
+        )
+        .unwrap();
+        assert!(source.truncation_notice().is_some());
+        let frames = snapshot.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(frames.len(), 127);
+        assert_eq!(frames[126].bytes().as_ref(), &[126; 64]);
+        assert_eq!(snapshot.truncation_notice(), None);
     }
 }

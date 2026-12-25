@@ -117,6 +117,7 @@ impl Generate for FirstHop {
             text.push_str(&format!("router_advertiser {router}\n"));
         }
         emit_stdout_document(invocation, &text)?;
+        crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
         Ok(CommandExit::SUCCESS)
     }
 }

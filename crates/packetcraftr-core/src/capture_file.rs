@@ -32,6 +32,7 @@ pub use limits::{
     Budget, DEFAULT_MAX_INTERFACES_PER_SECTION, DEFAULT_MAX_METADATA_BLOCKS_PER_FRAME,
     DEFAULT_MAX_METADATA_BYTES_PER_FRAME, DEFAULT_MAX_OPTIONS_PER_BLOCK, DEFAULT_MAX_STREAM_BYTES,
     DEFAULT_MAX_STREAM_FRAMES, DEFAULT_MAX_TOTAL_INTERFACES, Limits, ReaderLimits,
+    TruncationPolicy,
 };
 pub use map::{MapReport, map_frames_preserving_metadata, map_frames_without_metadata};
 pub use merge::{
@@ -39,8 +40,9 @@ pub use merge::{
     MergedInterface, merge,
 };
 pub use normalize::{NormalizeOptions, NormalizeReport, normalize};
-pub use reader::Reader;
+pub use reader::{Reader, TruncationNotice};
 pub use record::{CaptureRecord, MetadataBlockKind, PacketBlockKind, RecordKind};
 pub use rewrite::{RewriteReport, SelectionReport, rewrite, select};
+pub(crate) use rewrite::{write_copied_header, write_copied_record};
 pub use split::{MAX_SPLIT_FILES, SplitChunk, SplitOptions, SplitReport, split};
 pub use writer::Writer;

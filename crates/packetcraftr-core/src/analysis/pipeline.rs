@@ -52,6 +52,7 @@ pub struct Summary {
     pub bytes_read: u64,
     pub frames_matched: u64,
     pub truncated_frames: u64,
+    pub capture_truncation: Option<crate::capture_file::TruncationNotice>,
     pub trailing_tcp_events: Vec<TcpEventRecord>,
     pub ip_reassembly: IpReassemblyReport,
     pub interfaces: Vec<crate::capture_file::Interface>,
@@ -61,6 +62,7 @@ pub struct Summary {
 impl Summary {
     pub fn input_incomplete(&self) -> bool {
         self.truncated_frames > 0
+            || self.capture_truncation.is_some()
             || self.ip_reassembly.counters.ipv4.incomplete_datagrams > 0
             || self.ip_reassembly.counters.ipv6.incomplete_datagrams > 0
             || !self.incomplete_sources.is_empty()
@@ -223,7 +225,8 @@ where
             &record_timestamp,
         )?;
     }
-    let summary = processor.finish(scope.reader.interfaces().to_vec(), ip_sink)?;
+    let mut summary = processor.finish(scope.reader.interfaces().to_vec(), ip_sink)?;
+    summary.capture_truncation = scope.reader.truncation_notice();
     enforce_deadline(&deadline)?;
     Ok((summary, deadline))
 }
@@ -576,6 +579,7 @@ impl FramePipeline {
             bytes_read,
             frames_matched: self.frames_matched,
             truncated_frames: self.truncated_frames,
+            capture_truncation: None,
             clock: self.clock.report().clone(),
             trailing_tcp_events: self.reassembly_dispatch.flush(),
             ip_reassembly: self.ip_dispatch.report().clone(),

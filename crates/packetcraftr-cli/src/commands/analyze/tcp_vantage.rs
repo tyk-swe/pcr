@@ -69,7 +69,7 @@ impl Generate for TcpVantage {
                 ),
             ));
         }
-        let frames = super::frames::read_frames(invocation, &self.path, self.limits)?;
+        let frames = super::frames::read_frames(invocation, &self.path, self.limits, None)?;
         let dissector = Dissector::new(packetcraftr_core::protocol::builtin::registry());
         let mut observations = Vec::new();
         let frame_count = frames.len();

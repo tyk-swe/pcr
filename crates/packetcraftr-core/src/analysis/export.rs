@@ -130,15 +130,12 @@ pub fn plan_with_snapshot<R: Read>(
     snapshot: &mut impl Write,
 ) -> Result<Plan, Error> {
     selection.validate()?;
-    snapshot
-        .write_all(reader.header().raw())
-        .map_err(|source| super::Error::Capture {
-            number: 1,
-            source: source.into(),
-        })?;
+    let clear_section_lengths = reader.allows_tail_recovery();
+    capture_file::write_copied_header(reader, snapshot, clear_section_lengths)
+        .map_err(|source| super::Error::Capture { number: 1, source })?;
     plan_with_frames(reader, registry, options, selection, |reader| {
         while let Some(record) = reader.next_record()? {
-            snapshot.write_all(record.raw_bytes())?;
+            capture_file::write_copied_record(&record, snapshot, clear_section_lengths)?;
             if let Some(frame) = record.frame {
                 return Ok(Some(frame));
             }

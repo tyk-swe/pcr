@@ -241,6 +241,7 @@ impl Generate for DefenderView {
             text.push_str(&format!("cipher_suite 0x{cipher:04x} count={count}\n"));
         }
         emit_stdout_document(invocation, &text)?;
+        crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
         Ok(CommandExit::SUCCESS)
     }
 }

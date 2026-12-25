@@ -10,6 +10,7 @@ use crate::capture_file::{
     error::Error,
     format::{Endianness, Format},
     header::PcapNgOption,
+    reader::RecordError,
     wire::{
         decode_i64, decode_u16, decode_u32, read_exact_counted, read_exact_or_eof, read_exact_vec,
     },
@@ -44,8 +45,30 @@ pub(in crate::capture_file) fn read_section_header_after_type<R: Read>(
     scratch: &mut Vec<u8>,
 ) -> Result<SectionHeader, Error> {
     let mut length = [0_u8; 4];
-    read_exact_counted(reader, &mut length, "pcapng section header length")?;
-    read_section_header_with_length(reader, length, max_size, max_options, None, scratch)
+    read_exact_counted(reader, &mut length, "initial pcapng section header length")?;
+    read_section_header_with_length(reader, length, max_size, max_options, None, scratch).map_err(
+        |error| match error.into_error() {
+            Error::Truncated {
+                context: "pcapng byte-order magic",
+                expected,
+                actual,
+            } => Error::Truncated {
+                context: "initial pcapng byte-order magic",
+                expected,
+                actual,
+            },
+            Error::Truncated {
+                context: "pcapng section header",
+                expected,
+                actual,
+            } => Error::Truncated {
+                context: "initial pcapng section header",
+                expected,
+                actual,
+            },
+            other => other,
+        },
+    )
 }
 
 pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
@@ -55,9 +78,10 @@ pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
     max_options: usize,
     metadata_budget: Option<(usize, usize)>,
     scratch: &mut Vec<u8>,
-) -> Result<SectionHeader, Error> {
+) -> Result<SectionHeader, RecordError> {
     let mut raw_bom = [0_u8; 4];
-    read_exact_counted(reader, &mut raw_bom, "pcapng byte-order magic")?;
+    read_exact_counted(reader, &mut raw_bom, "pcapng byte-order magic")
+        .map_err(RecordError::from_io_read)?;
     let endianness = match raw_bom {
         [0x4d, 0x3c, 0x2b, 0x1a] => Endianness::Little,
         [0x1a, 0x2b, 0x3c, 0x4d] => Endianness::Big,
@@ -65,7 +89,8 @@ pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
             return Err(Error::InvalidData {
                 format: Format::PcapNg,
                 reason: "invalid section byte-order magic",
-            });
+            }
+            .into());
         }
     };
     let block_length = decode_u32(endianness, &raw_length)?;
@@ -79,12 +104,13 @@ pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
             .checked_add(block_length_usize)
             .is_none_or(|actual| actual > limit)
     {
-        return Err(Error::MetadataByteLimit { limit });
+        return Err(Error::MetadataByteLimit { limit }.into());
     }
     if block_length < 28 {
         return Err(Error::InvalidBlockLength {
             length: block_length,
-        });
+        }
+        .into());
     }
 
     // `block_length >= 28`, so `scratch` holds the 12 fixed bytes and the trailing length
@@ -93,14 +119,16 @@ pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
         scratch,
         block_length_usize - 12,
         "pcapng section header",
-    )?;
+    )
+    .map_err(RecordError::from_io_read)?;
     let (fields, footer) = scratch.split_at(scratch.len() - 4);
     let trailing_length = decode_u32(endianness, footer)?;
     if trailing_length != block_length {
         return Err(Error::BlockLengthMismatch {
             leading: block_length,
             trailing: trailing_length,
-        });
+        }
+        .into());
     }
 
     let major = decode_u16(endianness, &fields[0..2])?;
@@ -110,20 +138,23 @@ pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(
             format: Format::PcapNg,
             major,
             minor,
-        });
+        }
+        .into());
     }
     let section_length = decode_i64(endianness, &fields[4..12])?;
     if section_length < -1 {
         return Err(Error::InvalidData {
             format: Format::PcapNg,
             reason: "section length is negative but is not the unknown-length sentinel",
-        });
+        }
+        .into());
     }
     if section_length >= 0 && section_length % 4 != 0 {
         return Err(Error::InvalidData {
             format: Format::PcapNg,
             reason: "section length is not a multiple of four",
-        });
+        }
+        .into());
     }
     let options = parse_options(
         &fields[12..],

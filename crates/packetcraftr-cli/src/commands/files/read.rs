@@ -19,7 +19,7 @@ use packetcraftr_core::error::Kind;
 
 use self::arguments::Args;
 use crate::errors::CliError;
-use crate::input::open_capture;
+use crate::input::{emit_truncation_warning_stderr, open_capture};
 use crate::packet_text::FieldTree;
 
 use capture_output::CaptureOutput;
@@ -130,14 +130,15 @@ pub(super) fn run(
     if let Some(output) = capture_output {
         output.validate_input(reader.format())?;
         let stdout = io::stdout();
-        return output.write_stdout(
+        output.write_stdout(
             &mut reader,
             limits,
             selection,
             compression,
             stdout.lock(),
             &invocation.control,
-        );
+        )?;
+        return emit_truncation_warning_stderr(reader.truncation_notice());
     }
     let mut run = |invocation: &crate::invocation::Invocation| {
         records::run(

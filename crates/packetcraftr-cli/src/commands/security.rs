@@ -50,6 +50,16 @@ pub(super) fn publish(
     report: Report,
     bounds: Bounds,
 ) -> Result<CommandExit, CliError> {
+    publish_with_diagnostics(i, command, report, bounds, Vec::new())
+}
+
+pub(super) fn publish_with_diagnostics(
+    i: &Invocation,
+    command: Command,
+    report: Report,
+    bounds: Bounds,
+    diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
+) -> Result<CommandExit, CliError> {
     i.check()?;
     let limits = bounds.core()?;
     if report.findings.len() > limits.max_findings {
@@ -68,7 +78,7 @@ pub(super) fn publish(
     )?;
     match i.format {
         Format::Json => {
-            crate::publication::emit_published(i, command, Published::new(report, Vec::new()))?;
+            crate::publication::emit_published(i, command, Published::new(report, diagnostics))?;
         }
         Format::Ndjson => {
             for finding in &report.findings {
@@ -77,9 +87,12 @@ pub(super) fn publish(
                     .emit_published(Published::new(FindingRecord(finding), Vec::new()))?;
             }
             i.output
-                .complete_published(Published::new(report, Vec::new()))?;
+                .complete_published(Published::new(report, diagnostics))?;
         }
-        Format::Text => rendering::text(i, &report)?,
+        Format::Text => {
+            rendering::text(i, &report)?;
+            crate::terminal::render_diagnostics_stderr(&diagnostics)?;
+        }
         other => other.unreachable(),
     }
     Ok(CommandExit::status(u8::from(fail)))

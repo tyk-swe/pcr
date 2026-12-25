@@ -16,6 +16,7 @@ use crate::command_options::OfflineCaptureLimits;
 use crate::commands::increment_counter;
 use crate::errors::CliError;
 use crate::filtering;
+use crate::input::{emit_truncation_warning_stderr, truncation_diagnostics};
 use crate::invocation::StreamEncoder;
 use crate::output::contract::Format;
 use crate::output::envelope::Published;
@@ -81,8 +82,10 @@ pub(super) fn run(
     if format == Format::Ndjson {
         stream.complete_published(Published::new(
             super::output::Event::from(super::output::Totals::from((&budget, frames_matched))),
-            Vec::new(),
+            truncation_diagnostics(reader.truncation_notice()),
         ))?;
+    } else {
+        emit_truncation_warning_stderr(reader.truncation_notice())?;
     }
     Ok(())
 }
@@ -143,8 +146,10 @@ fn run_stream(
                 frames_matched,
                 captured_bytes_read: summary.bytes_read,
             }),
-            Vec::new(),
+            truncation_diagnostics(reader.truncation_notice()),
         ))?;
+    } else {
+        emit_truncation_warning_stderr(reader.truncation_notice())?;
     }
     Ok(())
 }

@@ -88,21 +88,26 @@ pub(super) fn render_aggregate(
     invocation: &crate::invocation::Invocation,
     state: State,
     summary: Summary,
+    diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
     emit_published(
         invocation,
         output::contract::Command::Tls,
         Published::new(
             super::output::Report::from((state.retained.into_items(), summary)),
-            Vec::new(),
+            diagnostics,
         ),
     )
 }
 
-pub(super) fn render_stream(summary: Summary, stream: &StreamEncoder) -> Result<(), CliError> {
+pub(super) fn render_stream(
+    summary: Summary,
+    stream: &StreamEncoder,
+    diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
+) -> Result<(), CliError> {
     Ok(stream.complete_published(Published::new(
         super::output::Event::from(summary),
-        Vec::new(),
+        diagnostics,
     ))?)
 }
 

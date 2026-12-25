@@ -131,8 +131,9 @@ pub(super) fn run(
             &mut sink,
         )
         .map_err(CliError::classified)?;
+    let truncation = reader.truncation_notice();
     // Stream indices are assigned before filtering, including frames without payload.
-    if pass.selected_absent() {
+    if pass.selected_absent() && truncation.is_none() {
         return Err(CliError::stream_not_present(format!(
             "--stream {}:{} is not present",
             selector.transport.as_str(),
@@ -147,8 +148,12 @@ pub(super) fn run(
         .transpose()?
         .unwrap_or_default();
 
+    let diagnostics = crate::input::truncation_diagnostics(truncation);
     match format {
-        Format::Text => rendering::render_text(invocation, selector, &summary, &written),
+        Format::Text => {
+            rendering::render_text(invocation, selector, &summary, &written)?;
+            crate::input::emit_truncation_warning_stderr(truncation)
+        }
         Format::Json => rendering::render_aggregate(
             invocation,
             selector,
@@ -156,6 +161,7 @@ pub(super) fn run(
             state,
             &run_summary.ip_reassembly,
             written,
+            diagnostics,
         ),
         Format::Ndjson => rendering::render_stream(
             selector,
@@ -163,10 +169,12 @@ pub(super) fn run(
             &run_summary.ip_reassembly,
             stream,
             written,
+            diagnostics,
         ),
         Format::Hex | Format::Raw => {
             rendering::render_written(&written)?;
-            rendering::render_payload_warning(&summary)
+            rendering::render_payload_warning(&summary)?;
+            crate::input::emit_truncation_warning_stderr(truncation)
         }
         other => other.unreachable(),
     }

@@ -150,6 +150,16 @@ impl Budget {
     }
 }
 
+/// How a capture reader handles an unexpected EOF inside a trailing record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TruncationPolicy {
+    /// Reject trailing truncation with [`Error::Truncated`].
+    #[default]
+    FailClosed,
+    /// Stop cleanly after the last complete record and record a truncation notice.
+    RecoverTail,
+}
+
 /// Resource ceilings applied while streaming an offline capture.
 ///
 /// Limits are enforced where their corresponding input is encountered. A zero
@@ -181,6 +191,8 @@ pub struct ReaderLimits {
     /// block. Each retained option costs more than its four-byte wire header,
     /// so this bounds the block's decoded size independently of `max_size`.
     pub max_options_per_block: usize,
+    /// Policy applied when a trailing record ends unexpectedly at EOF.
+    pub truncation: TruncationPolicy,
 }
 
 impl Default for ReaderLimits {
@@ -192,6 +204,7 @@ impl Default for ReaderLimits {
             max_metadata_blocks_per_frame: DEFAULT_MAX_METADATA_BLOCKS_PER_FRAME,
             max_metadata_bytes_per_frame: DEFAULT_MAX_METADATA_BYTES_PER_FRAME,
             max_options_per_block: DEFAULT_MAX_OPTIONS_PER_BLOCK,
+            truncation: TruncationPolicy::FailClosed,
         }
     }
 }

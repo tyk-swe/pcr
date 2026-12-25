@@ -101,13 +101,15 @@ pub(super) fn render_aggregate(
     invocation: &crate::invocation::Invocation,
     summary: &analysis::Summary,
     state: State,
+    extra_diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
-    let diagnostics = omitted_diagnostic(
+    let mut diagnostics = omitted_diagnostic(
         "expert.findings_omitted",
         "finding(s)",
         state.retained.omitted(),
         "--max-frames",
     );
+    diagnostics.extend(extra_diagnostics);
     emit_published(
         invocation,
         output::contract::Command::Expert,
@@ -119,8 +121,9 @@ pub(super) fn render_stream(
     summary: &analysis::Summary,
     state: State,
     stream: &StreamEncoder,
+    diagnostics: Vec<packetcraftr_core::diagnostic::Diagnostic>,
 ) -> Result<(), CliError> {
-    Ok(stream.complete_published(Published::new(result(summary, state), Vec::new()))?)
+    Ok(stream.complete_published(Published::new(result(summary, state), diagnostics))?)
 }
 
 fn result(summary: &analysis::Summary, state: State) -> super::output::Report {

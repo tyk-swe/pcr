@@ -1,7 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::commands::security::{Bounds, input, publish, read, source};
+use crate::commands::security::{Bounds, input, publish_with_diagnostics, read, source};
 use crate::commands::{CommandExit, Spec};
 use crate::invocation::Invocation;
 use crate::output::contract::Command;
@@ -130,7 +130,17 @@ impl Capture {
             .insert("capture".into(), self.path.display().to_string().into());
         let mut bounds = self.bounds;
         bounds.max_result_bytes = bounds.max_result_bytes.min(application.max_output_bytes());
-        publish(invocation, command, report, bounds)
+        let truncation = reader.truncation_notice();
+        if let Some(notice) = truncation {
+            report.completeness.note(notice.to_string());
+        }
+        publish_with_diagnostics(
+            invocation,
+            command,
+            report,
+            bounds,
+            crate::input::truncation_diagnostics(truncation),
+        )
     }
 }
 macro_rules! capture_spec {

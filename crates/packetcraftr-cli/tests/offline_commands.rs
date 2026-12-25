@@ -7031,3 +7031,720 @@ fn broken_pipe_exits_cleanly_for_text_and_fails_for_structured_output() {
         );
     }
 }
+
+#[test]
+fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Reader, ReaderLimits, Writer};
+    use packetcraftr_core::frame::Frame;
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_pcap = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    let mut sample_reader =
+        Reader::with_limits(Cursor::new(sample_pcap), ReaderLimits::default()).unwrap();
+    let dns_frame = sample_reader
+        .next_frame()
+        .unwrap()
+        .expect("sample dns frame");
+    let link_type = dns_frame.link_type;
+    let extra_frame = Frame::new(
+        Some(UNIX_EPOCH + Duration::new(1_700_000_002, 0)),
+        link_type,
+        vec![0xab; 64],
+    )
+    .unwrap();
+
+    for (label, format, out_flag) in [
+        ("pcap", CaptureFormat::Pcap, "pcap"),
+        ("pcapng", CaptureFormat::PcapNg, "pcapng"),
+    ] {
+        let write_capture = |frames: &[Frame]| {
+            let mut writer = Writer::new(Vec::new(), format, link_type).unwrap();
+            for frame in frames {
+                writer.write_frame(frame).unwrap();
+            }
+            writer.into_inner()
+        };
+        let one = write_capture(std::slice::from_ref(&dns_frame));
+        let two = write_capture(&[dns_frame.clone(), extra_frame.clone()]);
+
+        for (cut_name, cut_len) in [
+            ("mid_header", one.len() + 3),
+            ("mid_payload", two.len() - 7),
+        ] {
+            let path = dir
+                .path()
+                .join(format!("truncated-{label}-{cut_name}.{label}"));
+            std::fs::write(&path, &two[..cut_len]).unwrap();
+            let path_str = path.to_string_lossy().into_owned();
+
+            // 1. Default strict mode fails closed and hints --allow-truncated.
+            let strict = run(&["--output", "ndjson", "files", "read", &path_str]);
+            assert!(
+                !strict.status.success(),
+                "{label}/{cut_name} strict must fail"
+            );
+            let strict_lines: Vec<serde_json::Value> = stdout(&strict)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let err_event = strict_lines.last().expect("error event");
+            assert_eq!(err_event["event"], "error");
+            assert_eq!(err_event["error"]["code"], "packet.capture_file");
+            assert!(
+                err_event["error"]["remediation"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("--allow-truncated")),
+                "expected --allow-truncated hint in {err_event}"
+            );
+
+            // 2. files read --allow-truncated --output ndjson emits intact prefix + warning diagnostic.
+            let ndjson = run(&[
+                "--output",
+                "ndjson",
+                "files",
+                "read",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&ndjson, &["files", "read", "--allow-truncated", "ndjson"]);
+            let events: Vec<serde_json::Value> = stdout(&ndjson)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.len(), 2, "expected 1 frame + 1 complete event");
+            assert_eq!(events[0]["event"], "frame");
+            assert_eq!(events[1]["event"], "complete");
+            assert_eq!(events[1]["result"]["frames_read"], 1);
+            let diagnostics = events[1]["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"], "capture.truncated");
+            assert_eq!(diagnostics[0]["severity"], "warning");
+
+            // 3. files read --allow-truncated --output json --field frame.number
+            let json_proj = run(&[
+                "--output",
+                "json",
+                "files",
+                "read",
+                "--allow-truncated",
+                "--field",
+                "frame.number",
+                &path_str,
+            ]);
+            assert_success(&json_proj, &["files", "read", "--allow-truncated", "json"]);
+            let doc: serde_json::Value = serde_json::from_str(&stdout(&json_proj)).unwrap();
+            assert_eq!(doc["result"]["rows_written"], 1);
+            assert_eq!(doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(doc["diagnostics"][0]["severity"], "warning");
+
+            // 4. files read --allow-truncated --output text prints warning to stderr.
+            let text = run(&["files", "read", "--allow-truncated", &path_str]);
+            assert_success(&text, &["files", "read", "--allow-truncated", "text"]);
+            assert!(!stdout(&text).is_empty());
+            let stderr_text = String::from_utf8_lossy(&text.stderr);
+            assert!(
+                stderr_text.contains("capture.truncated"),
+                "expected stderr warning, got: {stderr_text}"
+            );
+
+            // 5. files read --allow-truncated --output pcap/pcapng writes valid intact prefix + stderr warning.
+            let exported = run(&[
+                "--output",
+                out_flag,
+                "files",
+                "read",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&exported, &["files", "read", "--allow-truncated", out_flag]);
+            let export_stderr = String::from_utf8_lossy(&exported.stderr);
+            assert!(
+                export_stderr.contains("capture.truncated"),
+                "expected stderr warning on capture export, got: {export_stderr}"
+            );
+            let mut reread =
+                Reader::with_limits(Cursor::new(exported.stdout), ReaderLimits::default())
+                    .expect("exported capture must be valid under strict reader");
+            let recovered = reread.next_frame().unwrap().expect("one intact frame");
+            assert_eq!(recovered.bytes(), dns_frame.bytes());
+            assert_eq!(reread.next_frame().unwrap(), None);
+
+            // 6. analyze dns --allow-truncated --output json analyzes intact prefix + warning diagnostic.
+            let dns_strict = run(&["--output", "json", "analyze", "dns", &path_str]);
+            assert!(!dns_strict.status.success());
+            let dns_recovered = run(&[
+                "--output",
+                "json",
+                "analyze",
+                "dns",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&dns_recovered, &["analyze", "dns", "--allow-truncated"]);
+            let dns_doc: serde_json::Value = serde_json::from_str(&stdout(&dns_recovered)).unwrap();
+            assert_eq!(dns_doc["result"]["frames_read"], 1);
+            assert_eq!(dns_doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(dns_doc["diagnostics"][0]["severity"], "warning");
+
+            // 7. analyze stats --allow-truncated --output json analyzes intact prefix + warning diagnostic.
+            let stats_recovered = run(&[
+                "--output",
+                "json",
+                "analyze",
+                "stats",
+                "--allow-truncated",
+                &path_str,
+            ]);
+            assert_success(&stats_recovered, &["analyze", "stats", "--allow-truncated"]);
+            let stats_doc: serde_json::Value =
+                serde_json::from_str(&stdout(&stats_recovered)).unwrap();
+            assert_eq!(stats_doc["result"]["frames_read"], 1);
+            assert_eq!(stats_doc["diagnostics"][0]["code"], "capture.truncated");
+            assert_eq!(stats_doc["diagnostics"][0]["severity"], "warning");
+
+            // 8. analyze capture-fidelity --allow-truncated (uses read_frames) recovers intact frames + warns on stderr.
+            let fidelity_strict = run(&["analyze", "capture-fidelity", &path_str, &path_str]);
+            assert!(!fidelity_strict.status.success());
+            let fidelity_recovered = run(&[
+                "analyze",
+                "capture-fidelity",
+                "--allow-truncated",
+                &path_str,
+                &path_str,
+            ]);
+            assert_success(
+                &fidelity_recovered,
+                &["analyze", "capture-fidelity", "--allow-truncated"],
+            );
+            assert!(stdout(&fidelity_recovered).contains("operator_frames=1 sensor_frames=1"));
+            let fidelity_stderr = String::from_utf8_lossy(&fidelity_recovered.stderr);
+            assert!(
+                fidelity_stderr.contains("capture.truncated")
+                    && fidelity_stderr.contains("operator: ")
+                    && fidelity_stderr.contains("sensor: "),
+                "expected operator and sensor truncation warnings, got: {fidelity_stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn allow_truncated_warns_on_replay_plan_and_rewrites_finite_pcapng_sections() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Reader, ReaderLimits, Writer};
+    use packetcraftr_core::frame::Frame;
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_pcap = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    let mut sample_reader =
+        Reader::with_limits(Cursor::new(sample_pcap), ReaderLimits::default()).unwrap();
+    let dns_frame = sample_reader
+        .next_frame()
+        .unwrap()
+        .expect("sample dns frame");
+    let extra_frame = Frame::new(
+        Some(UNIX_EPOCH + Duration::new(1_700_000_002, 0)),
+        dns_frame.link_type,
+        vec![0xab; 64],
+    )
+    .unwrap();
+
+    let mut writer = Writer::new(Vec::new(), CaptureFormat::PcapNg, dns_frame.link_type).unwrap();
+    writer.write_frame(&dns_frame).unwrap();
+    writer.write_frame(&extra_frame).unwrap();
+    let mut finite_pcapng = writer.into_inner();
+    let section_body_len = i64::try_from(finite_pcapng.len() - 28).unwrap();
+    finite_pcapng[16..24].copy_from_slice(&section_body_len.to_le_bytes());
+    finite_pcapng.truncate(finite_pcapng.len() - 7);
+
+    let path = dir.path().join("finite-section-truncated.pcapng");
+    std::fs::write(&path, &finite_pcapng).unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+
+    let read_out = run(&[
+        "--output",
+        "pcapng",
+        "files",
+        "read",
+        "--allow-truncated",
+        &path_str,
+    ]);
+    assert_success(&read_out, &["files", "read", "--allow-truncated", "pcapng"]);
+    assert!(
+        String::from_utf8_lossy(&read_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let mut reread = Reader::with_limits(Cursor::new(read_out.stdout), ReaderLimits::default())
+        .expect("recovered pcapng must parse under strict reader");
+    assert_eq!(
+        reread.next_frame().unwrap().unwrap().bytes(),
+        dns_frame.bytes()
+    );
+    assert_eq!(reread.next_frame().unwrap(), None);
+
+    let strict_plan = run(&[
+        "network",
+        "replay",
+        &path_str,
+        "--interface",
+        "audit-test",
+        "--plan-only",
+    ]);
+    assert!(!strict_plan.status.success());
+
+    let plan = run(&[
+        "network",
+        "replay",
+        &path_str,
+        "--interface",
+        "audit-test",
+        "--plan-only",
+        "--allow-truncated",
+    ]);
+    let plan_stdout = assert_success(
+        &plan,
+        &["network", "replay", "--plan-only", "--allow-truncated"],
+    );
+    assert!(plan_stdout.contains("command=replay"), "{plan_stdout}");
+    assert!(plan_stdout.contains("packets=1"), "{plan_stdout}");
+    assert!(
+        String::from_utf8_lossy(&plan.stderr).contains("capture.truncated"),
+        "expected stderr warning on replay --plan-only, got: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+
+    let exported_path = dir.path().join("exported.pcapng");
+    let exported_str = exported_path.to_string_lossy().into_owned();
+    let export_out = run(&[
+        "--output",
+        "json",
+        "files",
+        "export",
+        "--allow-truncated",
+        "--stream",
+        "udp:0",
+        "--write",
+        &exported_str,
+        &path_str,
+    ]);
+    let export_json = assert_success(&export_out, &["files", "export", "--allow-truncated"]);
+    let export_doc: serde_json::Value = serde_json::from_str(&export_json).unwrap();
+    assert_eq!(export_doc["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(export_doc["diagnostics"][0]["severity"], "warning");
+    let exported_bytes = std::fs::read(&exported_path).unwrap();
+    let mut exported_reader =
+        Reader::with_limits(Cursor::new(exported_bytes), ReaderLimits::default()).unwrap();
+    assert_eq!(
+        exported_reader.next_frame().unwrap().unwrap().bytes(),
+        dns_frame.bytes()
+    );
+    assert_eq!(exported_reader.next_frame().unwrap(), None);
+}
+
+#[test]
+fn allow_truncated_marks_quic_and_http3_input_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let quic_source = capture_path("quic-demo-v1.pcap");
+    let quic_keys = capture_path("quic-demo.keys");
+    let quic_intact_args = [
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_source.to_str().unwrap(),
+        "--keylog",
+        quic_keys.to_str().unwrap(),
+        "--connection",
+        "0",
+    ];
+    let quic_intact_out = run(&quic_intact_args);
+    assert_success(&quic_intact_out, &quic_intact_args);
+    let quic_intact: serde_json::Value = serde_json::from_slice(&quic_intact_out.stdout).unwrap();
+    assert_eq!(quic_intact["result"]["summary"]["input_incomplete"], false);
+    assert_eq!(quic_intact["result"]["connections"][0]["incomplete"], false);
+
+    let mut quic_truncated = std::fs::read(&quic_source).unwrap();
+    quic_truncated.extend_from_slice(&[0xaa; 10]);
+    let quic_path = dir.path().join("quic-tail-truncated.pcap");
+    std::fs::write(&quic_path, &quic_truncated).unwrap();
+    let export_dir = dir.path().join("quic-export");
+    std::fs::create_dir(&export_dir).unwrap();
+    let quic_args = [
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_path.to_str().unwrap(),
+        "--keylog",
+        quic_keys.to_str().unwrap(),
+        "--allow-truncated",
+        "--connection",
+        "0",
+        "--write",
+        export_dir.to_str().unwrap(),
+    ];
+    let quic_out = run(&quic_args);
+    assert_success(&quic_out, &quic_args);
+    let quic_report: serde_json::Value = serde_json::from_slice(&quic_out.stdout).unwrap();
+    assert_eq!(quic_report["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(quic_report["result"]["summary"]["input_incomplete"], true);
+    assert_eq!(quic_report["result"]["connections"][0]["incomplete"], true);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(export_dir.join("quic-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["connections"][0]["incomplete"], true);
+
+    let http3_source = capture_path("http3-demo.pcapng");
+    let http3_keys = capture_path("http3-demo.keys");
+    let http3_intact_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http3",
+        http3_source.to_str().unwrap(),
+        "--keylog",
+        http3_keys.to_str().unwrap(),
+    ];
+    let http3_intact_out = run(&http3_intact_args);
+    assert_success(&http3_intact_out, &http3_intact_args);
+    let http3_intact: serde_json::Value = serde_json::from_slice(&http3_intact_out.stdout).unwrap();
+    assert_eq!(http3_intact["result"]["summary"]["input_incomplete"], false);
+
+    let mut http3_truncated = std::fs::read(&http3_source).unwrap();
+    http3_truncated.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x40, 0x00]);
+    let http3_path = dir.path().join("http3-tail-truncated.pcapng");
+    std::fs::write(&http3_path, &http3_truncated).unwrap();
+    let http3_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http3",
+        http3_path.to_str().unwrap(),
+        "--keylog",
+        http3_keys.to_str().unwrap(),
+        "--allow-truncated",
+    ];
+    let http3_out = run(&http3_args);
+    assert_success(&http3_out, &http3_args);
+    let http3_report: serde_json::Value = serde_json::from_slice(&http3_out.stdout).unwrap();
+    assert_eq!(http3_report["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(http3_report["result"]["summary"]["input_incomplete"], true);
+    assert!(
+        !http3_report["result"]["connections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn allow_truncated_emits_diagnostic_in_security_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut truncated = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    truncated.extend_from_slice(&[0xaa; 10]);
+    let path = dir.path().join("dns-tail-truncated.pcap");
+    std::fs::write(&path, &truncated).unwrap();
+    let path_str = path.to_str().unwrap();
+
+    let json_args = [
+        "--output",
+        "json",
+        "analyze",
+        "dns-anomalies",
+        path_str,
+        "--allow-truncated",
+    ];
+    let json_out = run(&json_args);
+    assert_success(&json_out, &json_args);
+    let json_doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_doc["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(json_doc["diagnostics"][0]["severity"], "warning");
+
+    let ndjson_args = [
+        "--output",
+        "ndjson",
+        "analyze",
+        "dns-anomalies",
+        path_str,
+        "--allow-truncated",
+    ];
+    let ndjson_out = run(&ndjson_args);
+    assert_success(&ndjson_out, &ndjson_args);
+    let events: Vec<serde_json::Value> = stdout(&ndjson_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let complete = events.last().expect("complete event");
+    assert_eq!(complete["event"], "complete");
+    assert_eq!(complete["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(complete["diagnostics"][0]["severity"], "warning");
+
+    let text_args = ["analyze", "dns-anomalies", path_str, "--allow-truncated"];
+    let text_out = run(&text_args);
+    assert_success(&text_out, &text_args);
+    assert!(
+        String::from_utf8_lossy(&text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+}
+
+#[test]
+fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let intact = capture_path("dns-response.pcap");
+    let intact_str = intact.to_str().unwrap();
+    let mut truncated_bytes = std::fs::read(&intact).unwrap();
+    truncated_bytes.extend_from_slice(&[0xaa; 10]);
+    let truncated = dir.path().join("dns-tail-truncated.pcap");
+    std::fs::write(&truncated, &truncated_bytes).unwrap();
+    let truncated_str = truncated.to_str().unwrap();
+
+    let clean_args = [
+        "--output",
+        "json",
+        "analyze",
+        "verify-forwarding",
+        intact_str,
+        intact_str,
+        "--identity",
+        "udp.destination_port",
+        "--preserve",
+        "udp.source_port",
+    ];
+    let clean_out = run(&clean_args);
+    assert_success(&clean_out, &clean_args);
+    let clean_doc: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_doc["result"]["verdict"], "pass");
+
+    for (expected_side, ingress, egress) in [
+        ("ingress", truncated_str, intact_str),
+        ("egress", intact_str, truncated_str),
+    ] {
+        let recovered_args = [
+            "--output",
+            "json",
+            "analyze",
+            "verify-forwarding",
+            ingress,
+            egress,
+            "--allow-truncated",
+            "--identity",
+            "udp.destination_port",
+            "--preserve",
+            "udp.source_port",
+        ];
+        let recovered_out = run(&recovered_args);
+        assert_eq!(
+            recovered_out.status.code(),
+            Some(1),
+            "expected inconclusive exit 1 for {ingress} -> {egress}, stderr: {}",
+            String::from_utf8_lossy(&recovered_out.stderr)
+        );
+        let recovered_doc: serde_json::Value =
+            serde_json::from_slice(&recovered_out.stdout).unwrap();
+        assert_eq!(recovered_doc["result"]["verdict"], "inconclusive");
+        assert_eq!(recovered_doc["diagnostics"][0]["code"], "capture.truncated");
+        assert_eq!(recovered_doc["diagnostics"][0]["severity"], "warning");
+        let message = recovered_doc["diagnostics"][0]["message"]
+            .as_str()
+            .expect("truncation message");
+        assert!(
+            message.starts_with(&format!("{expected_side}: ")),
+            "expected {expected_side} prefix in diagnostic, got: {message}"
+        );
+    }
+
+    let text_out = run(&[
+        "analyze",
+        "verify-forwarding",
+        truncated_str,
+        intact_str,
+        "--allow-truncated",
+        "--identity",
+        "udp.destination_port",
+        "--preserve",
+        "udp.source_port",
+    ]);
+    assert_eq!(text_out.status.code(), Some(1));
+    assert!(
+        stdout(&text_out).contains("verdict: inconclusive"),
+        "expected inconclusive verdict, got: {}",
+        stdout(&text_out)
+    );
+    let text_stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        text_stderr.contains("capture.truncated") && text_stderr.contains("ingress: "),
+        "expected ingress stderr warning, got: {text_stderr}"
+    );
+
+    let fail_out = run(&[
+        "--output",
+        "json",
+        "analyze",
+        "verify-forwarding",
+        truncated_str,
+        intact_str,
+        "--allow-truncated",
+        "--identity",
+        "udp.destination_port",
+        "--expect",
+        "udp.destination_port=1",
+    ]);
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_doc: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_doc["result"]["verdict"], "fail");
+    assert_eq!(fail_doc["diagnostics"][0]["code"], "capture.truncated");
+}
+
+#[test]
+fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut truncated_dns = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    truncated_dns.extend_from_slice(&[0xaa; 10]);
+    let dns_path = dir.path().join("dns-tail-truncated.pcap");
+    std::fs::write(&dns_path, &truncated_dns).unwrap();
+    let dns_str = dns_path.to_str().unwrap();
+
+    for subcommand in ["http", "http2", "dns", "messages", "tls", "follow"] {
+        let json_args = [
+            "--output",
+            "json",
+            "analyze",
+            subcommand,
+            dns_str,
+            "--stream",
+            "tcp:0",
+            "--allow-truncated",
+        ];
+        let json_out = run(&json_args);
+        assert_success(&json_out, &json_args);
+        let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(
+            doc["diagnostics"][0]["code"], "capture.truncated",
+            "{subcommand}: {doc}"
+        );
+        assert_eq!(
+            doc["diagnostics"][0]["severity"], "warning",
+            "{subcommand}: {doc}"
+        );
+    }
+
+    let http_ndjson_args = [
+        "--output",
+        "ndjson",
+        "analyze",
+        "http",
+        dns_str,
+        "--stream",
+        "tcp:0",
+        "--allow-truncated",
+    ];
+    let http_ndjson_out = run(&http_ndjson_args);
+    assert_success(&http_ndjson_out, &http_ndjson_args);
+    let events: Vec<serde_json::Value> = stdout(&http_ndjson_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let complete = events.last().expect("complete event");
+    assert_eq!(complete["event"], "complete");
+    assert_eq!(complete["diagnostics"][0]["code"], "capture.truncated");
+
+    let http_text_args = [
+        "analyze",
+        "http",
+        dns_str,
+        "--stream",
+        "tcp:0",
+        "--allow-truncated",
+    ];
+    let http_text_out = run(&http_text_args);
+    assert_success(&http_text_out, &http_text_args);
+    assert!(
+        String::from_utf8_lossy(&http_text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&http_text_out.stderr)
+    );
+
+    let mut truncated_quic = std::fs::read(capture_path("quic-demo-v1.pcap")).unwrap();
+    truncated_quic.extend_from_slice(&[0xaa; 10]);
+    let quic_path = dir.path().join("quic-tail-truncated.pcap");
+    std::fs::write(&quic_path, &truncated_quic).unwrap();
+    let quic_args = [
+        "--output",
+        "json",
+        "analyze",
+        "quic",
+        quic_path.to_str().unwrap(),
+        "--connection",
+        "999",
+        "--allow-truncated",
+    ];
+    let quic_out = run(&quic_args);
+    assert_success(&quic_out, &quic_args);
+    let quic_doc: serde_json::Value = serde_json::from_slice(&quic_out.stdout).unwrap();
+    assert_eq!(quic_doc["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(quic_doc["result"]["summary"]["input_incomplete"], true);
+    assert_eq!(quic_doc["result"]["summary"]["connections_selected"], 0);
+
+    let read_stream_ndjson_args = [
+        "--output",
+        "ndjson",
+        "files",
+        "read",
+        dns_str,
+        "--filter",
+        "udp.stream == 0",
+        "--allow-truncated",
+    ];
+    let read_stream_ndjson_out = run(&read_stream_ndjson_args);
+    assert_success(&read_stream_ndjson_out, &read_stream_ndjson_args);
+    let read_events: Vec<serde_json::Value> = stdout(&read_stream_ndjson_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        read_events.last().unwrap()["diagnostics"][0]["code"],
+        "capture.truncated"
+    );
+
+    let read_stream_text_args = [
+        "files",
+        "read",
+        dns_str,
+        "--filter",
+        "udp.stream == 0",
+        "--allow-truncated",
+    ];
+    let read_stream_text_out = run(&read_stream_text_args);
+    assert_success(&read_stream_text_out, &read_stream_text_args);
+    assert!(
+        String::from_utf8_lossy(&read_stream_text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&read_stream_text_out.stderr)
+    );
+
+    let read_csv_args = [
+        "--output",
+        "csv",
+        "files",
+        "read",
+        dns_str,
+        "--field",
+        "frame.number",
+        "--allow-truncated",
+    ];
+    let read_csv_out = run(&read_csv_args);
+    assert_success(&read_csv_out, &read_csv_args);
+    assert_eq!(stdout(&read_csv_out), "frame.number\r\n1\r\n");
+    assert!(
+        String::from_utf8_lossy(&read_csv_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&read_csv_out.stderr)
+    );
+}

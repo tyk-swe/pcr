@@ -96,7 +96,7 @@ fn run(args: Args, invocation: &Invocation) -> Result<(), CliError> {
     let mut secrets = keylog::Input::open(&invocation.control, args.keylog.as_deref())?;
     secrets.poll(&mut collector, invocation, args.path.is_some())?;
     let encoder = &invocation.output;
-    let (run, capture, collector, secrets, state) = if let Some(path) = &args.path {
+    let (run, capture, truncation, collector, secrets, state) = if let Some(path) = &args.path {
         let mut reader = setup.open(invocation, path)?;
         let mut options = setup.options(invocation);
         options.track_sources = true;
@@ -112,25 +112,40 @@ fn run(args: Args, invocation: &Invocation) -> Result<(), CliError> {
             Ok(())
         })
         .map_err(CliError::classified)?;
-        (run, None, collector, secrets, state)
+        (
+            run,
+            None,
+            reader.truncation_notice(),
+            collector,
+            secrets,
+            state,
+        )
     } else {
         let live = live::run(&args, &setup, collector, secrets, state, invocation)?;
         (
             live.run,
             Some(live.capture),
+            None,
             live.collector,
             live.secrets,
             live.state,
         )
     };
-    finish(&args, invocation, run, capture, collector, secrets, state)
+    finish(
+        &args, invocation, run, capture, truncation, collector, secrets, state,
+    )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards offline truncation notice alongside the existing run outputs"
+)]
 fn finish(
     args: &Args,
     invocation: &Invocation,
     run: analysis::Summary,
     capture: Option<crate::output::capture::Snapshot>,
+    truncation: Option<packetcraftr_core::capture_file::TruncationNotice>,
     mut collector: quic::Collector,
     mut secrets: keylog::Input,
     mut state: rendering::State,
@@ -141,6 +156,7 @@ fn finish(
         secrets.poll(&mut collector, invocation, true)?;
         let deadline = invocation.control.io_control();
         let input_incomplete = run.input_incomplete()
+            || truncation.is_some()
             || capture.as_ref().is_some_and(|capture| {
                 !capture.summary.capture_statistics_complete
                     || capture.summary.sources.iter().any(|source| {
@@ -160,7 +176,10 @@ fn finish(
                     .map_err(CliError::into_boundary_error)
             })
             .map_err(CliError::classified)?;
-        if (args.connection.is_some() || args.stream.is_some()) && state.selected == 0 {
+        if (args.connection.is_some() || args.stream.is_some())
+            && state.selected == 0
+            && truncation.is_none()
+        {
             return Err(CliError::from_classification(
                 Classification::new(
                     crate::code::CliStreamNotPresent,
@@ -187,21 +206,24 @@ fn finish(
             application_output_bytes: state.output_bytes(),
         };
         match invocation.format {
-            Format::Text => write_stdout_line(
-                invocation,
-                format_args!(
-                    "QUIC connections={} selected={} packets={} decrypted={} unassociated={} malformed={} evictions={} rejected_keys={} input_incomplete={}",
-                    summary.engine.connections,
-                    summary.connections_selected,
-                    summary.engine.packets,
-                    summary.engine.decrypted_packets,
-                    summary.engine.unassociated_packets,
-                    summary.engine.malformed_datagrams,
-                    summary.engine.connections_evicted,
-                    summary.engine.keylog_records_rejected,
-                    summary.input_incomplete
-                ),
-            ),
+            Format::Text => {
+                write_stdout_line(
+                    invocation,
+                    format_args!(
+                        "QUIC connections={} selected={} packets={} decrypted={} unassociated={} malformed={} evictions={} rejected_keys={} input_incomplete={}",
+                        summary.engine.connections,
+                        summary.connections_selected,
+                        summary.engine.packets,
+                        summary.engine.decrypted_packets,
+                        summary.engine.unassociated_packets,
+                        summary.engine.malformed_datagrams,
+                        summary.engine.connections_evicted,
+                        summary.engine.keylog_records_rejected,
+                        summary.input_incomplete
+                    ),
+                )?;
+                crate::input::emit_truncation_warning_stderr(truncation)
+            }
             Format::Json => emit_published(
                 invocation,
                 Command::Quic,
@@ -211,7 +233,7 @@ fn finish(
                         summary,
                         capture,
                     },
-                    Vec::new(),
+                    crate::input::truncation_diagnostics(truncation),
                 ),
             ),
             Format::Ndjson => Ok(encoder.complete_published(Published::new(
@@ -219,7 +241,7 @@ fn finish(
                     summary: Box::new(summary),
                     capture: capture.map(Box::new),
                 },
-                Vec::new(),
+                crate::input::truncation_diagnostics(truncation),
             ))?),
             other => other.unreachable(),
         }

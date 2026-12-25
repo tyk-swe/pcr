@@ -296,6 +296,16 @@ impl Projector {
         frames_read: u64,
         captured_bytes_read: u64,
     ) -> Result<(), CliError> {
+        self.finish_with_diagnostics(invocation, frames_read, captured_bytes_read, Vec::new())
+    }
+
+    pub(crate) fn finish_with_diagnostics(
+        self,
+        invocation: &Invocation,
+        frames_read: u64,
+        captured_bytes_read: u64,
+        diagnostics: Vec<core::diagnostic::Diagnostic>,
+    ) -> Result<(), CliError> {
         let summary = output::projection::Complete::from((
             &self.projection,
             self.count,
@@ -304,22 +314,24 @@ impl Projector {
         ));
         match self.sink {
             Sink::Text { mut header_written } => {
-                write_header(invocation, &mut header_written, &self.projection)
+                write_header(invocation, &mut header_written, &self.projection)?;
+                crate::terminal::render_diagnostics_stderr(&diagnostics)
             }
             Sink::Csv { mut header_written } => {
-                write_csv_header(invocation, &mut header_written, &self.projection)
+                write_csv_header(invocation, &mut header_written, &self.projection)?;
+                crate::terminal::render_diagnostics_stderr(&diagnostics)
             }
             Sink::Json { rows } => emit_published(
                 invocation,
                 self.command,
                 Published::new(
                     output::projection::Report::from((summary, rows)),
-                    Vec::new(),
+                    diagnostics,
                 ),
             ),
             Sink::Ndjson => invocation
                 .output
-                .complete_published(Published::new(summary, Vec::new()))
+                .complete_published(Published::new(summary, diagnostics))
                 .map_err(Into::into),
         }
     }

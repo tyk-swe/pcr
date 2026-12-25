@@ -54,12 +54,16 @@ fn run(invocation: &crate::invocation::Invocation, arguments: Args) -> Result<()
     let report = analysis::inventory::run(&mut reader, prepared.registry.clone(), &options)
         .map(output::Report::from)
         .map_err(CliError::classified)?;
+    let truncation = reader.truncation_notice();
     match invocation.format {
-        Format::Text => render_text(invocation, &report),
+        Format::Text => {
+            render_text(invocation, &report)?;
+            crate::input::emit_truncation_warning_stderr(truncation)
+        }
         Format::Json => emit_published(
             invocation,
             crate::output::contract::Command::Inventory,
-            Published::new(report, Vec::new()),
+            Published::new(report, crate::input::truncation_diagnostics(truncation)),
         ),
         other => other.unreachable(),
     }

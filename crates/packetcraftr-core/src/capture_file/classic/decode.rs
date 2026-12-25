@@ -11,6 +11,7 @@ use crate::frame::{Frame, Lengths, LinkType};
 use crate::capture_file::error::Error;
 use crate::capture_file::format::{Endianness, Format, TimestampPrecision, TimestampResolution};
 use crate::capture_file::header::{Interface, PcapHeader};
+use crate::capture_file::reader::RecordError;
 use crate::capture_file::record::{CaptureRecord, PacketBlockKind, RecordKind};
 use crate::capture_file::wire::{
     PCAP_GLOBAL_HEADER_LEN, PCAP_RECORD_HEADER_LEN, decode_u16, decode_u32, read_exact_append,
@@ -113,7 +114,7 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
     reader: &mut R,
     state: &PcapState,
     max_size: usize,
-) -> Result<Option<CaptureRecord>, Error> {
+) -> Result<Option<CaptureRecord>, RecordError> {
     let PcapState {
         endianness,
         precision,
@@ -121,7 +122,9 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
         link_type,
     } = *state;
     let mut header = [0_u8; PCAP_RECORD_HEADER_LEN];
-    if !read_exact_or_eof(reader, &mut header, "pcap packet header")? {
+    if !read_exact_or_eof(reader, &mut header, "pcap packet header")
+        .map_err(RecordError::from_io_read)?
+    {
         return Ok(None);
     }
 
@@ -137,14 +140,16 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
         return Err(Error::InvalidTimestampFraction {
             fraction,
             denominator,
-        });
+        }
+        .into());
     }
     validate_declared_lengths(captured_length, original_length, max_size, "pcap packet")?;
     if captured_length > snap_len {
         return Err(Error::InvalidData {
             format: Format::Pcap,
             reason: "captured packet exceeds the file snap length",
-        });
+        }
+        .into());
     }
 
     // One buffer holds the record as read; the frame shares its packet bytes.
@@ -161,7 +166,8 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
         &mut raw,
         captured_length as usize,
         "pcap packet data",
-    )?;
+    )
+    .map_err(RecordError::from_io_read)?;
     let raw = Bytes::from(raw);
     // the microsecond fraction is rejected above unless it is below 1_000_000, so scaling it by 1_000 stays within u32
     let nanoseconds = match precision {
@@ -182,7 +188,8 @@ pub(in crate::capture_file) fn read_next_pcap_record<R: Read>(
             original: original_length,
         },
         raw.slice(PCAP_RECORD_HEADER_LEN..),
-    )?;
+    )
+    .map_err(Error::from)?;
     Ok(Some(CaptureRecord {
         kind: RecordKind::Packet {
             block: PacketBlockKind::Classic,

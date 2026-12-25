@@ -75,37 +75,26 @@ impl Serialize for BorrowedLayerFields<'_> {
             map: &mut map,
             error: None,
         };
-        if len <= STACK_FIELD_SORT_CAP {
-            let mut order = [0usize; STACK_FIELD_SORT_CAP];
-            for (slot, index) in order[..len].iter_mut().enumerate() {
+        let mut stack_order = [0usize; STACK_FIELD_SORT_CAP];
+        let mut heap_order;
+        let order: &mut [usize] = if len <= STACK_FIELD_SORT_CAP {
+            for (slot, index) in stack_order[..len].iter_mut().enumerate() {
                 *index = slot;
             }
-            order[..len].sort_unstable_by_key(|&index| fields[index].name);
-            for &index in &order[..len] {
-                if self
-                    .0
-                    .serialize_field_entry(index, fields[index].name, &mut adapter)
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            &mut stack_order[..len]
         } else {
-            let mut order: Vec<usize> = (0..len).collect();
-            order.sort_unstable_by_key(|&index| fields[index].name);
-            for index in order {
-                if self
-                    .0
-                    .serialize_field_entry(index, fields[index].name, &mut adapter)
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
+            heap_order = (0..len).collect::<Vec<_>>();
+            &mut heap_order
+        };
+        order.sort_unstable_by_key(|&index| fields[index].name);
+        let status = order.iter().try_for_each(|&index| {
+            self.0
+                .serialize_field_entry(index, fields[index].name, &mut adapter)
+        });
         if let Some(error) = adapter.error {
             return Err(error);
         }
+        status.map_err(|_| serde::ser::Error::custom("layer field serialization aborted"))?;
         map.end()
     }
 }
@@ -151,11 +140,14 @@ impl Serialize for ValueProxy<'_> {
             result: None,
         };
         let status = (self.0.borrow_mut())(&mut adapter);
-        if let Some(result) = adapter.result {
-            return result;
+        match (adapter.result, status) {
+            (Some(Err(error)), _) => Err(error),
+            (_, Err(FieldSinkError)) => {
+                Err(serde::ser::Error::custom("field serialization aborted"))
+            }
+            (Some(Ok(ok)), Ok(())) => Ok(ok),
+            (None, Ok(())) => Err(serde::ser::Error::custom("field value was not written")),
         }
-        status.map_err(|_| serde::ser::Error::custom("field serialization aborted"))?;
-        Err(serde::ser::Error::custom("field value was not written"))
     }
 }
 
@@ -324,16 +316,19 @@ impl<S: Serializer> FieldValueSink for ValueAdapter<S> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock};
 
     use bytes::Bytes;
 
-    use super::BorrowedPacket;
+    use super::{BorrowedPacket, STACK_FIELD_SORT_CAP};
     use crate::document::Packet as DocumentPacket;
     use crate::field;
-    use crate::layer::{FieldSchema, Id, Layer, Schema, reflective_layer};
+    use crate::layer::{
+        FieldMapSink, FieldSchema, FieldSinkError, Id, Layer, Schema, reflective_layer,
+    };
     use crate::packet::Packet;
     use crate::protocol::application::dns::{
         Dns, Edns, EdnsOption, Name, Question, Record, RecordValue,
@@ -911,5 +906,134 @@ mod tests {
         assert_matches_document(&absent_packet);
         let absent_json = serde_json::to_string(&BorrowedPacket::new(&absent_packet)).unwrap();
         assert!(absent_json.contains(r#"{"protocol":"default_presence_test"}"#));
+    }
+
+    #[derive(Clone, Debug)]
+    struct FailingFieldLayer {
+        schema: &'static Schema,
+        fail_at: Option<usize>,
+    }
+
+    impl Layer for FailingFieldLayer {
+        fn schema(&self) -> &'static Schema {
+            self.schema
+        }
+
+        fn clone_box(&self) -> Box<dyn Layer> {
+            Box::new(self.clone())
+        }
+
+        fn field_by_index(&self, index: usize) -> Option<field::Value> {
+            (index < self.schema.fields.len()).then_some(field::Value::Unsigned(index as u64))
+        }
+
+        fn set_field_by_index(
+            &mut self,
+            _index: usize,
+            _value: field::Value,
+        ) -> Result<(), field::Error> {
+            Ok(())
+        }
+
+        fn serialize_field_entry(
+            &self,
+            index: usize,
+            name: &'static str,
+            map: &mut dyn FieldMapSink,
+        ) -> Result<(), FieldSinkError> {
+            if self.fail_at == Some(index) {
+                return Err(FieldSinkError);
+            }
+            map.entry(name, &mut |sink| sink.unsigned(index as u64))
+        }
+    }
+
+    struct FailingWriter;
+
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn borrowed_layer_propagates_field_sink_error_across_both_sort_paths() {
+        static SMALL_FIELDS: [FieldSchema; 2] = [
+            FieldSchema {
+                name: "b",
+                aliases: &[],
+                kind: field::Kind::Unsigned,
+                derived: false,
+                required: false,
+                description: "second sorted field",
+                children: &[],
+            },
+            FieldSchema {
+                name: "a",
+                aliases: &[],
+                kind: field::Kind::Unsigned,
+                derived: false,
+                required: false,
+                description: "first sorted field",
+                children: &[],
+            },
+        ];
+        static SMALL_SCHEMA: Schema = Schema {
+            protocol: Id::new("small_failing_test"),
+            name: "SmallFailingTest",
+            fields: &SMALL_FIELDS,
+        };
+        static LARGE_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+            let count = STACK_FIELD_SORT_CAP + 1;
+            let fields: Vec<FieldSchema> = (0..count)
+                .map(|index| {
+                    let name: &'static str =
+                        Box::leak(format!("field_{:03}", count - 1 - index).into_boxed_str());
+                    FieldSchema {
+                        name,
+                        aliases: &[],
+                        kind: field::Kind::Unsigned,
+                        derived: false,
+                        required: false,
+                        description: "large schema test field",
+                        children: &[],
+                    }
+                })
+                .collect();
+            Schema {
+                protocol: Id::new("large_failing_test"),
+                name: "LargeFailingTest",
+                fields: Box::leak(fields.into_boxed_slice()),
+            }
+        });
+
+        for schema in [&SMALL_SCHEMA, &*LARGE_SCHEMA] {
+            let mut ok_packet = Packet::default();
+            ok_packet.push(FailingFieldLayer {
+                schema,
+                fail_at: None,
+            });
+            assert_matches_document(&ok_packet);
+
+            let io_error =
+                serde_json::to_writer(FailingWriter, &BorrowedPacket::new(&ok_packet)).unwrap_err();
+            assert!(io_error.is_io());
+
+            let mut failing_packet = Packet::default();
+            failing_packet.push(FailingFieldLayer {
+                schema,
+                fail_at: Some(0),
+            });
+            let error = serde_json::to_string(&BorrowedPacket::new(&failing_packet)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("layer field serialization aborted")
+            );
+        }
     }
 }

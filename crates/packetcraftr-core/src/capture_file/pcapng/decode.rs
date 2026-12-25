@@ -143,6 +143,7 @@ fn read_section_record<R: Read>(
             raw: header.raw.clone(),
         })),
         frame: None,
+        timestamp: None,
         packet_declares_fcs: false,
         format: Format::PcapNg,
         raw: header.raw,
@@ -210,7 +211,7 @@ pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>
     };
     if raw_header[..4] == PCAPNG_SECTION_HEADER {
         if let Some(remaining) = remaining_in_section.filter(|remaining| *remaining != 0) {
-            return Err(Error::SectionHeaderBeforeBoundary { remaining });
+            return Err(Error::SectionHeaderBeforeBoundary { remaining }.into());
         }
         return Ok(None);
     }

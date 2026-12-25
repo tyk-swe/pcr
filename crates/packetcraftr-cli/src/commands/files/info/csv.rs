@@ -10,26 +10,8 @@ fn format_duration(value: Duration) -> String {
     format!("{}.{:09}", value.as_secs(), value.subsec_nanos())
 }
 
-fn encode_record(fields: &[String]) -> String {
-    let mut record = String::new();
-    for (index, field) in fields.iter().enumerate() {
-        if index != 0 {
-            record.push(',');
-        }
-        if field.contains([',', '"', '\r', '\n']) {
-            record.push('"');
-            record.push_str(&field.replace('"', "\"\""));
-            record.push('"');
-        } else {
-            record.push_str(field);
-        }
-    }
-    record.push_str("\r\n");
-    record
-}
-
-fn write_row(fields: &[String]) -> Result<(), CliError> {
-    crate::publication::write_raw(encode_record(fields).as_bytes())
+fn write_row<S: AsRef<str>>(fields: &[S]) -> Result<(), CliError> {
+    crate::publication::write_raw(&crate::publication::csv::record(fields))
 }
 
 pub(super) fn write_header(mode: ScanMode) -> Result<(), CliError> {
@@ -73,8 +55,7 @@ pub(super) fn write_header(mode: ScanMode) -> Result<(), CliError> {
             "error",
         ],
     };
-    let owned: Vec<String> = columns.iter().map(|col| (*col).to_owned()).collect();
-    write_row(&owned)
+    write_row(columns)
 }
 
 pub(super) fn write_entry(mode: ScanMode, entry: &FileEntry) -> Result<(), CliError> {

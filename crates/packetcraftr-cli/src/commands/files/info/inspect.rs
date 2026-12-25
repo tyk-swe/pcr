@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use packetcraftr_core::capture_file::{
     self, Budget, CaptureHeader, Endianness as CoreEndianness, MetadataBlockKind,
-    PcapNgOption as CoreOption, RecordKind, Section as CoreSection,
+    PcapNgOption as CoreOption, RecordKind, Section as CoreSection, SourceTimestamp,
 };
 
 use super::output::{
@@ -131,13 +131,14 @@ pub(super) fn inspect_path(
     let mut packet_comments = 0_u64;
     let mut first_timestamp: Option<SystemTime> = None;
     let mut last_timestamp: Option<SystemTime> = None;
-    let mut previous_timestamp: Option<SystemTime> = None;
+    let mut previous_timestamp: Option<SourceTimestamp> = None;
     let mut strict_time_order = true;
 
     while let Some(record) = reader
         .next_record_flooring()
         .map_err(CliError::classified)?
     {
+        let source_timestamp = record.source_timestamp();
         match record.kind {
             RecordKind::Metadata(MetadataBlockKind::Section(section)) => {
                 section_endianness = section.endianness;
@@ -177,12 +178,14 @@ pub(super) fn inspect_path(
                             Some(current) => current.max(timestamp),
                             None => timestamp,
                         });
+                    }
+                    if let Some(source) = source_timestamp {
                         if let Some(previous) = previous_timestamp
-                            && timestamp <= previous
+                            && source <= previous
                         {
                             strict_time_order = false;
                         }
-                        previous_timestamp = Some(timestamp);
+                        previous_timestamp = Some(source);
                     }
                 }
             }

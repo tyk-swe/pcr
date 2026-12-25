@@ -1094,3 +1094,77 @@ fn next_initial_metadata_record_rejects_section_header_before_finite_boundary() 
         Err(Error::SectionHeaderBeforeBoundary { remaining: 64 })
     ));
 }
+
+#[test]
+fn source_timestamp_preserves_subnanosecond_and_cross_resolution_order() {
+    use crate::capture_file::{Interface, RecordKind, TimestampResolution};
+
+    let mut writer = Writer::pcapng_with_options(Vec::new(), Default::default()).unwrap();
+    let dec10 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(10),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let bin1 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Binary(1),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let dec9 = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(9),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+
+    let specs = [
+        (dec10, 2_001_u64),
+        (dec10, 2_009_u64),
+        (bin1, 1_u64),
+        (dec9, 500_000_000_u64),
+        (dec9, 500_000_001_u64),
+    ];
+    let mut offsets = Vec::with_capacity(specs.len());
+    for &(iface, _) in &specs {
+        let mut packet = frame(100, 0, 0xcc, 64);
+        packet.interface = Some(iface);
+        offsets.push(writer.get_ref().len());
+        writer.write_frame(&packet).unwrap();
+    }
+    let mut bytes = writer.into_inner();
+    for (offset, &(_, ticks)) in offsets.into_iter().zip(&specs) {
+        let mut wire_ticks = ticks.to_le_bytes();
+        wire_ticks.rotate_left(4);
+        bytes[offset + 12..offset + 20].copy_from_slice(&wire_ticks);
+    }
+
+    let mut reader = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    let mut timestamps = Vec::new();
+    while let Some(record) = reader.next_record_flooring().unwrap() {
+        if matches!(record.kind, RecordKind::Packet { .. }) {
+            timestamps.push(record.source_timestamp().unwrap());
+        }
+    }
+    assert_eq!(timestamps.len(), 5);
+    assert!(timestamps[0] < timestamps[1]);
+    assert!(timestamps[1] < timestamps[2]);
+    assert_eq!(timestamps[2], timestamps[3]);
+    assert!(timestamps[3] < timestamps[4]);
+}

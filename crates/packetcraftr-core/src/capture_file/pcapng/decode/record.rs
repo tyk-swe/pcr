@@ -114,6 +114,7 @@ fn decode_packet(
             options: parsed.options,
         },
         frame: Some(parsed.frame),
+        timestamp: parsed.timestamp,
         packet_declares_fcs: parsed.declares_fcs,
         format: Format::PcapNg,
         raw,
@@ -166,6 +167,7 @@ fn record(kind: RecordKind, frame: Option<Frame>, raw: Bytes) -> CaptureRecord {
     CaptureRecord {
         kind,
         frame,
+        timestamp: None,
         packet_declares_fcs: false,
         format: Format::PcapNg,
         raw,

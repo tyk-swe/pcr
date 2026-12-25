@@ -8446,7 +8446,8 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
     let mut capture = Vec::new();
     capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
     capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
-    capture.extend_from_slice(&make_epb(2_005, Some(b"sub-ns packet")));
+    capture.extend_from_slice(&make_epb(2_001, Some(b"sub-ns packet")));
+    capture.extend_from_slice(&make_epb(2_009, None));
     capture.extend_from_slice(&make_epb(10_000_003_005, None));
 
     let capture_file = dir.path().join("subnanosecond.pcapng");
@@ -8479,11 +8480,32 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
         serde_json::from_str(&assert_success(&run(&full_args), &full_args)).unwrap();
     let entry = &full_doc["result"]["files"][0];
     assert_eq!(entry["status"], "ok");
-    assert_eq!(entry["packets"], 2);
+    assert_eq!(entry["packets"], 3);
     assert_eq!(entry["packet_comments"], 1);
     assert_eq!(entry["first_timestamp"]["unix_seconds"], 123);
     assert_eq!(entry["first_timestamp"]["nanoseconds"], 200);
     assert_eq!(entry["last_timestamp"]["unix_seconds"], 124);
     assert_eq!(entry["last_timestamp"]["nanoseconds"], 300);
     assert_eq!(entry["strict_time_order"], true);
+
+    let mut reversed_subns = Vec::new();
+    reversed_subns.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    reversed_subns.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    reversed_subns.extend_from_slice(&make_epb(2_009, None));
+    reversed_subns.extend_from_slice(&make_epb(2_001, None));
+    let reversed_file = dir.path().join("subnanosecond-reversed.pcapng");
+    std::fs::write(&reversed_file, &reversed_subns).unwrap();
+    let reversed_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        reversed_file.to_str().unwrap(),
+    ];
+    let reversed_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&reversed_args), &reversed_args)).unwrap();
+    assert_eq!(
+        reversed_doc["result"]["files"][0]["strict_time_order"],
+        false
+    );
 }

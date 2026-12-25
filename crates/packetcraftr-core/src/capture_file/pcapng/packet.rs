@@ -11,12 +11,13 @@ use crate::capture_file::format::{Endianness, Format};
 use crate::capture_file::header::{Interface, PcapNgOption};
 use crate::capture_file::limits::ReaderLimits;
 use crate::capture_file::wire::{
-    PCAPNG_OPTION_EPB_FLAGS, Subnanosecond, align_to_usize, decode_u16, decode_u32,
-    pcapng_packet_bytes, timestamp_from_ticks, validate_declared_lengths,
+    PCAPNG_OPTION_EPB_FLAGS, SourceTimestamp, Subnanosecond, align_to_usize, decode_u16,
+    decode_u32, pcapng_packet_bytes, timestamp_from_ticks, validate_declared_lengths,
 };
 
 pub(in crate::capture_file) struct ParsedPacket {
     pub(in crate::capture_file) frame: Frame,
+    pub(in crate::capture_file) timestamp: Option<SourceTimestamp>,
     pub(in crate::capture_file) interface_id: u32,
     pub(in crate::capture_file) options: Vec<PcapNgOption>,
     pub(in crate::capture_file) declares_fcs: bool,
@@ -134,7 +135,7 @@ pub(in crate::capture_file) fn parse_timestamped_packet(
     let flags = flags
         .map(|value| decode_packet_flags(value, endianness))
         .transpose()?;
-    let timestamp = timestamp_from_ticks(
+    let (timestamp, source_timestamp) = timestamp_from_ticks(
         timestamp_ticks,
         interface.timestamp_resolution,
         interface.timestamp_offset,
@@ -164,6 +165,7 @@ pub(in crate::capture_file) fn parse_timestamped_packet(
     });
     Ok(ParsedPacket {
         frame,
+        timestamp: Some(source_timestamp),
         interface_id,
         options,
         declares_fcs: flags.is_some_and(|flags| flags & (0b1111 << 5) != 0),
@@ -232,6 +234,7 @@ pub(in crate::capture_file) fn parse_simple_packet(
     frame.interface = Some(interface_base);
     Ok(ParsedPacket {
         frame,
+        timestamp: None,
         interface_id: 0,
         options: Vec::new(),
         declares_fcs: false,

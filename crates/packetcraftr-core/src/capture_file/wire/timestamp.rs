@@ -1,11 +1,145 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cmp::Ordering;
 use std::time::SystemTime;
 
 use crate::capture_file::error::Error;
 use crate::capture_file::format::{Format, TimestampResolution};
 use crate::frame::{time_from_unix, unix_floor};
+
+/// Exact source packet timestamp preserving the interface's native tick resolution.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceTimestamp {
+    whole_seconds: i128,
+    fractional_ticks: u64,
+    resolution: TimestampResolution,
+}
+
+impl SourceTimestamp {
+    pub(in crate::capture_file) const fn from_unix_nanos(
+        whole_seconds: i128,
+        nanoseconds: u32,
+    ) -> Self {
+        Self {
+            whole_seconds,
+            fractional_ticks: nanoseconds as u64,
+            resolution: TimestampResolution::Decimal(9),
+        }
+    }
+}
+
+impl Ord for SourceTimestamp {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.whole_seconds.cmp(&other.whole_seconds).then_with(|| {
+            compare_fractions(
+                self.fractional_ticks,
+                self.resolution,
+                other.fractional_ticks,
+                other.resolution,
+            )
+        })
+    }
+}
+
+impl PartialOrd for SourceTimestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SourceTimestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SourceTimestamp {}
+
+fn compare_fractions(
+    a_num: u64,
+    a_res: TimestampResolution,
+    b_num: u64,
+    b_res: TimestampResolution,
+) -> Ordering {
+    if a_num == 0 || b_num == 0 || a_res == b_res {
+        return a_num.cmp(&b_num);
+    }
+    match (a_res, b_res) {
+        (TimestampResolution::Decimal(ea), TimestampResolution::Decimal(eb)) => {
+            compare_same_base(a_num, ea, b_num, eb, 10, 19)
+        }
+        (TimestampResolution::Binary(ea), TimestampResolution::Binary(eb)) => {
+            compare_same_base(a_num, ea, b_num, eb, 2, 63)
+        }
+        (TimestampResolution::Decimal(ed), TimestampResolution::Binary(eb)) => {
+            compare_decimal_vs_binary(a_num, ed, b_num, eb)
+        }
+        (TimestampResolution::Binary(eb), TimestampResolution::Decimal(ed)) => {
+            compare_decimal_vs_binary(b_num, ed, a_num, eb).reverse()
+        }
+    }
+}
+
+fn compare_same_base(a_num: u64, ea: u8, b_num: u64, eb: u8, base: u128, max_diff: u8) -> Ordering {
+    if ea > eb {
+        return compare_same_base(b_num, eb, a_num, ea, base, max_diff).reverse();
+    }
+    let diff = eb - ea;
+    if diff > max_diff {
+        return Ordering::Greater;
+    }
+    let scaled = u128::from(a_num) * base.pow(u32::from(diff));
+    scaled.cmp(&u128::from(b_num))
+}
+
+fn compare_decimal_vs_binary(d_num: u64, ed: u8, b_num: u64, eb: u8) -> Ordering {
+    // Compare d_num * 2^eb against b_num * 10^ed after canceling shared factors of 2.
+    // Exponents are at most 127 (7-bit if_tsresol), so both products fit in 512 bits.
+    let mut lhs = [0_u64; 8];
+    lhs[0] = d_num;
+    shl_512(&mut lhs, u32::from(eb.saturating_sub(ed)));
+
+    let mut rhs = [0_u64; 8];
+    rhs[0] = b_num;
+    shl_512(&mut rhs, u32::from(ed.saturating_sub(eb)));
+    let mut rem = u32::from(ed);
+    while rem > 0 {
+        let step = rem.min(27);
+        mul_u64_512(&mut rhs, 5_u64.pow(step));
+        rem -= step;
+    }
+
+    lhs.iter().rev().cmp(rhs.iter().rev())
+}
+
+fn shl_512(words: &mut [u64; 8], bits: u32) {
+    let word_shift = (bits / 64) as usize;
+    let bit_shift = bits % 64;
+    if word_shift >= words.len() {
+        words.fill(0);
+        return;
+    }
+    for i in (word_shift..words.len()).rev() {
+        let low = words[i - word_shift] << bit_shift;
+        let high = if bit_shift != 0 && i > word_shift {
+            words[i - word_shift - 1] >> (64 - bit_shift)
+        } else {
+            0
+        };
+        words[i] = low | high;
+    }
+    words[..word_shift].fill(0);
+}
+
+fn mul_u64_512(words: &mut [u64; 8], factor: u64) {
+    let mut carry = 0_u128;
+    for word in words.iter_mut() {
+        let product = u128::from(*word) * u128::from(factor) + carry;
+        *word = product as u64;
+        carry = product >> 64;
+    }
+}
 
 impl TimestampResolution {
     pub(in crate::capture_file) fn ticks_per_second(self) -> Option<u128> {
@@ -59,8 +193,8 @@ pub(in crate::capture_file) fn timestamp_from_ticks(
     resolution: TimestampResolution,
     offset_seconds: i64,
     subnanosecond: Subnanosecond,
-) -> Result<SystemTime, Error> {
-    let (whole_seconds, nanoseconds) = match resolution.ticks_per_second() {
+) -> Result<(SystemTime, SourceTimestamp), Error> {
+    let (whole_seconds, fractional_ticks, nanoseconds) = match resolution.ticks_per_second() {
         Some(exact_ticks_per_second) => {
             // A power that fits in u128 is never zero, so every division below is defined.
             let wide_ticks = u128::from(ticks);
@@ -79,7 +213,8 @@ pub(in crate::capture_file) fn timestamp_from_ticks(
             }
             // scaled is a sub-second remainder times one billion, so the quotient fits u32
             let nanoseconds = (scaled / exact_ticks_per_second) as u32;
-            (whole_seconds, nanoseconds)
+            // remainder <= ticks <= u64::MAX
+            (whole_seconds, remainder as u64, nanoseconds)
         }
         None => {
             // A denominator beyond u128 dwarfs any u64 timestamp, so only zero ticks are exact.
@@ -89,14 +224,20 @@ pub(in crate::capture_file) fn timestamp_from_ticks(
                     field: "sub-nanosecond timestamp",
                 });
             }
-            (0, 0)
+            (0, ticks, 0)
         }
     };
     let unix_seconds = i128::try_from(whole_seconds)
         .ok()
         .and_then(|seconds| seconds.checked_add(i128::from(offset_seconds)))
         .ok_or_else(out_of_range)?;
-    system_time_from_signed_unix(unix_seconds, nanoseconds)
+    let system_time = system_time_from_signed_unix(unix_seconds, nanoseconds)?;
+    let source = SourceTimestamp {
+        whole_seconds: unix_seconds,
+        fractional_ticks,
+        resolution,
+    };
+    Ok((system_time, source))
 }
 
 pub(in crate::capture_file) fn timestamp_to_ticks(

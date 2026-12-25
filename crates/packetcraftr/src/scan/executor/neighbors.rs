@@ -442,7 +442,9 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 });
                 continue;
             }
-            let item_deadline = item.host_budget.and_then(|budget| budget.resolve_at(now));
+            let item_deadline = item
+                .host_budget
+                .and_then(|budget| budget.deadline_for(None));
             let scoped = item_deadline
                 .map(|hd| {
                     deadline
@@ -457,7 +459,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         if item_deadline.is_some_and(|hd| self.client.now() >= hd) {
                             immediate.push(NextHopMemberOutcome {
                                 index: item.index,
-                                started_at: Some(now),
+                                started_at: None,
                                 outcome: NextHopBatchOutcome::HostExpired,
                             });
                             continue;

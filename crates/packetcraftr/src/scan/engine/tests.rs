@@ -87,6 +87,7 @@ struct MockLanState {
     unrelated_on_arp: Vec<packetcraftr_core::frame::Frame>,
     fail_arp_for: Option<Ipv4Addr>,
     gateway_overrides: HashMap<Ipv4Addr, Ipv4Addr>,
+    route_lookup_delays: HashMap<Ipv4Addr, Duration>,
     queued: std::collections::VecDeque<packetcraftr_netio::capture::Captured>,
     received_frames_per_session: u64,
     wait_out_idle_polls: bool,
@@ -181,6 +182,13 @@ impl packetcraftr_netio::route::Provider for MockLanProviders {
     ) -> Result<packetcraftr_netio::route::Decision, Self::Error> {
         use packetcraftr_netio::link::Capability;
         use packetcraftr_netio::route::{Decision, Scope, SelectionReason};
+        let delay = match destination {
+            IpAddr::V4(ipv4) => self.state.lock().unwrap().route_lookup_delays.remove(&ipv4),
+            IpAddr::V6(_) => None,
+        };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
         let interface = match &self.second_interface {
             Some((id, address)) if destination == IpAddr::V4(*address) => id.clone(),
             _ => self.interface.clone(),
@@ -1460,4 +1468,120 @@ fn batch_errors_preserve_failing_non_anchor_target() {
     assert_eq!(failed_addr, IpAddr::V4(second_routed));
     assert_ne!(failed_addr, IpAddr::V4(first_routed));
     assert_ne!(failed_addr, IpAddr::V4(first_lan));
+}
+
+#[test]
+fn slow_route_preflight_does_not_expire_start_on_send_adaptive_host() {
+    use crate::probe::Endpoint;
+    use crate::scan::executor::{ClientExecutor, NeighborTarget, NextHopBatchOutcome};
+    use crate::scan::{Collector, Limits, TcpScan, discovery};
+    use crate::target::Family;
+    use packetcraftr_core::protocol::builtin;
+
+    let target_ip = Ipv4Addr::new(192, 0, 2, 30);
+    let target_mac = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x30]);
+    let observed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+    let host_timeout = Duration::from_millis(40);
+    let preflight_delay = Duration::from_millis(80);
+
+    let state = Arc::new(std::sync::Mutex::new(MockLanState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.replies.insert(target_ip, (target_mac, observed));
+        guard.route_lookup_delays.insert(target_ip, preflight_delay);
+    }
+
+    let providers = MockLanProviders {
+        interface: packetcraftr_netio::interface::Id {
+            index: 1,
+            name: "eth0".to_owned(),
+        },
+        source_ip: Ipv4Addr::new(192, 0, 2, 1),
+        source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        gateway: None,
+        second_interface: None,
+        state: Arc::clone(&state),
+    };
+    let client = Client::new(
+        builtin::registry(),
+        allow_destinations(&["192.0.2.30"]),
+        crate::ProviderSet::packet(
+            providers.clone(),
+            providers.clone(),
+            providers.clone(),
+            providers,
+        )
+        .with_resolver(crate::target::SystemResolver),
+    );
+    let timeout = Duration::from_millis(20);
+    let request = Request {
+        max_in_flight: 1,
+        targets: selection_of(&["192.0.2.30"]),
+        target_sources: Vec::new(),
+        endpoints: vec![Endpoint::Tcp { port: 80 }],
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options {
+            mode: discovery::Mode::Skipped,
+            neighbor: false,
+            probes: Vec::new(),
+            unresponsive: discovery::Unresponsive::Skip,
+        },
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 1,
+        adaptive: Some(Adaptive {
+            min_timeout: timeout,
+            max_timeout: timeout,
+            min_window: 1,
+            initial_window: 1,
+            host_timeout,
+            retry_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        }),
+        timeout,
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+
+    let report = client
+        .scan(request.clone(), &mut Collector::default())
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.arp_requests, vec![target_ip]);
+        assert_eq!(guard.ipv4_probes, vec![(target_mac, target_ip)]);
+    }
+    assert_eq!(report.stats.packets_attempted, 2);
+
+    state
+        .lock()
+        .unwrap()
+        .route_lookup_delays
+        .insert(target_ip, preflight_delay);
+    let operation = crate::engine::operation::Operation::new(&client, Duration::from_secs(2));
+    let mut executor = ClientExecutor::new(&client, &request, &operation);
+    let selected = SelectedAddress::new(IpAddr::V4(target_ip));
+    let deadline = Deadline::new(Duration::from_secs(2));
+    let prepared = executor
+        .prepare_next_hops(
+            &[NeighborTarget {
+                index: 0,
+                target: &selected,
+                host_budget: Some(crate::neighbor::HostBudget::deadline(
+                    Instant::now() + host_timeout,
+                )),
+            }],
+            &deadline,
+        )
+        .unwrap();
+    assert!(prepared.batches.is_empty());
+    assert_eq!(prepared.immediate.len(), 1);
+    assert!(matches!(
+        prepared.immediate[0].outcome,
+        NextHopBatchOutcome::HostExpired
+    ));
 }

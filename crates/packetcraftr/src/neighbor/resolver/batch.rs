@@ -79,7 +79,7 @@ impl HostBudget {
         }
     }
 
-    pub(crate) fn resolve_at(self, started_at: Instant) -> Option<Instant> {
+    fn resolve_at(self, started_at: Instant) -> Option<Instant> {
         match self {
             Self::Deadline(deadline) => Some(deadline),
             Self::StartOnSend { duration, floor } => {

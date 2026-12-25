@@ -85,6 +85,7 @@ struct MockLanState {
     replies: HashMap<Ipv4Addr, (MacAddress, std::time::SystemTime)>,
     queued: std::collections::VecDeque<packetcraftr_netio::capture::Captured>,
     received_frames_per_session: u64,
+    wait_out_idle_polls: bool,
 }
 
 #[derive(Clone)]
@@ -93,6 +94,7 @@ struct MockLanProviders {
     source_ip: Ipv4Addr,
     source_mac: MacAddress,
     gateway: Option<Ipv4Addr>,
+    second_interface: Option<(packetcraftr_netio::interface::Id, Ipv4Addr)>,
     state: Arc<std::sync::Mutex<MockLanState>>,
 }
 
@@ -143,16 +145,19 @@ impl packetcraftr_netio::interface::Provider for MockLanProviders {
         _: &Deadline,
     ) -> Result<Vec<packetcraftr_netio::interface::Info>, packetcraftr_netio::interface::Error>
     {
-        Ok(vec![packetcraftr_netio::interface::Info {
-            id: self.interface.clone(),
-            description: None,
-            mac_address: Some(self.source_mac),
-            addresses: Vec::new(),
-            flags: Default::default(),
-            mtu: Some(1500),
-            capability: packetcraftr_netio::link::Capability::Layer2,
-            link_type: packetcraftr_core::frame::LinkType::ETHERNET,
-        }])
+        Ok(std::iter::once(&self.interface)
+            .chain(self.second_interface.as_ref().map(|(id, _)| id))
+            .map(|id| packetcraftr_netio::interface::Info {
+                id: id.clone(),
+                description: None,
+                mac_address: Some(self.source_mac),
+                addresses: Vec::new(),
+                flags: Default::default(),
+                mtu: Some(1500),
+                capability: packetcraftr_netio::link::Capability::Layer2,
+                link_type: packetcraftr_core::frame::LinkType::ETHERNET,
+            })
+            .collect())
     }
 }
 
@@ -161,15 +166,19 @@ impl packetcraftr_netio::route::Provider for MockLanProviders {
 
     fn lookup_with_preferences(
         &self,
-        _destination: IpAddr,
+        destination: IpAddr,
         _: Option<&packetcraftr_netio::interface::Id>,
         _: Option<IpAddr>,
         _: &Deadline,
     ) -> Result<packetcraftr_netio::route::Decision, Self::Error> {
         use packetcraftr_netio::link::Capability;
         use packetcraftr_netio::route::{Decision, Scope, SelectionReason};
+        let interface = match &self.second_interface {
+            Some((id, address)) if destination == IpAddr::V4(*address) => id.clone(),
+            _ => self.interface.clone(),
+        };
         Ok(Decision {
-            interface: self.interface.clone(),
+            interface,
             source_mac: Some(self.source_mac),
             selected_source: Some(IpAddr::V4(self.source_ip)),
             preferred_source: None,
@@ -236,9 +245,15 @@ impl packetcraftr_netio::capture::Session for MockLanSession {
 
     fn next_captured_frame(
         &mut self,
-        _: &Deadline,
+        deadline: &Deadline,
     ) -> Result<Option<packetcraftr_netio::capture::Captured>, packetcraftr_netio::Error> {
-        Ok(self.state.lock().unwrap().queued.pop_front())
+        let mut state = self.state.lock().unwrap();
+        let captured = state.queued.pop_front();
+        if captured.is_none() && state.wait_out_idle_polls {
+            drop(state);
+            std::thread::sleep(deadline.limit());
+        }
+        Ok(captured)
     }
 
     fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
@@ -324,6 +339,7 @@ fn routed_scan_deduplicates_shared_gateway_next_hop_requests() {
         source_ip: Ipv4Addr::new(192, 0, 2, 1),
         source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
         gateway: Some(gateway),
+        second_interface: None,
         state: Arc::clone(&state),
     };
     let targets = [
@@ -380,9 +396,7 @@ fn routed_scan_deduplicates_shared_gateway_next_hop_requests() {
     assert_eq!(report.hosts.len(), 4);
 
     let state = state.lock().unwrap();
-    // All 4 targets share the same gateway, so only 1 ARP request is sent.
     assert_eq!(state.arp_requests, vec![gateway]);
-    // Every target's scan probe was sent to the gateway's cached MAC address.
     assert_eq!(state.ipv4_probes.len(), 4);
     assert!(
         state
@@ -422,6 +436,7 @@ fn lan_neighbor_discovery_batches_capture_and_preserves_order_and_stats() {
         source_ip: Ipv4Addr::new(192, 0, 2, 1),
         source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
         gateway: None,
+        second_interface: None,
         state: Arc::clone(&state),
     };
     let targets = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13"];
@@ -464,10 +479,8 @@ fn lan_neighbor_discovery_batches_capture_and_preserves_order_and_stats() {
     let mut collector = Collector::default();
     let report = client.scan(request, &mut collector).unwrap();
 
-    // Exactly 1 capture session was armed for the entire 4-target, 2-attempt discovery.
     assert_eq!(state.lock().unwrap().armed_captures, 1);
 
-    // Host records preserve exact target selection order and observed_at timestamps.
     let addresses: Vec<IpAddr> = report.hosts.iter().map(|host| host.address).collect();
     assert_eq!(
         addresses,
@@ -503,4 +516,91 @@ fn lan_neighbor_discovery_batches_capture_and_preserves_order_and_stats() {
     assert_eq!(report.stats.capture.received_frames, 2);
     // 1 attempt each for ip1 & ip3, 2 attempts each for ip2 & ip4 = 6 total ARP requests.
     assert_eq!(report.stats.packets_attempted, 6);
+}
+
+#[test]
+fn adaptive_host_timeout_starts_when_its_interface_batch_does() {
+    use crate::scan::{Collector, Limits, TcpScan, discovery};
+    use crate::target::Family;
+    use packetcraftr_core::protocol::builtin;
+
+    let first = Ipv4Addr::new(192, 0, 2, 10);
+    let second = Ipv4Addr::new(192, 0, 2, 20);
+    let state = Arc::new(std::sync::Mutex::new(MockLanState {
+        wait_out_idle_polls: true,
+        ..MockLanState::default()
+    }));
+    let providers = MockLanProviders {
+        interface: packetcraftr_netio::interface::Id {
+            index: 1,
+            name: "eth0".to_owned(),
+        },
+        source_ip: Ipv4Addr::new(192, 0, 2, 1),
+        source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        gateway: None,
+        second_interface: Some((
+            packetcraftr_netio::interface::Id {
+                index: 2,
+                name: "eth1".to_owned(),
+            },
+            second,
+        )),
+        state: Arc::clone(&state),
+    };
+    let targets = ["192.0.2.10", "192.0.2.20"];
+    let client = Client::new(
+        builtin::registry(),
+        allow_destinations(&targets),
+        crate::ProviderSet::packet(
+            providers.clone(),
+            providers.clone(),
+            providers.clone(),
+            providers,
+        )
+        .with_resolver(crate::target::SystemResolver),
+    );
+    let timeout = Duration::from_millis(60);
+    let request = Request {
+        max_in_flight: 1,
+        targets: selection_of(&targets),
+        target_sources: Vec::new(),
+        endpoints: Vec::new(),
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options {
+            mode: discovery::Mode::Only,
+            neighbor: true,
+            probes: Vec::new(),
+            unresponsive: discovery::Unresponsive::Skip,
+        },
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 3,
+        adaptive: Some(Adaptive {
+            min_timeout: timeout,
+            max_timeout: timeout,
+            min_window: 1,
+            initial_window: 1,
+            host_timeout: timeout * 2,
+            retry_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        }),
+        timeout,
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+
+    client.scan(request, &mut Collector::default()).unwrap();
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.armed_captures, 2);
+    assert!(state.arp_requests.contains(&first));
+    assert!(
+        state.arp_requests.contains(&second),
+        "the second interface's host expired before its batch began: {:?}",
+        state.arp_requests
+    );
 }

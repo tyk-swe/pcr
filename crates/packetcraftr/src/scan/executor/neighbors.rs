@@ -44,6 +44,23 @@ impl NeighborInterfaceBatch {
     fn anchor_address(&self) -> IpAddr {
         self.entries[0].members[0].target.address
     }
+
+    pub(crate) fn start_hosts(&mut self, mut start: impl FnMut(usize) -> Option<Instant>) {
+        for entry in &mut self.entries {
+            for member in &mut entry.members {
+                member.host_deadline = start(member.index);
+            }
+            entry.host_deadline = latest_host_deadline(&entry.members);
+        }
+    }
+}
+
+fn latest_host_deadline(members: &[BatchMember]) -> Option<Instant> {
+    members
+        .iter()
+        .map(|member| member.host_deadline)
+        .reduce(|left, right| left.zip(right).map(|(left, right)| left.max(right)))
+        .flatten()
 }
 
 pub(crate) struct PreparedNeighborDiscovery {

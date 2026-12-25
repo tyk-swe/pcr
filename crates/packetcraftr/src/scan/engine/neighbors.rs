@@ -11,25 +11,38 @@ use crate::probe::enforce_deadline;
 use crate::providers::PacketProviders;
 use crate::scan::Error;
 use crate::scan::discovery::{self, Composer};
-use crate::scan::executor::{NeighborTarget, NextHopBatchOutcome};
+use crate::scan::executor::{NeighborInterfaceBatch, NeighborTarget, NextHopBatchOutcome};
 use crate::target::SelectedAddress;
 
 use super::Prober;
 use super::Scheduler;
 use super::pipelined::add_stats;
 
-/// Marks `host` started and returns `Err(())` when it has already expired.
-fn start_host(
+/// Returns `target`'s host without starting it, or `Err(())` when it has
+/// already expired. A host starts when its interface batch does, so an earlier
+/// interface's batch never spends a later one's host timeout.
+fn unexpired_host(
     scheduler: &mut Scheduler,
     target: &SelectedAddress,
     now: Instant,
 ) -> Result<Option<usize>, ()> {
     let host = scheduler.host_index(target);
-    scheduler.host_started(host, now);
     if scheduler.host_expired(host, now) {
         return Err(());
     }
     Ok(host)
+}
+
+fn start_batch_hosts(
+    scheduler: &mut Scheduler,
+    hosts: &[Option<usize>],
+    batch: &mut NeighborInterfaceBatch,
+    now: Instant,
+) {
+    batch.start_hosts(|index| {
+        scheduler.host_started(hosts[index], now);
+        host_deadline_at(scheduler, hosts[index], now)
+    });
 }
 
 fn host_deadline_at(scheduler: &Scheduler, host: Option<usize>, now: Instant) -> Option<Instant> {
@@ -57,7 +70,7 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
 
     for (index, target) in targets.iter().enumerate() {
         let now = prober.clock.now();
-        let Ok(host) = start_host(scheduler, target, now) else {
+        let Ok(host) = unexpired_host(scheduler, target, now) else {
             sendable[index] = false;
             continue;
         };
@@ -78,8 +91,10 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         .prepare_neighbor_discovery(&active_targets, prober.deadline)
         .map_err(|(address, source)| Error::Neighbor { address, source })?;
 
+    let now = prober.clock.now();
     let mut outcomes: Vec<Option<discovery::Neighbor>> = vec![None; targets.len()];
     for (index, neighbor) in prepared.immediate {
+        scheduler.host_started(hosts[index], now);
         outcomes[index] = Some(neighbor);
     }
 
@@ -89,7 +104,8 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         probes_per_second: request.probes_per_second,
     };
 
-    for batch in prepared.batches {
+    for mut batch in prepared.batches {
+        start_batch_hosts(scheduler, &hosts, &mut batch, prober.clock.now());
         prober.settle(stats)?;
         enforce_deadline::<Error>(prober.deadline)?;
         let executed = prober
@@ -149,7 +165,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
 
     for (index, target) in targets.iter().enumerate() {
         let now = prober.clock.now();
-        let Ok(host) = start_host(scheduler, target, now) else {
+        let Ok(host) = unexpired_host(scheduler, target, now) else {
             outcomes[index] = Some(ReachOutcome::HostExpired);
             continue;
         };
@@ -169,6 +185,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
 
         let now = prober.clock.now();
         for (index, outcome) in prepared.immediate {
+            scheduler.host_started(hosts[index], now);
             outcomes[index] = Some(match outcome {
                 NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
                 NextHopBatchOutcome::Silent(source) => ReachOutcome::Silent(source),
@@ -182,7 +199,8 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
         let max_in_flight = prober.request.max_in_flight.max(1);
         let probes_per_second = prober.request.probes_per_second;
 
-        for batch in prepared.batches {
+        for mut batch in prepared.batches {
+            start_batch_hosts(scheduler, &hosts, &mut batch, prober.clock.now());
             prober.settle(stats)?;
             enforce_deadline::<Error>(prober.deadline)?;
             let executed = prober

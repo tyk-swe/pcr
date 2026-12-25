@@ -309,6 +309,7 @@ where
         let mut last_sent_at: Option<Instant> = None;
         let mut next_send_at: Option<Instant> = None;
         let mut deadline_exhausted = false;
+        let burst_limit = BURST_POLL_INTERVAL.min(self.state.options.max_capture_queue_frames);
 
         for _round in 1..=options.max_attempts {
             if deadline_exhausted || deadline.live_remaining().is_err() {
@@ -438,7 +439,7 @@ where
                         .push(slot_idx);
 
                     burst_sent += 1;
-                    if !pacing_interval.is_zero() || burst_sent >= BURST_POLL_INTERVAL {
+                    if !pacing_interval.is_zero() || burst_sent >= burst_limit {
                         break;
                     }
                 }
@@ -455,16 +456,21 @@ where
                     && in_flight.len() < options.max_in_flight
                     && next_send_at.is_none_or(|next| now >= next);
                 if can_send_now {
-                    self.poll_once(
-                        anchor,
-                        slots,
-                        &mut in_flight,
-                        &mut in_flight_deadlines,
-                        &mut active_index,
-                        capture,
-                        &Deadline::immediate(cancellation.clone()),
-                        total_sent,
-                    )?;
+                    let queued = Deadline::immediate(cancellation.clone());
+                    for _ in 0..self.state.options.max_capture_queue_frames {
+                        if !self.poll_once(
+                            anchor,
+                            slots,
+                            &mut in_flight,
+                            &mut in_flight_deadlines,
+                            &mut active_index,
+                            capture,
+                            &queued,
+                            total_sent,
+                        )? {
+                            break;
+                        }
+                    }
                     continue;
                 }
 
@@ -549,8 +555,8 @@ where
                                 });
                             }
                         } else {
-                            // Capture session returned None without advancing the clock
-                            // (e.g. a mock silent capture): expire the entries due at wait_until.
+                            // A capture that returns early ends the attempts due by
+                            // `wait_until`, as the single-target resolver does.
                             expire_due(
                                 slots,
                                 &mut in_flight,

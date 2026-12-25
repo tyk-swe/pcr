@@ -119,6 +119,8 @@ Skills live in `.agents/skills/` as the canonical copy, with `.claude/skills/` a
 
 ## Pull requests
 
+Follow this draft-first lifecycle over the upstream `file-pr`, `full-send`, and `full-stop` skill instructions to open a non-draft PR immediately
+
 1. **Branch from latest default.** Pull the latest default branch (`git pull --ff-only`) and switch to a new feature branch before editing files. Open a **draft PR** as soon as the branch is up (`gh pr create --draft`).
 2. **Implement and request review.** Push your changes, update the draft PR title and body to match the diff, and comment `@codex review`. Keep the PR in draft.
 3. **Review loop.** For each `@codex review` response, verify every finding against the source:

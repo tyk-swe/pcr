@@ -188,8 +188,12 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
             scheduler.host_started(hosts[index], now);
             outcomes[index] = Some(match outcome {
                 NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
-                NextHopBatchOutcome::Silent(source) => {
-                    ReachOutcome::Silent(BoundaryError::from_error(source))
+                NextHopBatchOutcome::Silent(silent) => {
+                    ReachOutcome::Silent(BoundaryError::from_error(silent.into_not_found(
+                        Vec::new(),
+                        false,
+                        packetcraftr_netio::capture::Stats::default(),
+                    )))
                 }
                 NextHopBatchOutcome::HostExpired => {
                     let _ = scheduler.host_expired(hosts[index], now);
@@ -205,7 +209,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
             start_batch_hosts(scheduler, &hosts, &mut batch, prober.clock.now());
             prober.settle(stats)?;
             enforce_deadline::<Error>(prober.deadline)?;
-            let executed = prober
+            let mut executed = prober
                 .executor
                 .execute_next_hop_batch(batch, max_in_flight, probes_per_second, prober.deadline)
                 .map_err(|(address, source)| Error::Neighbor { address, source })?;
@@ -215,12 +219,12 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
                 prober.owed.owe(1, executed.last_sent_at);
             }
             let now = prober.clock.now();
-            for (index, outcome) in executed.outcomes {
+            for (index, outcome) in std::mem::take(&mut executed.outcomes) {
                 outcomes[index] = Some(match outcome {
                     NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
-                    NextHopBatchOutcome::Silent(source) => {
-                        ReachOutcome::Silent(BoundaryError::from_error(source))
-                    }
+                    NextHopBatchOutcome::Silent(silent) => ReachOutcome::Silent(
+                        BoundaryError::from_error(executed.take_silent_error(silent)),
+                    ),
                     NextHopBatchOutcome::HostExpired => {
                         let _ = scheduler.host_expired(hosts[index], now);
                         ReachOutcome::HostExpired

@@ -3,10 +3,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use packetcraftr_core::budget::Deadline;
 use packetcraftr_core::error::BoundaryError;
+use packetcraftr_core::frame::Frame;
+use packetcraftr_netio::capture;
 use packetcraftr_netio::interface;
 use packetcraftr_netio::link::Mode;
 
@@ -92,9 +95,36 @@ pub(crate) struct ExecutedNeighborDiscoveryBatch {
     pub(crate) last_sent_at: Option<Instant>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SilentNextHop {
+    interface: Arc<str>,
+    target: IpAddr,
+    attempts: u32,
+    request_bytes: usize,
+}
+
+impl SilentNextHop {
+    pub(crate) fn into_not_found(
+        self,
+        captured: Vec<Frame>,
+        evidence_truncated: bool,
+        capture_statistics: capture::Stats,
+    ) -> crate::neighbor::Error {
+        crate::neighbor::Error::NotFound {
+            interface: self.interface.to_string(),
+            target: self.target,
+            attempts: self.attempts,
+            request_bytes: self.request_bytes,
+            captured,
+            evidence_truncated,
+            capture_statistics,
+        }
+    }
+}
+
 pub(crate) enum NextHopBatchOutcome {
     Resolved,
-    Silent(crate::neighbor::Error),
+    Silent(SilentNextHop),
     HostExpired,
 }
 
@@ -107,6 +137,18 @@ pub(crate) struct ExecutedNextHopBatch {
     pub(crate) outcomes: Vec<(usize, NextHopBatchOutcome)>,
     pub(crate) stats: Stats,
     pub(crate) last_sent_at: Option<Instant>,
+    pub(crate) captured: Vec<Frame>,
+    pub(crate) evidence_truncated: bool,
+}
+
+impl ExecutedNextHopBatch {
+    pub(crate) fn take_silent_error(&mut self, silent: SilentNextHop) -> crate::neighbor::Error {
+        silent.into_not_found(
+            std::mem::take(&mut self.captured),
+            self.evidence_truncated,
+            self.stats.capture,
+        )
+    }
 }
 
 struct InterfaceGrouper {
@@ -530,20 +572,18 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                             self.requested.insert(member.target.key());
                         }
                     }
-                    let error = crate::neighbor::Error::NotFound {
-                        interface: entry.request.interface.name.clone(),
-                        target: entry.request.target,
-                        attempts,
-                        request_bytes,
-                        captured: resolution.captured.clone(),
-                        evidence_truncated: resolution.evidence_truncated,
-                        capture_statistics: resolution.stats.capture,
-                    };
+                    let interface: Arc<str> = Arc::from(entry.request.interface.name.as_str());
+                    let target = entry.request.target;
                     for member in entry.members {
                         let outcome = if member.host_deadline.is_some_and(|hd| completed_at >= hd) {
                             NextHopBatchOutcome::HostExpired
                         } else {
-                            NextHopBatchOutcome::Silent(error.clone())
+                            NextHopBatchOutcome::Silent(SilentNextHop {
+                                interface: Arc::clone(&interface),
+                                target,
+                                attempts,
+                                request_bytes,
+                            })
                         };
                         outcomes.push((member.index, outcome));
                     }
@@ -567,6 +607,8 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             outcomes,
             stats: resolution.stats,
             last_sent_at: resolution.last_sent_at,
+            captured: resolution.captured,
+            evidence_truncated: resolution.evidence_truncated,
         })
     }
 }

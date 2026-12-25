@@ -649,8 +649,10 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
     use packetcraftr_core::frame::{Frame, LinkType};
     use packetcraftr_core::protocol::builtin;
 
-    let gateway = Ipv4Addr::new(192, 0, 2, 254);
-    let target_ip = Ipv4Addr::new(198, 51, 100, 10);
+    let gateway1 = Ipv4Addr::new(192, 0, 2, 254);
+    let gateway2 = Ipv4Addr::new(192, 0, 2, 253);
+    let target1 = Ipv4Addr::new(198, 51, 100, 10);
+    let target2 = Ipv4Addr::new(198, 51, 100, 11);
     let unrelated = Frame::new(
         None,
         LinkType::ETHERNET,
@@ -658,11 +660,12 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
     )
     .unwrap();
     let state = Arc::new(std::sync::Mutex::new(MockLanState::default()));
-    state
-        .lock()
-        .unwrap()
-        .unrelated_on_arp
-        .push(unrelated.clone());
+    {
+        let mut guard = state.lock().unwrap();
+        guard.unrelated_on_arp.push(unrelated.clone());
+        guard.gateway_overrides.insert(target1, gateway1);
+        guard.gateway_overrides.insert(target2, gateway2);
+    }
 
     let providers = MockLanProviders {
         interface: packetcraftr_netio::interface::Id {
@@ -671,14 +674,19 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
         },
         source_ip: Ipv4Addr::new(192, 0, 2, 1),
         source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
-        gateway: Some(gateway),
+        gateway: None,
         second_interface: None,
         state: Arc::clone(&state),
     };
-    let targets = ["198.51.100.10"];
+    let targets = ["198.51.100.10", "198.51.100.11"];
     let client = Client::new(
         builtin::registry(),
-        allow_destinations(&["198.51.100.10", "192.0.2.254"]),
+        allow_destinations(&[
+            "198.51.100.10",
+            "198.51.100.11",
+            "192.0.2.254",
+            "192.0.2.253",
+        ]),
         crate::ProviderSet::packet(
             providers.clone(),
             providers.clone(),
@@ -708,51 +716,82 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
     };
     let operation = crate::engine::operation::Operation::new(&client, Duration::from_secs(1));
     let mut executor = ClientExecutor::new(&client, &request, &operation);
-    let selected = SelectedAddress::new(IpAddr::V4(target_ip));
+    let selected1 = SelectedAddress::new(IpAddr::V4(target1));
+    let selected2 = SelectedAddress::new(IpAddr::V4(target2));
     let deadline = Deadline::new(Duration::from_secs(1));
     let prepared = executor
         .prepare_next_hops(
-            &[NeighborTarget {
-                index: 0,
-                target: &selected,
-                host_deadline: None,
-            }],
+            &[
+                NeighborTarget {
+                    index: 0,
+                    target: &selected1,
+                    host_deadline: None,
+                },
+                NeighborTarget {
+                    index: 1,
+                    target: &selected2,
+                    host_deadline: None,
+                },
+            ],
             &deadline,
         )
         .unwrap();
     assert_eq!(prepared.batches.len(), 1);
 
     let batch = prepared.batches.into_iter().next().unwrap();
-    let executed = executor
+    let mut executed = executor
         .execute_next_hop_batch(batch, 2, None, &deadline)
         .unwrap();
-    assert_eq!(executed.outcomes.len(), 1);
-    match &executed.outcomes[0].1 {
-        NextHopBatchOutcome::Silent(error) => {
-            let crate::neighbor::Error::NotFound {
-                captured,
-                evidence_truncated,
-                capture_statistics,
-                ..
-            } = error
-            else {
-                panic!("expected NotFound error, got {error:?}");
-            };
+    assert_eq!(executed.outcomes.len(), 2);
+    assert_eq!(executed.captured.len(), 1);
+    assert_eq!(executed.captured[0].bytes(), unrelated.bytes());
+    assert!(!executed.evidence_truncated);
+    assert_eq!(executed.stats.capture.received_frames, 1);
+
+    let mut outcomes = std::mem::take(&mut executed.outcomes).into_iter();
+    let (_, first) = outcomes.next().unwrap();
+    let (_, second) = outcomes.next().unwrap();
+    let NextHopBatchOutcome::Silent(first_silent) = first else {
+        panic!("expected first silent next-hop outcome");
+    };
+    let NextHopBatchOutcome::Silent(second_silent) = second else {
+        panic!("expected second silent next-hop outcome");
+    };
+
+    let first_error = executed.take_silent_error(first_silent);
+    match &first_error {
+        crate::neighbor::Error::NotFound {
+            target,
+            captured,
+            evidence_truncated,
+            capture_statistics,
+            ..
+        } => {
+            assert_eq!(*target, IpAddr::V4(gateway1));
             assert_eq!(captured.len(), 1);
             assert_eq!(captured[0].bytes(), unrelated.bytes());
             assert!(!evidence_truncated);
             assert_eq!(capture_statistics.received_frames, 1);
-            let exchange_stats = error.exchange_stats(Duration::ZERO).unwrap();
+            let exchange_stats = first_error.exchange_stats(Duration::ZERO).unwrap();
             assert_eq!(exchange_stats.capture.received_frames, 1);
         }
-        other => panic!(
-            "expected silent next-hop outcome, got {}",
-            match other {
-                NextHopBatchOutcome::Resolved => "Resolved",
-                NextHopBatchOutcome::HostExpired => "HostExpired",
-                NextHopBatchOutcome::Silent(_) => "Silent",
-            }
-        ),
+        other => panic!("expected NotFound error, got {other:?}"),
+    }
+    assert!(executed.captured.is_empty());
+
+    let second_error = executed.take_silent_error(second_silent);
+    match &second_error {
+        crate::neighbor::Error::NotFound {
+            target,
+            captured,
+            capture_statistics,
+            ..
+        } => {
+            assert_eq!(*target, IpAddr::V4(gateway2));
+            assert!(captured.is_empty());
+            assert_eq!(capture_statistics.received_frames, 1);
+        }
+        other => panic!("expected NotFound error, got {other:?}"),
     }
 }
 

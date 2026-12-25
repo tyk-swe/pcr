@@ -527,6 +527,139 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_dns_preserves_canonical_name_escaping_outside_qname() {
+        let escaped = Name::from_labels([
+            &b"my host"[..],
+            &b"a.b"[..],
+            &b"a\\032b"[..],
+            &b"\x00\x7f\xff"[..],
+            &b"example"[..],
+            &b"com"[..],
+        ])
+        .unwrap();
+        let canonical = escaped.to_string();
+        assert_eq!(
+            canonical,
+            "my\\032host.a\\046b.a\\092032b.\\000\\127\\255.example.com."
+        );
+
+        let mut dns = Dns::default();
+        dns.questions = vec![Question {
+            name: escaped.clone(),
+            query_type: 1,
+            class: 1,
+        }];
+        dns.answers = vec![
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Cname(escaped.clone()),
+            },
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Mx {
+                    preference: 10,
+                    exchange: escaped.clone(),
+                },
+            },
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Ptr(escaped.clone()),
+            },
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Srv {
+                    priority: 1,
+                    weight: 2,
+                    port: 443,
+                    target: escaped.clone(),
+                },
+            },
+        ];
+        dns.authorities = vec![
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Ns(escaped.clone()),
+            },
+            Record {
+                owner: escaped.clone(),
+                class: 1,
+                ttl: 60,
+                value: RecordValue::Soa {
+                    primary_name_server: escaped.clone(),
+                    responsible_mailbox: escaped,
+                    serial: 1,
+                    refresh: 2,
+                    retry: 3,
+                    expire: 4,
+                    minimum: 5,
+                },
+            },
+        ];
+
+        let mut packet = Packet::default();
+        packet.push(dns);
+        assert_matches_document(&packet);
+
+        let borrowed: serde_json::Value =
+            serde_json::to_value(BorrowedPacket::new(&packet)).unwrap();
+        let fields = &borrowed["layers"][0]["fields"];
+        assert_eq!(
+            fields["qname"]["value"][0]["value"],
+            "my host.a\\046b.a\\092032b.\\000\\127\\255.example.com."
+        );
+        assert_eq!(
+            fields["questions"]["value"][0]["value"]["name"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["answers"]["value"][0]["value"]["owner"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["answers"]["value"][0]["value"]["value"]["value"]["name"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["answers"]["value"][1]["value"]["value"]["value"]["exchange"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["answers"]["value"][2]["value"]["value"]["value"]["name"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["answers"]["value"][3]["value"]["value"]["value"]["target"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["authorities"]["value"][0]["value"]["owner"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["authorities"]["value"][0]["value"]["value"]["value"]["name"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["authorities"]["value"][1]["value"]["value"]["value"]["primary_name_server"]["value"],
+            canonical
+        );
+        assert_eq!(
+            fields["authorities"]["value"][1]["value"]["value"]["value"]["responsible_mailbox"]["value"],
+            canonical
+        );
+    }
+
+    #[test]
     fn borrowed_packet_matches_document_for_tcp_and_empty_layers() {
         let mut packet = Packet::default();
         packet.push(Ethernet::default());

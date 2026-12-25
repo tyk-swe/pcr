@@ -8266,9 +8266,35 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
     assert_eq!(stdin_doc["result"]["files"][0]["path"], "-");
     assert_eq!(stdin_doc["result"]["files"][0]["packets"], 1);
     assert_eq!(
+        stdin_doc["result"]["files"][0]["file_size"],
+        pcap_bytes.len() as u64
+    );
+    assert_eq!(
         stdin_doc["result"]["files"][0]["sha256"],
         sha256_hex(&pcap_bytes)
     );
+
+    let mut no_hash_stdin = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(["--output", "json", "files", "info", "--no-hash", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    no_hash_stdin
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&pcap_bytes)
+        .unwrap();
+    let no_hash_out = no_hash_stdin.wait_with_output().unwrap();
+    assert!(no_hash_out.status.success(), "{no_hash_out:?}");
+    let no_hash_doc: serde_json::Value = serde_json::from_str(&stdout(&no_hash_out)).unwrap();
+    assert_eq!(
+        no_hash_doc["result"]["files"][0]["file_size"],
+        pcap_bytes.len() as u64
+    );
+    assert!(no_hash_doc["result"]["files"][0].get("sha256").is_none());
 
     // OfflineCaptureLimitsArgs is enforced.
     let tls = capture_path("tls-handshake.pcapng");
@@ -8320,7 +8346,8 @@ fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
         6,
         &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
     ));
-    idb_body.extend_from_slice(&build_pcapng_option(11, b"tcp port 443"));
+    idb_body.extend_from_slice(&build_pcapng_option(11, b"\x00tcp port 443"));
+    idb_body.extend_from_slice(&build_pcapng_option(11, &[1, 0x06, 0x00, 0x00, 0x00]));
     idb_body.extend_from_slice(&build_pcapng_option(2989, &[0xde, 0xad, 0xbe, 0xef]));
     idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
 
@@ -8388,8 +8415,41 @@ fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
         "{text}"
     );
     assert!(
+        text.contains("  Option:            if_filter (11) = 0x0106000000"),
+        "{text}"
+    );
+    assert!(
         text.contains("  Option:            code 2989 = 0xdeadbeef"),
         "{text}"
+    );
+
+    let json_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+    ];
+    let json_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    let iface_options = json_doc["result"]["files"][0]["interfaces"][0]["options"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        iface_options[1],
+        serde_json::json!({
+            "code": 11,
+            "name": "if_filter",
+            "value": "tcp port 443"
+        })
+    );
+    assert_eq!(
+        iface_options[2],
+        serde_json::json!({
+            "code": 11,
+            "name": "if_filter",
+            "value_hex": "0106000000"
+        })
     );
 
     let header_text_args = [

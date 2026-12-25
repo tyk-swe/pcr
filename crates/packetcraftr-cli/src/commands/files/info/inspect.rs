@@ -37,6 +37,7 @@ pub(super) fn inspect_path(
         compression,
         file_size,
         fingerprint,
+        encoded_bytes,
     } = open_capture_for_info(control, path, options.limits, hash)?;
 
     let format = CaptureFormat::from(reader.format());
@@ -220,7 +221,10 @@ pub(super) fn inspect_path(
                 file_size.or(Some(source.encoded_bytes)),
             )
         }
-        None => (None, file_size),
+        None => (
+            None,
+            file_size.or_else(|| encoded_bytes.map(|counter| counter.bytes())),
+        ),
     };
 
     Ok(FileEntry {
@@ -305,6 +309,23 @@ fn encode_option(
     }
 }
 
+fn encode_interface_filter(option: &CoreOption) -> PcapNgOption {
+    let bytes = option.value.as_ref();
+    let (value, value_hex) = match bytes
+        .strip_prefix(&[0])
+        .and_then(|payload| std::str::from_utf8(payload).ok())
+    {
+        Some(text) => (Some(text.to_owned()), None),
+        None => (None, Some(compact_hex(bytes))),
+    };
+    PcapNgOption {
+        code: option.code,
+        name: interface_option_name(option.code).map(str::to_owned),
+        value,
+        value_hex,
+    }
+}
+
 fn build_section(section: &CoreSection) -> Section {
     let mut hardware = None;
     let mut os = None;
@@ -378,11 +399,11 @@ fn build_interface(
             15 => hardware = Some(decode_lossy_utf8(&option.value)),
             _ => {}
         }
-        options.push(encode_option(
-            option,
-            interface_option_name(option.code),
-            binary_hint,
-        ));
+        options.push(if option.code == 11 {
+            encode_interface_filter(option)
+        } else {
+            encode_option(option, interface_option_name(option.code), binary_hint)
+        });
     }
 
     Interface {

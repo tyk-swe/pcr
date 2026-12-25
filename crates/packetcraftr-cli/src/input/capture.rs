@@ -44,7 +44,7 @@ pub(crate) fn emit_truncation_warning_stderr(
 }
 
 use super::bounded::{InputKind, open_file, redirected_stdin};
-use super::fingerprint::{self, Fingerprint};
+use super::fingerprint::{self, ByteCounter, Fingerprint};
 use super::source::{Source, interrupted_or, is_stdin_path};
 use crate::command_options::OfflineCaptureLimits;
 use crate::errors::CliError;
@@ -123,6 +123,7 @@ pub(crate) struct CaptureInfoInput {
     pub(crate) compression: core::capture_file::compression::Format,
     pub(crate) file_size: Option<u64>,
     pub(crate) fingerprint: Option<Fingerprint>,
+    pub(crate) encoded_bytes: Option<ByteCounter>,
 }
 
 pub(crate) fn open_capture_for_info(
@@ -150,9 +151,11 @@ pub(crate) fn open_capture_for_info(
             compression,
             file_size,
             fingerprint: Some(fingerprint),
+            encoded_bytes: None,
         })
     } else {
-        let input = core::capture_file::compression::Input::new(source, compression_limits)
+        let (counted, encoded_bytes) = fingerprint::Counted::new(source);
+        let input = core::capture_file::compression::Input::new(counted, compression_limits)
             .map_err(|error| interrupted_or(control, CliError::classified(error)))?;
         let compression = input.format();
         let reader = bounded_reader(control, Box::new(input) as Box<dyn Read>, limits)?;
@@ -161,6 +164,7 @@ pub(crate) fn open_capture_for_info(
             compression,
             file_size,
             fingerprint: None,
+            encoded_bytes: Some(encoded_bytes),
         })
     }
 }

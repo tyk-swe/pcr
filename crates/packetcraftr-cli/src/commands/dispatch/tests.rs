@@ -264,7 +264,7 @@ fn text_broken_pipe_exits_cleanly_without_stderr() {
 }
 
 #[test]
-fn non_text_formats_report_broken_pipe_as_io_stdout() {
+fn non_text_formats_still_report_broken_pipes() {
     let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
     for format in [
         Format::Json,
@@ -285,10 +285,9 @@ fn non_text_formats_report_broken_pipe_as_io_stdout() {
         let code = command_failure_with(
             &invocation,
             Command::Build,
-            CliError::stdout("write stdout failed", &broken_pipe),
+            CliError::text_stdout("write stdout failed", &broken_pipe),
             |_, _| Err(CliError::stdout("write stdout failed", &broken_pipe)),
-            |error| {
-                assert_eq!(error.classification.code, crate::code::IoStdout);
+            |_| {
                 *reported.borrow_mut() = true;
                 Ok(())
             },

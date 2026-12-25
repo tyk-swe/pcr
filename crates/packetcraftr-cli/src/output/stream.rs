@@ -60,13 +60,30 @@ enum EncoderState {
 
 /// The output timeout covers one write, so a consumer must drain this much per timeout.
 pub(crate) const BATCH_BYTES: usize = 16 * 1024;
-const NDJSON_BATCH_BYTES: usize = 128 * 1024;
-const MAX_RECYCLED_BUFFER_BYTES: usize = NDJSON_BATCH_BYTES * 2;
+const FILE_BATCH_BYTES: usize = 128 * 1024;
+const MAX_RECYCLED_BUFFER_BYTES: usize = FILE_BATCH_BYTES * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputBatch {
+    None,
+    Stream,
+    RegularFile,
+}
+
+impl OutputBatch {
+    const fn limit(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Stream => Some(BATCH_BYTES),
+            Self::RegularFile => Some(FILE_BATCH_BYTES),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Batching {
     Off,
-    On,
+    On(usize),
     Refused,
 }
 
@@ -214,21 +231,24 @@ impl StreamEncoder {
 
     /// Records batch only while every input is a regular file nobody is watching. A pipe,
     /// socket or device can stall indefinitely and a terminal has a reader waiting, so both
-    /// must see each record promptly.
-    pub(crate) fn observe_input(&self, regular_file: bool) {
+    /// must see each record promptly. Non-terminal streams keep the 16 KiB ceiling so piped
+    /// consumers still receive progressive output, while regular-file destinations batch to
+    /// 128 KiB.
+    pub(crate) fn observe_input(&self, batch: OutputBatch) {
         let Ok(mut output) = self.output.lock() else {
             return;
         };
-        output.batching = match (output.batching, regular_file) {
-            (Batching::Refused, _) | (_, false) => Batching::Refused,
-            (Batching::Off | Batching::On, true) => Batching::On,
+        output.batching = match (output.batching, batch.limit()) {
+            (Batching::Refused, _) | (_, None) => Batching::Refused,
+            (Batching::Off, Some(limit)) => Batching::On(limit),
+            (Batching::On(current), Some(limit)) => Batching::On(current.min(limit)),
         };
     }
 
     pub(crate) fn batches_records(&self) -> bool {
         self.output
             .lock()
-            .is_ok_and(|output| output.batching == Batching::On)
+            .is_ok_and(|output| matches!(output.batching, Batching::On(_)))
     }
 
     pub(crate) fn emit_data_counted<T: StreamRecord>(
@@ -439,7 +459,7 @@ fn write_pending(
         rollback_pending(&mut output.pending, start_len);
         return Err(error);
     }
-    if batches(output, next_state) && output.pending.len() < NDJSON_BATCH_BYTES {
+    if batch_limit(output, next_state).is_some_and(|limit| output.pending.len() < limit) {
         output.state = next_state;
         return Ok(());
     }
@@ -494,13 +514,16 @@ fn rollback_pending(buffer: &mut Vec<u8>, start_len: usize) {
 fn recycle_buffer(mut buffer: Vec<u8>) -> Vec<u8> {
     buffer.clear();
     if buffer.capacity() > MAX_RECYCLED_BUFFER_BYTES {
-        return Vec::with_capacity(NDJSON_BATCH_BYTES);
+        return Vec::with_capacity(FILE_BATCH_BYTES);
     }
     buffer
 }
 
-fn batches(output: &EncoderOutput, next_state: EncoderState) -> bool {
-    output.batching == Batching::On && next_state == EncoderState::Open
+const fn batch_limit(output: &EncoderOutput, next_state: EncoderState) -> Option<usize> {
+    match (output.batching, next_state) {
+        (Batching::On(limit), EncoderState::Open) => Some(limit),
+        _ => None,
+    }
 }
 
 fn check_publication_budget(

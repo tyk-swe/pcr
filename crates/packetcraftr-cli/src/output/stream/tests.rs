@@ -412,7 +412,7 @@ fn regular_file_records_match_the_unbatched_stream_through_either_terminal() {
 
             let batched = CountingWriter::default();
             let stream = bounded_stream(&runtime, batched.clone());
-            stream.observe_input(true);
+            stream.observe_input(OutputBatch::RegularFile);
             emit_records(&stream, count);
             terminal(&stream);
             drop(stream);
@@ -431,7 +431,7 @@ fn expired_batch_admission_preserves_accepted_records_for_terminal_error() {
         let runtime = Runtime::new(1).unwrap();
         let writer = CountingWriter::default();
         let stream = bounded_stream(&runtime, writer.clone());
-        stream.observe_input(true);
+        stream.observe_input(OutputBatch::RegularFile);
         emit_records(&stream, 3);
         assert!(writer.published.lock().unwrap().is_empty());
 
@@ -443,7 +443,7 @@ fn expired_batch_admission_preserves_accepted_records_for_terminal_error() {
         let result = if complete {
             stream.complete_published(Published::new((), Vec::new()))
         } else {
-            stream.observe_input(false);
+            stream.observe_input(OutputBatch::None);
             stream.emit_published(Published::new(Data { value: 3 }, Vec::new()))
         };
         assert!(matches!(
@@ -486,7 +486,7 @@ fn regular_file_records_coalesce_their_writes() {
     let runtime = Runtime::new(1).unwrap();
     let writer = CountingWriter::default();
     let stream = bounded_stream(&runtime, writer.clone());
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::RegularFile);
     emit_records(&stream, 2000);
     stream
         .complete_published(Published::new((), Vec::new()))
@@ -495,13 +495,66 @@ fn regular_file_records_coalesce_their_writes() {
 }
 
 #[test]
+fn piped_stream_flushes_at_standard_batch_threshold() {
+    let payload = "p".repeat(BATCH_BYTES + 1024);
+
+    let runtime = Runtime::new(1).unwrap();
+    let file_writer = CountingWriter::default();
+    let file_stream = bounded_stream(&runtime, file_writer.clone());
+    file_stream.observe_input(OutputBatch::RegularFile);
+    file_stream
+        .emit_published(Published::new(
+            SizedData {
+                payload: payload.clone(),
+            },
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(file_writer.writes.load(Ordering::Relaxed), 0);
+    file_stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+    drop(file_stream);
+
+    for modes in [
+        &[OutputBatch::Stream][..],
+        &[OutputBatch::RegularFile, OutputBatch::Stream],
+    ] {
+        let runtime = Runtime::new(1).unwrap();
+        let pipe_writer = CountingWriter::default();
+        let pipe_stream = bounded_stream(&runtime, pipe_writer.clone());
+        for mode in modes {
+            pipe_stream.observe_input(*mode);
+        }
+        pipe_stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: payload.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(pipe_writer.writes.load(Ordering::Relaxed), 1);
+        pipe_stream
+            .complete_published(Published::new((), Vec::new()))
+            .unwrap();
+        drop(pipe_stream);
+    }
+}
+
+#[test]
 fn any_stalling_input_publishes_each_record_at_once() {
-    for inputs in [&[false][..], &[true, false], &[false, true]] {
+    for inputs in [
+        &[OutputBatch::None][..],
+        &[OutputBatch::RegularFile, OutputBatch::None],
+        &[OutputBatch::None, OutputBatch::RegularFile],
+        &[OutputBatch::Stream, OutputBatch::None],
+    ] {
         let runtime = Runtime::new(1).unwrap();
         let writer = CountingWriter::default();
         let stream = bounded_stream(&runtime, writer.clone());
-        for regular_file in inputs {
-            stream.observe_input(*regular_file);
+        for mode in inputs {
+            stream.observe_input(*mode);
         }
         emit_records(&stream, 1);
         assert!(!writer.published.lock().unwrap().is_empty());
@@ -527,7 +580,7 @@ fn stalled_consumer_still_fails_within_the_write_timeout_when_batching() {
         Duration::from_millis(50),
     )
     .unwrap();
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::Stream);
     let failed = (0..BATCH_BYTES).any(|value| {
         stream
             .emit_published(Published::new(Data { value }, Vec::new()))
@@ -555,7 +608,7 @@ fn batched_flushes_keep_pending_buffer_warm_and_cap_oversized_buffers() {
     let runtime = Runtime::new(1).unwrap();
     let writer = CountingWriter::default();
     let stream = bounded_stream(&runtime, writer.clone());
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::RegularFile);
 
     let chunk = "a".repeat(32 * 1024);
     for _ in 0..8 {
@@ -571,7 +624,7 @@ fn batched_flushes_keep_pending_buffer_warm_and_cap_oversized_buffers() {
     let flushes_after_warmup = writer.writes.load(Ordering::Relaxed);
     assert!(flushes_after_warmup >= 2);
     let warm_capacity = stream.output.lock().unwrap().pending.capacity();
-    assert!(warm_capacity >= NDJSON_BATCH_BYTES);
+    assert!(warm_capacity >= FILE_BATCH_BYTES);
     assert!(warm_capacity <= MAX_RECYCLED_BUFFER_BYTES);
 
     for _ in 0..8 {
@@ -586,7 +639,7 @@ fn batched_flushes_keep_pending_buffer_warm_and_cap_oversized_buffers() {
     }
     assert!(writer.writes.load(Ordering::Relaxed) > flushes_after_warmup);
     let retained_capacity = stream.output.lock().unwrap().pending.capacity();
-    assert!(retained_capacity >= NDJSON_BATCH_BYTES);
+    assert!(retained_capacity >= FILE_BATCH_BYTES);
     assert!(retained_capacity <= MAX_RECYCLED_BUFFER_BYTES);
 
     stream
@@ -675,7 +728,7 @@ fn rejected_oversized_records_release_expanded_pending_capacity() {
 
     let writer = CountingWriter::default();
     let stream = bounded_stream(&runtime, writer.clone());
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::RegularFile);
 
     stream
         .emit_published(Published::new(Data { value: 1 }, Vec::new()))

@@ -24,7 +24,7 @@ pub enum Error {
         protocol: crate::layer::Id,
         actual: crate::layer::Id,
     },
-    #[error("codec for {protocol} returned a layer that violates its reflective schema")]
+    #[error("codec for {protocol} returned a layer that failed protocol field validation")]
     InvalidLayer {
         protocol: crate::layer::Id,
         #[source]

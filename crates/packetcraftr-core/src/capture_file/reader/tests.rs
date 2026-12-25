@@ -659,6 +659,57 @@ fn truncated_error_remediation_mentions_allow_truncated() {
             .remediation
             .is_some_and(|hint| hint.contains("--allow-truncated"))
     );
+
+    // Truncated container headers cannot be recovered by --allow-truncated and
+    // must not suggest retrying with it.
+    let pcap_header = capture(Format::Pcap, &[]);
+    for cut in [2, 10] {
+        let error = Reader::with_limits(
+            Cursor::new(pcap_header[..cut].to_vec()),
+            ReaderLimits::default(),
+        )
+        .err()
+        .expect("truncated pcap header must fail");
+        assert!(
+            !error
+                .classification()
+                .remediation
+                .is_some_and(|hint| hint.contains("--allow-truncated")),
+            "pcap header cut at {cut} must not suggest --allow-truncated: {error:?}"
+        );
+    }
+
+    let pcapng_header = capture(Format::PcapNg, &[]);
+    for cut in [2, 6, 10, 16] {
+        let error = Reader::with_limits(
+            Cursor::new(pcapng_header[..cut].to_vec()),
+            ReaderLimits::default(),
+        )
+        .err()
+        .expect("truncated pcapng header must fail");
+        assert!(
+            !error
+                .classification()
+                .remediation
+                .is_some_and(|hint| hint.contains("--allow-truncated")),
+            "pcapng header cut at {cut} must not suggest --allow-truncated: {error:?}"
+        );
+    }
+
+    for malformed_context in ["pcapng packet options", "pcapng packet data"] {
+        let malformed = Error::Truncated {
+            context: malformed_context,
+            expected: 16,
+            actual: 4,
+        };
+        assert!(
+            !malformed
+                .classification()
+                .remediation
+                .is_some_and(|hint| hint.contains("--allow-truncated")),
+            "{malformed_context} must not suggest --allow-truncated"
+        );
+    }
 }
 
 fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {

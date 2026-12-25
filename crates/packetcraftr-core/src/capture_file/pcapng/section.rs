@@ -45,9 +45,30 @@ pub(in crate::capture_file) fn read_section_header_after_type<R: Read>(
     scratch: &mut Vec<u8>,
 ) -> Result<SectionHeader, Error> {
     let mut length = [0_u8; 4];
-    read_exact_counted(reader, &mut length, "pcapng section header length")?;
-    read_section_header_with_length(reader, length, max_size, max_options, None, scratch)
-        .map_err(RecordError::into_error)
+    read_exact_counted(reader, &mut length, "initial pcapng section header length")?;
+    read_section_header_with_length(reader, length, max_size, max_options, None, scratch).map_err(
+        |error| match error.into_error() {
+            Error::Truncated {
+                context: "pcapng byte-order magic",
+                expected,
+                actual,
+            } => Error::Truncated {
+                context: "initial pcapng byte-order magic",
+                expected,
+                actual,
+            },
+            Error::Truncated {
+                context: "pcapng section header",
+                expected,
+                actual,
+            } => Error::Truncated {
+                context: "initial pcapng section header",
+                expected,
+                actual,
+            },
+            other => other,
+        },
+    )
 }
 
 pub(in crate::capture_file) fn read_section_header_with_length<R: Read>(

@@ -336,7 +336,17 @@ impl Classified for Error {
                     "reduce the capture stream or deliberately raise its finite frame/byte budget",
                 ),
             ),
-            Self::Truncated { .. } | Self::SectionEndedEarly { .. } => Classification::new(
+            Self::Truncated {
+                context:
+                    "pcap packet header"
+                    | "pcap packet data"
+                    | "pcapng block header"
+                    | "pcapng block"
+                    | "pcapng byte-order magic"
+                    | "pcapng section header",
+                ..
+            }
+            | Self::SectionEndedEarly { .. } => Classification::new(
                 crate::error::Code::PacketCaptureFile,
                 Kind::Packet,
                 Some(

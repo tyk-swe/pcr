@@ -7353,3 +7353,55 @@ fn allow_truncated_marks_quic_and_http3_input_incomplete() {
             .is_empty()
     );
 }
+
+#[test]
+fn allow_truncated_emits_diagnostic_in_security_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut truncated = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    truncated.extend_from_slice(&[0xaa; 10]);
+    let path = dir.path().join("dns-tail-truncated.pcap");
+    std::fs::write(&path, &truncated).unwrap();
+    let path_str = path.to_str().unwrap();
+
+    let json_args = [
+        "--output",
+        "json",
+        "analyze",
+        "dns-anomalies",
+        path_str,
+        "--allow-truncated",
+    ];
+    let json_out = run(&json_args);
+    assert_success(&json_out, &json_args);
+    let json_doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_doc["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(json_doc["diagnostics"][0]["severity"], "warning");
+
+    let ndjson_args = [
+        "--output",
+        "ndjson",
+        "analyze",
+        "dns-anomalies",
+        path_str,
+        "--allow-truncated",
+    ];
+    let ndjson_out = run(&ndjson_args);
+    assert_success(&ndjson_out, &ndjson_args);
+    let events: Vec<serde_json::Value> = stdout(&ndjson_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let complete = events.last().expect("complete event");
+    assert_eq!(complete["event"], "complete");
+    assert_eq!(complete["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(complete["diagnostics"][0]["severity"], "warning");
+
+    let text_args = ["analyze", "dns-anomalies", path_str, "--allow-truncated"];
+    let text_out = run(&text_args);
+    assert_success(&text_out, &text_args);
+    assert!(
+        String::from_utf8_lossy(&text_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+}

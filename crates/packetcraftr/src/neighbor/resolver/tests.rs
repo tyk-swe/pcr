@@ -1619,7 +1619,7 @@ fn batched_resolution_fails_on_capture_overflow() {
         .unwrap_err();
     assert!(
         matches!(
-            error,
+            *error.source,
             Error::Io {
                 operation: "checking capture completeness",
                 ..

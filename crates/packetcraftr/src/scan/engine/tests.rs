@@ -86,7 +86,9 @@ struct MockLanState {
     reply_delays: HashMap<Ipv4Addr, Duration>,
     unrelated_on_arp: Vec<packetcraftr_core::frame::Frame>,
     fail_arp_for: Option<Ipv4Addr>,
+    fail_arp_for_source: Option<Ipv4Addr>,
     gateway_overrides: HashMap<Ipv4Addr, Ipv4Addr>,
+    source_overrides: HashMap<Ipv4Addr, Ipv4Addr>,
     route_lookup_delays: HashMap<Ipv4Addr, Duration>,
     queued: std::collections::VecDeque<packetcraftr_netio::capture::Captured>,
     received_frames_per_session: u64,
@@ -193,21 +195,24 @@ impl packetcraftr_netio::route::Provider for MockLanProviders {
             Some((id, address)) if destination == IpAddr::V4(*address) => id.clone(),
             _ => self.interface.clone(),
         };
-        let gateway = match destination {
-            IpAddr::V4(ipv4) => self
-                .state
-                .lock()
-                .unwrap()
-                .gateway_overrides
-                .get(&ipv4)
-                .copied()
-                .or(self.gateway),
-            IpAddr::V6(_) => self.gateway,
+        let (gateway, selected_source) = match destination {
+            IpAddr::V4(ipv4) => {
+                let guard = self.state.lock().unwrap();
+                (
+                    guard.gateway_overrides.get(&ipv4).copied().or(self.gateway),
+                    guard
+                        .source_overrides
+                        .get(&ipv4)
+                        .copied()
+                        .unwrap_or(self.source_ip),
+                )
+            }
+            IpAddr::V6(_) => (self.gateway, self.source_ip),
         };
         Ok(Decision {
             interface,
             source_mac: Some(self.source_mac),
-            selected_source: Some(IpAddr::V4(self.source_ip)),
+            selected_source: Some(IpAddr::V4(selected_source)),
             preferred_source: None,
             next_hop: gateway.map(IpAddr::V4),
             selection_reason: if gateway.is_some() {
@@ -234,8 +239,10 @@ impl packetcraftr_netio::transmit::Provider for MockLanProviders {
         let sent_at = report.timing().freshness_marker().monotonic();
         let mut state = self.state.lock().unwrap();
         if bytes.len() >= 42 && bytes[12..14] == [0x08, 0x06] {
+            let sender_ip = Ipv4Addr::new(bytes[28], bytes[29], bytes[30], bytes[31]);
             let target_ip = Ipv4Addr::new(bytes[38], bytes[39], bytes[40], bytes[41]);
-            if state.fail_arp_for == Some(target_ip) {
+            if state.fail_arp_for == Some(target_ip) || state.fail_arp_for_source == Some(sender_ip)
+            {
                 return Err(packetcraftr_netio::Error::Send {
                     message: "simulated transmit failure".to_owned(),
                     source: None,
@@ -1468,6 +1475,70 @@ fn batch_errors_preserve_failing_non_anchor_target() {
     assert_eq!(failed_addr, IpAddr::V4(second_routed));
     assert_ne!(failed_addr, IpAddr::V4(first_routed));
     assert_ne!(failed_addr, IpAddr::V4(first_lan));
+
+    let shared_gw = Ipv4Addr::new(192, 0, 2, 254);
+    let second_source = Ipv4Addr::new(192, 0, 2, 2);
+    let shared_state = Arc::new(std::sync::Mutex::new(MockLanState {
+        fail_arp_for_source: Some(second_source),
+        ..MockLanState::default()
+    }));
+    {
+        let mut guard = shared_state.lock().unwrap();
+        guard.gateway_overrides.insert(first_routed, shared_gw);
+        guard.gateway_overrides.insert(second_routed, shared_gw);
+        guard.source_overrides.insert(second_routed, second_source);
+    }
+    let shared_providers = MockLanProviders {
+        interface: packetcraftr_netio::interface::Id {
+            index: 1,
+            name: "eth0".to_owned(),
+        },
+        source_ip: Ipv4Addr::new(192, 0, 2, 1),
+        source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        gateway: None,
+        second_interface: None,
+        state: Arc::clone(&shared_state),
+    };
+    let shared_client = Client::new(
+        builtin::registry(),
+        allow_destinations(&["198.51.100.10", "198.51.100.20", "192.0.2.254"]),
+        crate::ProviderSet::packet(
+            shared_providers.clone(),
+            shared_providers.clone(),
+            shared_providers.clone(),
+            shared_providers,
+        )
+        .with_resolver(crate::target::SystemResolver),
+    );
+    let shared_operation =
+        crate::engine::operation::Operation::new(&shared_client, Duration::from_secs(2));
+    let mut shared_executor =
+        ClientExecutor::new(&shared_client, &routed_request, &shared_operation);
+    let shared_prepared = shared_executor
+        .prepare_next_hops(
+            &[
+                NeighborTarget {
+                    index: 0,
+                    target: &selected[0],
+                    host_budget: None,
+                },
+                NeighborTarget {
+                    index: 1,
+                    target: &selected[1],
+                    host_budget: None,
+                },
+            ],
+            &deadline,
+        )
+        .unwrap();
+    assert_eq!(shared_prepared.batches.len(), 1);
+    let shared_batch = shared_prepared.batches.into_iter().next().unwrap();
+    let (shared_failed_addr, _) =
+        match shared_executor.execute_next_hop_batch(shared_batch, 4, None, &deadline) {
+            Ok(_) => panic!("expected shared-gateway distinct-source batch failure"),
+            Err(err) => err,
+        };
+    assert_eq!(shared_failed_addr, IpAddr::V4(second_routed));
 }
 
 #[test]

@@ -50,15 +50,10 @@ impl NeighborInterfaceBatch {
         self.entries[0].members[0].target.address
     }
 
-    fn error_address(&self, error: &crate::neighbor::Error) -> IpAddr {
-        error
-            .target()
-            .and_then(|target| {
-                self.entries
-                    .iter()
-                    .find(|entry| entry.request.target == target)
-                    .map(|entry| entry.members[0].target.address)
-            })
+    fn error_address(&self, item_index: Option<usize>) -> IpAddr {
+        item_index
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| entry.members[0].target.address)
             .unwrap_or_else(|| self.anchor_address())
     }
 }
@@ -299,8 +294,8 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             .resolve_batch(&items, options, deadline)
             .map_err(|error| {
                 (
-                    batch.error_address(&error),
-                    BoundaryError::from_error(error),
+                    batch.error_address(error.item_index),
+                    BoundaryError::from_error(*error.source),
                 )
             })?;
 
@@ -556,8 +551,8 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             .resolve_batch(&items, options, deadline)
             .map_err(|error| {
                 (
-                    batch.error_address(&error),
-                    BoundaryError::from_error(error),
+                    batch.error_address(error.item_index),
+                    BoundaryError::from_error(*error.source),
                 )
             })?;
 

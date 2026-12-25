@@ -150,6 +150,28 @@ pub(crate) struct BatchResolution {
     pub(crate) evidence_truncated: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct BatchError {
+    pub(crate) item_index: Option<usize>,
+    pub(crate) source: Box<Error>,
+}
+
+impl BatchError {
+    fn batch(source: Error) -> Self {
+        Self {
+            item_index: None,
+            source: Box::new(source),
+        }
+    }
+
+    fn item(index: usize, source: Error) -> Self {
+        Self {
+            item_index: Some(index),
+            source: Box::new(source),
+        }
+    }
+}
+
 struct PendingSlot {
     output_index: usize,
     request: Request,
@@ -200,7 +222,7 @@ where
         items: &[BatchItem],
         options: BatchOptions,
         deadline: &Deadline,
-    ) -> Result<BatchResolution, Error> {
+    ) -> Result<BatchResolution, BatchError> {
         if items.is_empty() {
             return Ok(BatchResolution {
                 outcomes: Vec::new(),
@@ -211,17 +233,19 @@ where
             });
         }
         if options.max_attempts == 0 {
-            return Err(invalid_options(
+            return Err(BatchError::batch(invalid_options(
                 "max_attempts must be at least 1".to_owned(),
-            ));
+            )));
         }
         if options.max_in_flight == 0 {
-            return Err(invalid_options(
+            return Err(BatchError::batch(invalid_options(
                 "max_in_flight must be at least 1".to_owned(),
-            ));
+            )));
         }
-        let pacing_interval = crate::clock::rate_delay(1, options.probes_per_second)
-            .ok_or_else(|| invalid_options("probes_per_second is invalid".to_owned()))?;
+        let pacing_interval =
+            crate::clock::rate_delay(1, options.probes_per_second).ok_or_else(|| {
+                BatchError::batch(invalid_options("probes_per_second is invalid".to_owned()))
+            })?;
 
         let interface = &items[0].request.interface;
         let mut outcomes: Vec<Option<BatchOutcome>> = vec![None; items.len()];
@@ -229,14 +253,19 @@ where
         let now = self.clock.now();
 
         for (index, item) in items.iter().enumerate() {
-            validate_request(&item.request)?;
+            validate_request(&item.request).map_err(|error| BatchError::item(index, error))?;
             if item.request.interface != *interface {
-                return Err(invalid_request(
-                    "batched neighbor requests must share one interface",
+                return Err(BatchError::item(
+                    index,
+                    invalid_request("batched neighbor requests must share one interface"),
                 ));
             }
             let cache_key = NeighborCacheKey::from(&item.request);
-            if let Some(mac_address) = self.state.lookup_with_clock(&cache_key, self.clock)? {
+            if let Some(mac_address) = self
+                .state
+                .lookup_with_clock(&cache_key, self.clock)
+                .map_err(|error| BatchError::item(index, error))?
+            {
                 outcomes[index] = Some(BatchOutcome::Resolved {
                     mac_address,
                     attempts: 0,
@@ -247,7 +276,8 @@ where
                 });
                 continue;
             }
-            let request_bytes = build_request_frame(&item.request)?;
+            let request_bytes = build_request_frame(&item.request)
+                .map_err(|error| BatchError::item(index, error))?;
             if item
                 .host_budget
                 .is_some_and(|budget| budget.is_expired_before_start(now))
@@ -290,21 +320,28 @@ where
             });
         }
 
+        let anchor_index = slots[0].output_index;
         let anchor = slots[0].request.clone();
         let capture_request =
             capture::Request::new(interface.clone(), self.state.options.capture_limits());
-        capture_request
-            .validate()
-            .map_err(|error| map_io_error(&anchor, "validating capture request", error))?;
+        capture_request.validate().map_err(|error| {
+            BatchError::item(
+                anchor_index,
+                map_io_error(&anchor, "validating capture request", error),
+            )
+        })?;
 
         let started = self.clock.now();
         let mut capture = self
             .capture
             .arm_capture(&capture_request, deadline)
-            .map_err(|error| map_io_error(&anchor, "arming capture", error))?;
+            .map_err(|error| {
+                BatchError::item(anchor_index, map_io_error(&anchor, "arming capture", error))
+            })?;
 
         let primary = self.exchange_batch(
             &anchor,
+            anchor_index,
             &mut slots,
             options,
             pacing_interval,
@@ -317,31 +354,39 @@ where
             (Ok(exchange), Ok(())) => exchange,
             (Err(error), Ok(())) => return Err(error),
             (Ok(exchange), Err(cleanup)) => {
-                return Err(Error::Cleanup {
-                    interface: anchor.interface.name.clone(),
-                    target: anchor.target,
-                    attempts: u32::try_from(exchange.total_sent).unwrap_or(u32::MAX),
-                    source: cleanup,
-                });
+                return Err(BatchError::item(
+                    anchor_index,
+                    Error::Cleanup {
+                        interface: anchor.interface.name.clone(),
+                        target: anchor.target,
+                        attempts: u32::try_from(exchange.total_sent).unwrap_or(u32::MAX),
+                        source: cleanup,
+                    },
+                ));
             }
             (Err(operation), Err(cleanup)) => {
-                return Err(Error::OperationAndCleanup {
-                    interface: anchor.interface.name.clone(),
-                    target: operation.target().unwrap_or(anchor.target),
-                    operation: Box::new(operation),
-                    cleanup,
+                return Err(BatchError {
+                    item_index: operation.item_index.or(Some(anchor_index)),
+                    source: Box::new(Error::OperationAndCleanup {
+                        interface: anchor.interface.name.clone(),
+                        target: operation.source.target().unwrap_or(anchor.target),
+                        operation: operation.source,
+                        cleanup,
+                    }),
                 });
             }
         };
 
-        statistics
-            .validate()
-            .map_err(|error| map_io_error(&anchor, "validating capture statistics", error))?;
+        statistics.validate().map_err(|error| {
+            BatchError::item(
+                anchor_index,
+                map_io_error(&anchor, "validating capture statistics", error),
+            )
+        })?;
         if let Some(error) = statistics.evidence_loss_error() {
-            return Err(map_io_error(
-                &anchor,
-                "checking capture completeness",
-                error,
+            return Err(BatchError::item(
+                anchor_index,
+                map_io_error(&anchor, "checking capture completeness", error),
             ));
         }
 
@@ -395,15 +440,20 @@ where
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal batch coordinator exchange state"
+    )]
     fn exchange_batch<S: Session>(
         &self,
         anchor: &Request,
+        anchor_index: usize,
         slots: &mut [PendingSlot],
         options: BatchOptions,
         pacing_interval: Duration,
         capture: &mut S,
         deadline: &Deadline,
-    ) -> Result<BatchExchangeOutcome, Error> {
+    ) -> Result<BatchExchangeOutcome, BatchError> {
         let cancellation = deadline.cancellation().cloned();
         let Ok(ready) = deadline.for_wait(self.state.options.attempt_timeout) else {
             return Ok(BatchExchangeOutcome {
@@ -414,11 +464,15 @@ where
                 evidence_truncated: false,
             });
         };
-        capture
-            .wait_ready(&ready)
-            .map_err(|error| map_io_error(anchor, "waiting for capture readiness", error))?;
+        capture.wait_ready(&ready).map_err(|error| {
+            BatchError::item(
+                anchor_index,
+                map_io_error(anchor, "waiting for capture readiness", error),
+            )
+        })?;
         let mut evidence = EvidenceBuffer::new(&self.state.options);
-        self.drain_pre_request(anchor, capture, &mut evidence, &cancellation)?;
+        self.drain_pre_request(anchor, capture, &mut evidence, &cancellation)
+            .map_err(|error| BatchError::item(anchor_index, error))?;
 
         let mut total_sent = 0_u64;
         let mut total_sent_bytes = 0_u64;
@@ -456,11 +510,14 @@ where
 
             while !to_send.is_empty() || !in_flight.is_empty() {
                 if let Err(cancelled) = deadline.check_cancelled() {
-                    return Err(spent_io_error(
-                        anchor,
-                        "waiting for discovery response",
-                        cancelled.into(),
-                        evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                    return Err(BatchError::item(
+                        anchor_index,
+                        spent_io_error(
+                            anchor,
+                            "waiting for discovery response",
+                            cancelled.into(),
+                            evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                        ),
                     ));
                 }
                 if deadline.live_remaining().is_err() {
@@ -511,9 +568,12 @@ where
                         deadline_exhausted = true;
                         break;
                     };
-                    let attempt_deadline = now
-                        .checked_add(attempt_budget)
-                        .ok_or_else(|| invalid_options("attempt deadline overflowed".to_owned()))?;
+                    let attempt_deadline = now.checked_add(attempt_budget).ok_or_else(|| {
+                        BatchError::item(
+                            slot.output_index,
+                            invalid_options("attempt deadline overflowed".to_owned()),
+                        )
+                    })?;
                     if deadline.live_remaining().is_err() {
                         deadline_exhausted = true;
                         break;
@@ -527,15 +587,22 @@ where
                     };
                     let frame =
                         Layer2Frame::try_new(&slot.request_bytes, route).map_err(|error| {
-                            map_io_error(&slot.request, "constructing discovery frame", error)
+                            BatchError::item(
+                                slot.output_index,
+                                map_io_error(&slot.request, "constructing discovery frame", error),
+                            )
                         })?;
                     let report = self
                         .transmit
                         .send(transmit::Outbound::Layer2(frame))
                         .map_err(|error| {
-                            map_io_error(&slot.request, "sending discovery request", error)
+                            BatchError::item(
+                                slot.output_index,
+                                map_io_error(&slot.request, "sending discovery request", error),
+                            )
                         })?;
-                    validate_neighbor_send(&slot.request, &slot.request_bytes, &report)?;
+                    validate_neighbor_send(&slot.request, &slot.request_bytes, &report)
+                        .map_err(|error| BatchError::item(slot.output_index, error))?;
                     let freshness_marker = report.timing().freshness_marker().monotonic();
 
                     if slot.started_at.is_none() {
@@ -588,6 +655,7 @@ where
                 if can_send_now {
                     self.drain_queued(
                         anchor,
+                        anchor_index,
                         slots,
                         &mut in_flight,
                         &mut in_flight_deadlines,
@@ -617,6 +685,7 @@ where
                 let got_frame = if wait_duration.is_zero() {
                     self.poll_once(
                         anchor,
+                        anchor_index,
                         slots,
                         &mut in_flight,
                         &mut in_flight_deadlines,
@@ -633,6 +702,7 @@ where
                         .with_parent(Some(Arc::new(deadline.clone())));
                     self.poll_once(
                         anchor,
+                        anchor_index,
                         slots,
                         &mut in_flight,
                         &mut in_flight_deadlines,
@@ -648,6 +718,7 @@ where
                     if !to_send.is_empty() || !in_flight.is_empty() {
                         self.drain_queued(
                             anchor,
+                            anchor_index,
                             slots,
                             &mut in_flight,
                             &mut in_flight_deadlines,
@@ -660,11 +731,14 @@ where
                     }
                 } else {
                     if let Err(cancelled) = deadline.check_cancelled() {
-                        return Err(spent_io_error(
-                            anchor,
-                            "waiting for discovery response",
-                            cancelled.into(),
-                            evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                        return Err(BatchError::item(
+                            anchor_index,
+                            spent_io_error(
+                                anchor,
+                                "waiting for discovery response",
+                                cancelled.into(),
+                                evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                            ),
                         ));
                     }
                     if deadline.live_remaining().is_err() {
@@ -679,23 +753,32 @@ where
                                 && let Err(error) = self.clock.sleep(remaining, deadline)
                             {
                                 if let Err(cancelled) = deadline.check_cancelled() {
-                                    return Err(spent_io_error(
-                                        anchor,
-                                        "pacing discovery requests",
-                                        cancelled.into(),
-                                        evidence
-                                            .spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                                    return Err(BatchError::item(
+                                        anchor_index,
+                                        spent_io_error(
+                                            anchor,
+                                            "pacing discovery requests",
+                                            cancelled.into(),
+                                            evidence.spent(
+                                                u32::try_from(total_sent).unwrap_or(u32::MAX),
+                                            ),
+                                        ),
                                     ));
                                 }
                                 if deadline.live_remaining().is_err() {
                                     deadline_exhausted = true;
                                     break;
                                 }
-                                return Err(Error::Resolution {
-                                    interface: anchor.interface.name.clone(),
-                                    target: anchor.target,
-                                    message: format!("pacing discovery requests failed: {error}"),
-                                });
+                                return Err(BatchError::item(
+                                    anchor_index,
+                                    Error::Resolution {
+                                        interface: anchor.interface.name.clone(),
+                                        target: anchor.target,
+                                        message: format!(
+                                            "pacing discovery requests failed: {error}"
+                                        ),
+                                    },
+                                ));
                             }
                         } else {
                             // A capture that returns early ends the attempts due by
@@ -715,11 +798,14 @@ where
         }
 
         if let Err(cancelled) = deadline.check_cancelled() {
-            return Err(spent_io_error(
-                anchor,
-                "waiting for discovery response",
-                cancelled.into(),
-                evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+            return Err(BatchError::item(
+                anchor_index,
+                spent_io_error(
+                    anchor,
+                    "waiting for discovery response",
+                    cancelled.into(),
+                    evidence.spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                ),
             ));
         }
 
@@ -740,6 +826,7 @@ where
     fn drain_queued<S: Session>(
         &self,
         anchor: &Request,
+        anchor_index: usize,
         slots: &mut [PendingSlot],
         in_flight: &mut HashMap<usize, InFlight>,
         in_flight_deadlines: &mut BTreeSet<(Instant, usize)>,
@@ -748,11 +835,12 @@ where
         evidence: &mut EvidenceBuffer,
         cancellation: &Option<packetcraftr_core::budget::Cancellation>,
         total_sent: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<(), BatchError> {
         let queued = Deadline::immediate(cancellation.clone());
         for _ in 0..self.state.options.max_capture_queue_frames {
             if !self.poll_once(
                 anchor,
+                anchor_index,
                 slots,
                 in_flight,
                 in_flight_deadlines,
@@ -775,6 +863,7 @@ where
     fn poll_once<S: Session>(
         &self,
         anchor: &Request,
+        anchor_index: usize,
         slots: &mut [PendingSlot],
         in_flight: &mut HashMap<usize, InFlight>,
         in_flight_deadlines: &mut BTreeSet<(Instant, usize)>,
@@ -783,15 +872,18 @@ where
         evidence: &mut EvidenceBuffer,
         wait: &Deadline,
         total_sent: u64,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, BatchError> {
         let captured_frame = match capture.next_captured_frame(wait) {
             Ok(captured_frame) => captured_frame,
             Err(source) => {
-                return Err(spent_io_error(
-                    anchor,
-                    "receiving discovery response",
-                    source,
-                    evidence.take_spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                return Err(BatchError::item(
+                    anchor_index,
+                    spent_io_error(
+                        anchor,
+                        "receiving discovery response",
+                        source,
+                        evidence.take_spent(u32::try_from(total_sent).unwrap_or(u32::MAX)),
+                    ),
                 ));
             }
         };
@@ -801,7 +893,8 @@ where
         let capture::Captured {
             frame, received_at, ..
         } = captured_frame;
-        validate_captured_frame(anchor, &frame, self.state.options.snap_length)?;
+        validate_captured_frame(anchor, &frame, self.state.options.snap_length)
+            .map_err(|error| BatchError::item(anchor_index, error))?;
         let Some(received_at) = received_at else {
             evidence.retain(frame);
             return Ok(true);
@@ -827,11 +920,9 @@ where
                 continue;
             };
             matched = true;
-            self.state.remember_with_clock(
-                mac_address,
-                slots[slot_idx].cache_key.clone(),
-                self.clock,
-            )?;
+            self.state
+                .remember_with_clock(mac_address, slots[slot_idx].cache_key.clone(), self.clock)
+                .map_err(|error| BatchError::item(slots[slot_idx].output_index, error))?;
             slots[slot_idx].state = SlotState::Resolved {
                 mac_address,
                 observed_at: frame.timestamp,

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 use super::limits::MetadataRun;
-use super::{Budget, Error, Format, Limits, MetadataBlockKind, Reader, RecordKind};
+use super::{Budget, CaptureRecord, Error, Format, Limits, MetadataBlockKind, Reader, RecordKind};
 use crate::{error::BoundaryError, frame::Frame};
 
 /// Input and output accounting for a bounded capture selection.
@@ -31,7 +31,8 @@ pub struct RewriteReport {
     pub metadata_records: u64,
 }
 
-/// Every validated source record, including section lengths, is copied verbatim.
+/// Every validated source record is copied verbatim, clearing PCAPNG section
+/// lengths to unknown when tail recovery is enabled so recovered prefixes remain valid.
 pub fn rewrite<R: Read, W: Write>(
     reader: &mut Reader<R>,
     output: W,
@@ -66,6 +67,35 @@ where
     })
 }
 
+pub(crate) fn write_copied_header<R: Read, W: Write>(
+    reader: &Reader<R>,
+    output: &mut W,
+    clear_section_lengths: bool,
+) -> Result<(), Error> {
+    if clear_section_lengths && reader.format() == Format::PcapNg {
+        super::pcapng::write_selected_section(output, reader.header().raw())
+    } else {
+        output.write_all(reader.header().raw()).map_err(Error::from)
+    }
+}
+
+pub(crate) fn write_copied_record<W: Write>(
+    record: &CaptureRecord,
+    output: &mut W,
+    clear_section_lengths: bool,
+) -> Result<(), Error> {
+    if clear_section_lengths
+        && matches!(
+            record.kind,
+            RecordKind::Metadata(MetadataBlockKind::Section(_))
+        )
+    {
+        super::pcapng::write_selected_section(output, record.raw_bytes())
+    } else {
+        output.write_all(record.raw_bytes()).map_err(Error::from)
+    }
+}
+
 fn copy_records<R: Read, W: Write, E: From<Error>>(
     reader: &mut Reader<R>,
     mut output: W,
@@ -83,13 +113,8 @@ fn copy_records<R: Read, W: Write, E: From<Error>>(
         interfaces: 0,
         metadata_records: 0,
     };
-    if selecting && reader.format() == super::Format::PcapNg {
-        super::pcapng::write_selected_section(&mut output, reader.header().raw())?;
-    } else {
-        output
-            .write_all(reader.header().raw())
-            .map_err(Error::from)?;
-    }
+    let clear_section_lengths = selecting || reader.allows_tail_recovery();
+    write_copied_header(reader, &mut output, clear_section_lengths)?;
     let mut metadata = MetadataRun::default();
     while let Some(record) = reader.next_record()? {
         if let Some(frame) = record.frame.as_ref() {
@@ -110,16 +135,7 @@ fn copy_records<R: Read, W: Write, E: From<Error>>(
             }
             report.metadata_records = report.metadata_records.saturating_add(1);
         }
-        if selecting
-            && matches!(
-                record.kind,
-                RecordKind::Metadata(MetadataBlockKind::Section(_))
-            )
-        {
-            super::pcapng::write_selected_section(&mut output, record.raw_bytes())?;
-        } else {
-            output.write_all(record.raw_bytes()).map_err(Error::from)?;
-        }
+        write_copied_record(&record, &mut output, clear_section_lengths)?;
     }
     output.flush().map_err(Error::from)?;
     report.interfaces = reader.interfaces().len();

@@ -660,3 +660,158 @@ fn truncated_error_remediation_mentions_allow_truncated() {
             .is_some_and(|hint| hint.contains("--allow-truncated"))
     );
 }
+
+fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
+    let total_length = u32::try_from(12 + body.len()).unwrap();
+    let mut block = Vec::with_capacity(total_length as usize);
+    block.extend_from_slice(&block_type.to_le_bytes());
+    block.extend_from_slice(&total_length.to_le_bytes());
+    block.extend_from_slice(body);
+    block.extend_from_slice(&total_length.to_le_bytes());
+    block
+}
+
+fn set_finite_section_length(section: &mut [u8]) {
+    let body_len = i64::try_from(section.len() - 28).unwrap();
+    section[16..24].copy_from_slice(&body_len.to_le_bytes());
+}
+
+#[test]
+fn recover_tail_rejects_complete_blocks_with_malformed_internal_lengths() {
+    use crate::capture_file::TruncationPolicy;
+
+    let first = frame(1_700_002_300, 0, 0x11, 32);
+    let prefix = capture(Format::PcapNg, std::slice::from_ref(&first));
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    let mut bad_epb_opt_body = Vec::new();
+    bad_epb_opt_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&4_u32.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&4_u32.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&[0xaa; 4]);
+    bad_epb_opt_body.extend_from_slice(&1_u16.to_le_bytes());
+    bad_epb_opt_body.extend_from_slice(&16_u16.to_le_bytes());
+    let mut bad_epb_opt = prefix.clone();
+    bad_epb_opt.extend_from_slice(&pcapng_block(0x0000_0006, &bad_epb_opt_body));
+
+    let mut bad_epb_data_body = Vec::new();
+    bad_epb_data_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_data_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_data_body.extend_from_slice(&0_u32.to_le_bytes());
+    bad_epb_data_body.extend_from_slice(&64_u32.to_le_bytes());
+    bad_epb_data_body.extend_from_slice(&64_u32.to_le_bytes());
+    bad_epb_data_body.extend_from_slice(&[0xbb; 4]);
+    let mut bad_epb_data = prefix.clone();
+    bad_epb_data.extend_from_slice(&pcapng_block(0x0000_0006, &bad_epb_data_body));
+
+    let mut bad_idb_body = Vec::new();
+    bad_idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    bad_idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    bad_idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    bad_idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    bad_idb_body.extend_from_slice(&12_u16.to_le_bytes());
+    let mut bad_idb = prefix.clone();
+    bad_idb.extend_from_slice(&pcapng_block(0x0000_0001, &bad_idb_body));
+
+    let mut bad_shb_body = Vec::new();
+    bad_shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    bad_shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    bad_shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    bad_shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+    bad_shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    bad_shb_body.extend_from_slice(&12_u16.to_le_bytes());
+    let mut bad_shb = prefix.clone();
+    bad_shb.extend_from_slice(&pcapng_block(0x0a0d_0d0a, &bad_shb_body));
+
+    for (bytes, expected_context) in [
+        (bad_epb_opt, "pcapng packet options"),
+        (bad_epb_data, "pcapng packet data"),
+        (bad_idb, "pcapng interface options"),
+        (bad_shb, "pcapng section options"),
+    ] {
+        let mut reader = Reader::with_limits(Cursor::new(bytes), recover).unwrap();
+        assert_eq!(reader.next_frame().unwrap().unwrap().bytes(), first.bytes());
+        let error = reader.next_frame().unwrap_err();
+        assert!(
+            matches!(error, Error::Truncated { context, .. } if context == expected_context),
+            "expected Error::Truncated({expected_context}), got {error:?}"
+        );
+        assert_eq!(reader.truncation_notice(), None);
+    }
+
+    let second_section = capture(Format::PcapNg, &[]);
+    let mut short_shb = prefix;
+    short_shb.extend_from_slice(&second_section[..14]);
+    let mut reader = Reader::with_limits(Cursor::new(short_shb), recover).unwrap();
+    assert_eq!(reader.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert_eq!(reader.next_frame().unwrap(), None);
+    assert!(reader.truncation_notice().is_some());
+}
+
+#[test]
+fn recover_tail_rewrite_clears_finite_pcapng_section_lengths() {
+    use crate::capture_file::{CaptureHeader, Limits, TruncationPolicy, rewrite};
+
+    let first = frame(1_700_002_400, 0, 0x11, 32);
+    let second = frame(1_700_002_401, 0, 0x22, 48);
+    let third = frame(1_700_002_402, 0, 0x33, 40);
+    let recover = ReaderLimits {
+        truncation: TruncationPolicy::RecoverTail,
+        ..ReaderLimits::default()
+    };
+
+    let mut single = capture(Format::PcapNg, &[first.clone(), second.clone()]);
+    set_finite_section_length(&mut single);
+    let original_section_len = u64::try_from(single.len() - 28).unwrap();
+
+    let mut strict_reader =
+        Reader::with_limits(Cursor::new(single.clone()), ReaderLimits::default()).unwrap();
+    let (strict_rewritten, strict_report) =
+        rewrite(&mut strict_reader, Vec::new(), Limits::default()).unwrap();
+    assert_eq!(strict_report.frames, 2);
+    let strict_reread =
+        Reader::with_limits(Cursor::new(strict_rewritten), ReaderLimits::default()).unwrap();
+    assert!(matches!(
+        strict_reread.header(),
+        CaptureHeader::PcapNg(section) if section.length == Some(original_section_len)
+    ));
+
+    let truncated_single = single[..single.len() - 7].to_vec();
+    let mut reader = Reader::with_limits(Cursor::new(truncated_single), recover).unwrap();
+    let (rewritten, report) = rewrite(&mut reader, Vec::new(), Limits::default()).unwrap();
+    assert_eq!(report.frames, 1);
+    assert!(reader.truncation_notice().is_some());
+
+    let mut reread = Reader::with_limits(Cursor::new(rewritten), ReaderLimits::default()).unwrap();
+    assert!(matches!(
+        reread.header(),
+        CaptureHeader::PcapNg(section) if section.length.is_none()
+    ));
+    assert_eq!(reread.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert_eq!(reread.next_frame().unwrap(), None);
+
+    let mut section_one = capture(Format::PcapNg, std::slice::from_ref(&first));
+    set_finite_section_length(&mut section_one);
+    let mut section_two = capture(Format::PcapNg, &[second.clone(), third]);
+    set_finite_section_length(&mut section_two);
+    let mut multi = [section_one, section_two].concat();
+    multi.truncate(multi.len() - 9);
+
+    let mut reader = Reader::with_limits(Cursor::new(multi), recover).unwrap();
+    let (rewritten, report) = rewrite(&mut reader, Vec::new(), Limits::default()).unwrap();
+    assert_eq!(report.frames, 2);
+    assert!(reader.truncation_notice().is_some());
+
+    let mut reread = Reader::with_limits(Cursor::new(rewritten), ReaderLimits::default()).unwrap();
+    assert_eq!(reread.next_frame().unwrap().unwrap().bytes(), first.bytes());
+    assert_eq!(
+        reread.next_frame().unwrap().unwrap().bytes(),
+        second.bytes()
+    );
+    assert_eq!(reread.next_frame().unwrap(), None);
+}

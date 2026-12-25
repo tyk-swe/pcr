@@ -7141,3 +7141,118 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
         }
     }
 }
+
+#[test]
+fn allow_truncated_warns_on_replay_plan_and_rewrites_finite_pcapng_sections() {
+    use packetcraftr_core::capture_file::{Format as CaptureFormat, Reader, ReaderLimits, Writer};
+    use packetcraftr_core::frame::Frame;
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_pcap = std::fs::read(capture_path("dns-response.pcap")).unwrap();
+    let mut sample_reader =
+        Reader::with_limits(Cursor::new(sample_pcap), ReaderLimits::default()).unwrap();
+    let dns_frame = sample_reader
+        .next_frame()
+        .unwrap()
+        .expect("sample dns frame");
+    let extra_frame = Frame::new(
+        Some(UNIX_EPOCH + Duration::new(1_700_000_002, 0)),
+        dns_frame.link_type,
+        vec![0xab; 64],
+    )
+    .unwrap();
+
+    let mut writer = Writer::new(Vec::new(), CaptureFormat::PcapNg, dns_frame.link_type).unwrap();
+    writer.write_frame(&dns_frame).unwrap();
+    writer.write_frame(&extra_frame).unwrap();
+    let mut finite_pcapng = writer.into_inner();
+    let section_body_len = i64::try_from(finite_pcapng.len() - 28).unwrap();
+    finite_pcapng[16..24].copy_from_slice(&section_body_len.to_le_bytes());
+    finite_pcapng.truncate(finite_pcapng.len() - 7);
+
+    let path = dir.path().join("finite-section-truncated.pcapng");
+    std::fs::write(&path, &finite_pcapng).unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+
+    let read_out = run(&[
+        "--output",
+        "pcapng",
+        "files",
+        "read",
+        "--allow-truncated",
+        &path_str,
+    ]);
+    assert_success(&read_out, &["files", "read", "--allow-truncated", "pcapng"]);
+    assert!(
+        String::from_utf8_lossy(&read_out.stderr).contains("capture.truncated"),
+        "expected stderr warning, got: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let mut reread = Reader::with_limits(Cursor::new(read_out.stdout), ReaderLimits::default())
+        .expect("recovered pcapng must parse under strict reader");
+    assert_eq!(
+        reread.next_frame().unwrap().unwrap().bytes(),
+        dns_frame.bytes()
+    );
+    assert_eq!(reread.next_frame().unwrap(), None);
+
+    let strict_plan = run(&[
+        "network",
+        "replay",
+        &path_str,
+        "--interface",
+        "audit-test",
+        "--plan-only",
+    ]);
+    assert!(!strict_plan.status.success());
+
+    let plan = run(&[
+        "network",
+        "replay",
+        &path_str,
+        "--interface",
+        "audit-test",
+        "--plan-only",
+        "--allow-truncated",
+    ]);
+    let plan_stdout = assert_success(
+        &plan,
+        &["network", "replay", "--plan-only", "--allow-truncated"],
+    );
+    assert!(plan_stdout.contains("command=replay"), "{plan_stdout}");
+    assert!(plan_stdout.contains("packets=1"), "{plan_stdout}");
+    assert!(
+        String::from_utf8_lossy(&plan.stderr).contains("capture.truncated"),
+        "expected stderr warning on replay --plan-only, got: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+
+    let exported_path = dir.path().join("exported.pcapng");
+    let exported_str = exported_path.to_string_lossy().into_owned();
+    let export_out = run(&[
+        "--output",
+        "json",
+        "files",
+        "export",
+        "--allow-truncated",
+        "--stream",
+        "udp:0",
+        "--write",
+        &exported_str,
+        &path_str,
+    ]);
+    let export_json = assert_success(&export_out, &["files", "export", "--allow-truncated"]);
+    let export_doc: serde_json::Value = serde_json::from_str(&export_json).unwrap();
+    assert_eq!(export_doc["diagnostics"][0]["code"], "capture.truncated");
+    assert_eq!(export_doc["diagnostics"][0]["severity"], "warning");
+    let exported_bytes = std::fs::read(&exported_path).unwrap();
+    let mut exported_reader =
+        Reader::with_limits(Cursor::new(exported_bytes), ReaderLimits::default()).unwrap();
+    assert_eq!(
+        exported_reader.next_frame().unwrap().unwrap().bytes(),
+        dns_frame.bytes()
+    );
+    assert_eq!(exported_reader.next_frame().unwrap(), None);
+}

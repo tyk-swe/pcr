@@ -42,6 +42,45 @@ impl fmt::Display for TruncationNotice {
     }
 }
 
+pub(super) enum RecordError {
+    ShortRead(TruncationNotice),
+    Other(Error),
+}
+
+impl RecordError {
+    pub(super) fn from_io_read(error: Error) -> Self {
+        match error {
+            Error::Truncated {
+                context,
+                expected,
+                actual,
+            } => Self::ShortRead(TruncationNotice {
+                context,
+                expected,
+                actual,
+            }),
+            other => Self::Other(other),
+        }
+    }
+
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::ShortRead(notice) => Error::Truncated {
+                context: notice.context,
+                expected: notice.expected,
+                actual: notice.actual,
+            },
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<Error> for RecordError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
 /// Streaming capture reader; construction consumes only the container header.
 pub struct Reader<R> {
     inner: R,
@@ -194,6 +233,10 @@ impl<R: Read> Reader<R> {
         self.limits
     }
 
+    pub(crate) fn allows_tail_recovery(&self) -> bool {
+        self.limits.truncation == TruncationPolicy::RecoverTail
+    }
+
     pub fn header(&self) -> &CaptureHeader {
         &self.header
     }
@@ -237,22 +280,16 @@ impl<R: Read> Reader<R> {
                 }
                 Ok(record)
             }
-            Err(Error::Truncated {
-                context,
-                expected,
-                actual,
-            }) if self.limits.truncation == TruncationPolicy::RecoverTail => {
-                self.truncation_notice = Some(TruncationNotice {
-                    context,
-                    expected,
-                    actual,
-                });
+            Err(RecordError::ShortRead(notice))
+                if self.limits.truncation == TruncationPolicy::RecoverTail =>
+            {
+                self.truncation_notice = Some(notice);
                 self.finished = true;
                 Ok(None)
             }
             Err(error) => {
                 self.finished = true;
-                Err(error)
+                Err(error.into_error())
             }
         }
     }
@@ -260,7 +297,7 @@ impl<R: Read> Reader<R> {
     fn read_record(
         &mut self,
         read: super::pcapng::PacketRead,
-    ) -> Result<Option<CaptureRecord>, Error> {
+    ) -> Result<Option<CaptureRecord>, RecordError> {
         self.check_interrupted()?;
         let record = match &mut self.state {
             ReaderState::Pcap(state) => {
@@ -275,7 +312,11 @@ impl<R: Read> Reader<R> {
                 read,
             ),
         }
-        .map_err(|error| self.check_interrupted().err().unwrap_or(error))?;
+        .map_err(|error| {
+            self.check_interrupted()
+                .err()
+                .map_or(error, RecordError::Other)
+        })?;
         self.check_interrupted()?;
         self.declares_fcs |= record.as_ref().is_some_and(|record| {
             record.packet_declares_fcs

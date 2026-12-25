@@ -104,7 +104,7 @@ pub(super) fn run(
     if let Some(plan) = &plan
         && crate::system::enforce_plan_gate(invocation, &arguments.gate, "replay", Some(plan))?
     {
-        return Ok(());
+        return crate::input::emit_truncation_warning_stderr(truncation);
     }
     match format {
         Format::Text => replay_text(

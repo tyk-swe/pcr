@@ -305,4 +305,41 @@ mod tests {
         assert_eq!(output_batch_for(false, false, true), OutputBatch::None);
         assert_eq!(output_batch_for(true, true, false), OutputBatch::None);
     }
+
+    #[test]
+    fn snapshot_capture_recovers_finite_section_length_pcapng() {
+        let mut bytes = capture(Format::PcapNg);
+        let section_body_len = i64::try_from(bytes.len() - 28).unwrap();
+        bytes[16..24].copy_from_slice(&section_body_len.to_le_bytes());
+        bytes.truncate(bytes.len() - 5);
+
+        let recover_limits = OfflineCaptureLimitsArgs {
+            max_frames: 500,
+            max_bytes: 1_000_000,
+            reader: CaptureReaderBoundsArgs {
+                max_encoded_bytes: 1_000_000,
+                max_decoded_bytes: 1_000_000,
+                max_frame_bytes: 100_000,
+                max_interfaces: 16,
+                allow_truncated: true,
+            },
+        }
+        .limits()
+        .unwrap();
+
+        let control = super::super::source::test_control(None, Default::default());
+        let mut source = bounded_reader(&control, Cursor::new(bytes), recover_limits).unwrap();
+        let mut snapshot = snapshot_capture(
+            &control,
+            &mut source,
+            recover_limits,
+            recover_limits.stream_limits(),
+        )
+        .unwrap();
+        assert!(source.truncation_notice().is_some());
+        let frames = snapshot.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(frames.len(), 127);
+        assert_eq!(frames[126].bytes().as_ref(), &[126; 64]);
+        assert_eq!(snapshot.truncation_notice(), None);
+    }
 }

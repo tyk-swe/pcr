@@ -10,6 +10,7 @@ use crate::capture_file::pcapng::section::validate_pcapng_block_length;
 use crate::capture_file::{
     error::Error,
     limits::ReaderLimits,
+    reader::RecordError,
     record::PacketBlockKind,
     wire::{
         PCAPNG_ENHANCED_PACKET_BLOCK, PCAPNG_PACKET_BLOCK, PCAPNG_SIMPLE_PACKET_BLOCK, decode_u32,
@@ -38,7 +39,7 @@ pub(super) fn read<R: Read>(
     raw_header: [u8; 8],
     state: &mut PcapNgState,
     limits: &ReaderLimits,
-) -> Result<FramedBlock, Error> {
+) -> Result<FramedBlock, RecordError> {
     let block_type = decode_u32(state.endianness, &raw_header[..4])?;
     let block_length = decode_u32(state.endianness, &raw_header[4..8])?;
     validate_pcapng_block_length(block_length, limits.max_size)?;
@@ -48,7 +49,8 @@ pub(super) fn read<R: Read>(
         return Err(Error::BlockCrossesSectionBoundary {
             block_length,
             remaining,
-        });
+        }
+        .into());
     }
     let block_length_usize =
         usize::try_from(block_length).map_err(|_| Error::InvalidBlockLength {
@@ -66,14 +68,16 @@ pub(super) fn read<R: Read>(
         })?;
     raw.extend_from_slice(&raw_header);
     // `block_length >= 12` was validated, so `raw` holds at least the trailing length
-    read_exact_append(reader, &mut raw, block_length_usize - 8, "pcapng block")?;
+    read_exact_append(reader, &mut raw, block_length_usize - 8, "pcapng block")
+        .map_err(RecordError::from_io_read)?;
     let body_end = raw.len() - 4;
     let trailing_length = decode_u32(state.endianness, &raw[body_end..])?;
     if trailing_length != block_length {
         return Err(Error::BlockLengthMismatch {
             leading: block_length,
             trailing: trailing_length,
-        });
+        }
+        .into());
     }
     state.commit_block(block_length);
     let raw = Bytes::from(raw);

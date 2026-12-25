@@ -43,5 +43,6 @@ pub use normalize::{NormalizeOptions, NormalizeReport, normalize};
 pub use reader::{Reader, TruncationNotice};
 pub use record::{CaptureRecord, MetadataBlockKind, PacketBlockKind, RecordKind};
 pub use rewrite::{RewriteReport, SelectionReport, rewrite, select};
+pub(crate) use rewrite::{write_copied_header, write_copied_record};
 pub use split::{MAX_SPLIT_FILES, SplitChunk, SplitOptions, SplitReport, split};
 pub use writer::Writer;

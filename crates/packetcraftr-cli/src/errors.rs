@@ -85,6 +85,21 @@ impl CliError {
         )
     }
 
+    pub(crate) fn text_stdout(operation: &str, source: &std::io::Error) -> Self {
+        if source.kind() == std::io::ErrorKind::BrokenPipe {
+            return Self::from_classification(
+                Classification::new(crate::code::IoStdoutBrokenPipe, Kind::Io, None),
+                operation,
+                source_causes(source),
+            );
+        }
+        Self::stdout(operation, source)
+    }
+
+    pub(crate) fn is_broken_pipe(&self) -> bool {
+        self.classification.code == crate::code::IoStdoutBrokenPipe
+    }
+
     pub(crate) fn from_classification(
         classification: Classification,
         message: impl Into<String>,
@@ -299,5 +314,51 @@ mod tests {
             published.causes,
             ["root cause", "write stdout failed", "consumer closed"]
         );
+    }
+
+    #[test]
+    fn text_stdout_broken_pipe_round_trips_through_boundary_error() {
+        let broken_pipe = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+        let other = std::io::Error::other("disk full");
+
+        let text_broken = CliError::text_stdout("write stdout failed", &broken_pipe);
+        assert!(text_broken.is_broken_pipe());
+        assert_eq!(
+            text_broken.classification.code,
+            crate::code::IoStdoutBrokenPipe
+        );
+        assert_eq!(text_broken.exit_code(), 5);
+
+        let text_other = CliError::text_stdout("write stdout failed", &other);
+        assert!(!text_other.is_broken_pipe());
+        assert_eq!(text_other.classification.code, crate::code::IoStdout);
+
+        let machine_broken = CliError::stdout("write stdout failed", &broken_pipe);
+        assert!(!machine_broken.is_broken_pipe());
+
+        let sink_error = packetcraftr_core::analysis::Error::Sink {
+            number: 1,
+            source: CliError::text_stdout("write stdout failed", &broken_pipe)
+                .into_boundary_error(),
+        };
+        let from_sink = CliError::classified(sink_error);
+        assert!(from_sink.is_broken_pipe());
+
+        let collector_error = packetcraftr_core::analysis::Error::Collector(
+            CliError::text_stdout("write stdout failed", &broken_pipe).into_boundary_error(),
+        );
+        let from_collector = CliError::classified(collector_error);
+        assert!(from_collector.is_broken_pipe());
+
+        let foreign_sink = packetcraftr_core::analysis::Error::Sink {
+            number: 1,
+            source: packetcraftr_core::error::BoundaryError::with_source(
+                "socket write failed",
+                Classification::new(crate::code::IoRuntime, Kind::Io, None),
+                Vec::new(),
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "socket closed"),
+            ),
+        };
+        assert!(!CliError::classified(foreign_sink).is_broken_pipe());
     }
 }

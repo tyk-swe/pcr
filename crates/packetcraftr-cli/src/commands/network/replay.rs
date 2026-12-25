@@ -562,7 +562,9 @@ fn text_record_with(
     let result = output_frame(evidence)?;
     write_record(&result, presentation).map_err(|source| match source {
         WriteError::Interrupted(interrupted) => BoundaryError::from_error(interrupted),
-        WriteError::Write(source) => output_failure("write stdout failed", source),
+        WriteError::Write(source) => {
+            CliError::text_stdout("write stdout failed", &source).into_boundary_error()
+        }
     })
 }
 

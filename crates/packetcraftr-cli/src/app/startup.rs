@@ -116,6 +116,9 @@ fn parse_error_exit(context: &Context, error: &clap::Error) -> ExitCode {
     };
     match emitted {
         Ok(()) => ExitCode::from(code),
+        Err(write_error) if !error.use_stderr() && write_error.is_broken_pipe() => {
+            ExitCode::from(code)
+        }
         Err(_) => ExitCode::from(exit_code_for(Kind::Io)),
     }
 }

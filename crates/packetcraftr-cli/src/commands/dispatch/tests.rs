@@ -224,3 +224,76 @@ fn ndjson_failure_preserves_context_and_cause() {
     assert_eq!(code, ExitCode::from(5));
     assert_eq!(*writer.bytes.lock().unwrap(), before);
 }
+
+#[test]
+fn text_broken_pipe_exits_cleanly_without_stderr() {
+    let invocation = invocation(Format::Text, Writer::default());
+    let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
+
+    let code = command_failure_with(
+        &invocation,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &broken_pipe),
+        |_, _| panic!("text format must not emit JSON"),
+        |_| panic!("broken pipe on text output must not write to stderr"),
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    let generated = generation_exit(
+        &invocation,
+        Err(CliError::text_stdout("write stdout failed", &broken_pipe)),
+        |_| panic!("broken pipe on text generator must not write to stderr"),
+    );
+    assert_eq!(generated, ExitCode::SUCCESS);
+
+    let other_io = io::Error::other("no space left on device");
+    let reported = RefCell::new(false);
+    let code = command_failure_with(
+        &invocation,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &other_io),
+        |_, _| panic!("text format must not emit JSON"),
+        |error| {
+            assert_eq!(error.classification.code, crate::code::IoStdout);
+            *reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*reported.borrow());
+    assert_eq!(code, ExitCode::from(5));
+}
+
+#[test]
+fn non_text_formats_report_broken_pipe_as_io_stdout() {
+    let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
+    for format in [
+        Format::Json,
+        Format::Ndjson,
+        Format::Raw,
+        Format::Pcap,
+        Format::PcapNg,
+    ] {
+        let writer = Writer {
+            fail: true,
+            ..Default::default()
+        };
+        let invocation = invocation(format, writer);
+        if format == Format::Json {
+            invocation.begin_json().unwrap();
+        }
+        let reported = RefCell::new(false);
+        let code = command_failure_with(
+            &invocation,
+            Command::Build,
+            CliError::stdout("write stdout failed", &broken_pipe),
+            |_, _| Err(CliError::stdout("write stdout failed", &broken_pipe)),
+            |error| {
+                assert_eq!(error.classification.code, crate::code::IoStdout);
+                *reported.borrow_mut() = true;
+                Ok(())
+            },
+        );
+        assert!(*reported.borrow(), "format {format} must report to stderr");
+        assert_eq!(code, ExitCode::from(5), "format {format} must exit 5");
+    }
+}

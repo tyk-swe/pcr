@@ -210,6 +210,9 @@ fn command_failure_with(
     stderr: impl Fn(&CliError) -> Result<(), CliError>,
 ) -> ExitCode {
     let format = invocation.format;
+    if format == Format::Text && error.is_broken_pipe() {
+        return ExitCode::SUCCESS;
+    }
     let mut exit_code = failure_exit(invocation, &error);
     let invocation = &invocation.terminal();
     let stream = &invocation.output;
@@ -270,6 +273,9 @@ fn generation_exit(
 ) -> ExitCode {
     match result {
         Ok(status) => ExitCode::from(status.get()),
+        Err(error) if invocation.format == Format::Text && error.is_broken_pipe() => {
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             let exit_code = failure_exit(invocation, &error);
             match stderr(&error) {

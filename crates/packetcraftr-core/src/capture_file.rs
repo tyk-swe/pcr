@@ -5,6 +5,7 @@
 
 mod classic;
 pub mod compression;
+mod dedup;
 mod error;
 mod format;
 mod header;
@@ -17,9 +18,13 @@ mod pcapng;
 mod reader;
 mod record;
 mod rewrite;
+mod split;
 mod wire;
 mod writer;
 
+pub use dedup::{
+    DEFAULT_DEDUP_WINDOW_FRAMES, DedupOptions, DedupReport, MAX_DEDUP_WINDOW_FRAMES, dedup,
+};
 pub use error::Error;
 pub use format::{Endianness, Format, PcapNgOptions, PcapOptions, TimestampResolution};
 pub use header::{CaptureHeader, Interface, PcapHeader, PcapNgOption, Section};
@@ -37,4 +42,5 @@ pub use normalize::{NormalizeOptions, NormalizeReport, normalize};
 pub use reader::Reader;
 pub use record::{CaptureRecord, MetadataBlockKind, PacketBlockKind, RecordKind};
 pub use rewrite::{RewriteReport, SelectionReport, rewrite, select};
+pub use split::{MAX_SPLIT_FILES, SplitChunk, SplitOptions, SplitReport, split};
 pub use writer::Writer;

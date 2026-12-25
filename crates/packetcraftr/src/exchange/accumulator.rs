@@ -12,6 +12,7 @@ use packetcraftr_core::{
 };
 use packetcraftr_netio::capture::RecordIdentity;
 
+use super::index::CandidateIndex;
 use super::{Collection, Window};
 use crate::evidence::{DiagnosticLog, RetentionBudget, RetentionError};
 
@@ -40,6 +41,7 @@ pub(crate) type WorkflowStopPredicate<'a> = dyn FnMut(usize, &Packet, &DecodedPa
 pub(crate) struct Accumulator {
     /// Internal workflows with stronger wire identities bypass generic matching.
     pub(crate) authoritative_matcher: bool,
+    pub(crate) indexed_workflow_matcher: bool,
     pub(crate) ingress_unknown: bool,
     refused_reply: bool,
     pub(super) unsolicited: Vec<UnsolicitedEvidence>,
@@ -58,6 +60,7 @@ pub(crate) struct Accumulator {
     pub(super) retained_unmatched: usize,
     pub(super) correlation_deadline_expired: bool,
     pub(super) retained_record_identities: HashSet<RecordIdentity>,
+    pub(super) index: CandidateIndex,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +97,7 @@ impl Accumulator {
     pub(crate) fn new(requests: usize) -> Self {
         Self {
             authoritative_matcher: false,
+            indexed_workflow_matcher: false,
             ingress_unknown: false,
             refused_reply: false,
             unsolicited: Vec::new(),
@@ -108,6 +112,20 @@ impl Accumulator {
             retained_unmatched: 0,
             correlation_deadline_expired: false,
             retained_record_identities: HashSet::new(),
+            index: CandidateIndex::default(),
+        }
+    }
+
+    pub(super) fn sync_sent(
+        &mut self,
+        sent: &[Arc<crate::evidence::SentPacket>],
+        registry: &Registry,
+    ) {
+        let start = self.index.len();
+        if start < sent.len() {
+            for sent_request in &sent[start..] {
+                self.index.push(&sent_request.built().packet, registry);
+            }
         }
     }
 

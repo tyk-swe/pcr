@@ -8,6 +8,7 @@ use packetcraftr_core::{packet::Packet, protocol::BuiltinProtocol, protocol::sem
 use packetcraftr_core::budget::Deadline;
 use packetcraftr_core::error::Classified;
 use packetcraftr_core::packet::{MacAddress, VlanTag};
+use packetcraftr_netio::NativeCapability;
 use packetcraftr_netio::interface::Id as InterfaceId;
 use packetcraftr_netio::link::Mode;
 use packetcraftr_netio::route::{Decision, Provider};
@@ -306,9 +307,11 @@ fn select_link_mode(
         Mode::Layer2 | Mode::Auto => Mode::Layer2,
     };
     if mode == Mode::Layer2 && !route.capability.supports(Mode::Layer2) {
+        NativeCapability::Transmission(Mode::Layer2).check()?;
         return Err(Error::Layer2Unsupported);
     }
     if mode == Mode::Layer3 && !route.capability.supports(Mode::Layer3) {
+        NativeCapability::Transmission(Mode::Layer3).check()?;
         return Err(Error::Layer3Unsupported);
     }
 
@@ -397,3 +400,6 @@ fn select_link(
                 .any(|layer| BuiltinProtocol::of(layer) == Some(BuiltinProtocol::Ethernet)),
     })
 }
+
+#[cfg(test)]
+mod tests;

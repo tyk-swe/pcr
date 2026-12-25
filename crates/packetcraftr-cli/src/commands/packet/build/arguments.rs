@@ -15,9 +15,10 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Examples:
   packetcraftr --output pcap packet build --session tcp --packet 'ethernet()/ipv4(src=192.0.2.1,dst=192.0.2.2)/tcp(dport=80)/raw(text=ping)' --link-type ethernet --session-response-file reply.bin > conversation.pcap
 
 Packet sets expand in Cartesian order (last axis varies fastest); JSON and raw
-require a single packet. PCAP/PCAPNG output requires --link-type matching the
-first layer. --session expands a deterministic TCP or UDP conversation spaced
-by --session-step-ns from --timestamp.
+require a single packet. PCAP/PCAPNG output infers --link-type from the first
+layer when it is a built-in capture root and otherwise requires --link-type.
+--session expands a deterministic TCP or UDP conversation spaced by
+--session-step-ns from --timestamp.
 
 See `packetcraftr reference topics expressions` and `packetcraftr reference topics filters`.";
 

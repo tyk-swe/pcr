@@ -31,6 +31,12 @@ macro_rules! command_catalog {
             /// Export streams and reassembled IP datagrams with their physical dependencies.
             #[command(after_long_help = files::export::arguments::AFTER_LONG_HELP)]
             Export(files::export::arguments::Args) = "export" [Text, Json, Ndjson] => ("files", "export"),
+            /// Split a capture into numbered standalone captures by packets, bytes, or interval.
+            #[command(after_long_help = files::split::arguments::AFTER_LONG_HELP)]
+            Split(files::split::arguments::Args) = "split" [Text, Json, Ndjson] => ("files", "split"),
+            /// Remove duplicate frames within a bounded rolling packet or time window.
+            #[command(after_long_help = files::dedup::arguments::AFTER_LONG_HELP)]
+            Dedup(files::dedup::arguments::Args) = "dedup" [Text, Json, Ndjson] => ("files", "dedup"),
             /// Compute aggregate statistics over a capture file.
             #[command(after_long_help = analyze::stats::arguments::AFTER_LONG_HELP)]
             Stats(analyze::stats::arguments::Args) = "stats" [Text, Json, Csv] => ("analyze", "stats"),

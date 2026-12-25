@@ -45,6 +45,7 @@ pub(crate) struct WorkflowStep {
     /// This exchange's own evidence limit, or `None` to keep the executor's.
     max_responses: Option<usize>,
     max_template_packets: usize,
+    indexed_matcher: bool,
 }
 
 impl WorkflowStep {
@@ -55,6 +56,7 @@ impl WorkflowStep {
             interface: None,
             max_responses: None,
             max_template_packets: 1,
+            indexed_matcher: false,
         }
     }
 
@@ -71,6 +73,11 @@ impl WorkflowStep {
 
     pub(crate) fn template_packets(mut self, packets: usize) -> Self {
         self.max_template_packets = packets;
+        self
+    }
+
+    pub(crate) fn indexed_matcher(mut self) -> Self {
+        self.indexed_matcher = true;
         self
     }
 }
@@ -96,21 +103,23 @@ where
             Some(max_responses) => self.collection.clone().with_max_responses(max_responses),
             None => self.collection.clone(),
         };
+        let mut exchange = super::engine::WorkflowExchange::step(
+            Step {
+                template,
+                send,
+                timeout: step.timeout,
+                max_template_packets: step.max_template_packets,
+                collection,
+            },
+            self.operation,
+        )
+        .with_matcher(matches_request)
+        .with_stop(stop_after_response);
+        if step.indexed_matcher {
+            exchange = exchange.with_indexed_matcher();
+        }
         self.client
-            .exchange_workflow(
-                super::engine::WorkflowExchange::step(
-                    Step {
-                        template,
-                        send,
-                        timeout: step.timeout,
-                        max_template_packets: step.max_template_packets,
-                        collection,
-                    },
-                    self.operation,
-                )
-                .with_matcher(matches_request)
-                .with_stop(stop_after_response),
-            )
+            .exchange_workflow(exchange)
             .map_err(BoundaryError::from_error)
     }
 }

@@ -42,6 +42,8 @@ pub enum Error {
     },
     #[error(transparent)]
     InterfaceDiscovery(#[from] packetcraftr_netio::interface::Error),
+    #[error(transparent)]
+    Unsupported(#[from] packetcraftr_netio::Unsupported),
     #[error(
         "network device {selector} is unavailable: no interface matches the requested name or index"
     )]
@@ -126,6 +128,7 @@ impl Classified for Error {
         match self {
             Self::RouteLookup { failure, .. } | Self::InterfaceLookup { failure, .. } => *failure,
             Self::InterfaceDiscovery(error) => error.classification(),
+            Self::Unsupported(error) => error.classification(),
             Self::Interrupted(source) => source.classification(),
             Self::AmbiguousInterface { .. } => Classification::new(
                 crate::code::IoAmbiguousInterface,
@@ -196,6 +199,7 @@ impl Classified for Error {
         match self {
             Self::Neighbor(error) => error.causes(),
             Self::InterfaceDiscovery(error) => error.causes(),
+            Self::Unsupported(error) => error.causes(),
             error => packetcraftr_core::error::source_chain(error),
         }
     }

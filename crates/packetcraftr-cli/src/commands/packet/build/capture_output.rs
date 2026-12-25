@@ -4,11 +4,12 @@
 use std::time::SystemTime;
 
 use clap::Args;
+use packetcraftr_core::capture_file;
 use packetcraftr_core::error::Kind;
 use packetcraftr_core::frame::LinkType;
 use packetcraftr_core::packet::Packet;
+use packetcraftr_core::protocol::{BuiltinProtocol, builtin};
 use packetcraftr_core::registry::Registry;
-use packetcraftr_core::{capture_file, protocol::builtin};
 
 use crate::command_options::{CompressionArgs, link_type, parse_timestamp};
 use crate::errors::CliError;
@@ -21,9 +22,9 @@ pub(crate) struct CaptureOutputArgs {
         value_name = "NAME|NUMBER",
         value_parser = link_type::parse,
         help = format!(
-            "Capture link-layer type for generated frames, {}. Required for PCAP and \
-             PCAPNG output; the recipe's first layer must decode under the selected link \
-             type.",
+            "Capture link-layer type for generated frames, {}. For PCAP and PCAPNG \
+             output, inferred from the recipe's first layer when it is a built-in \
+             capture root; otherwise required.",
             link_type::names_help()
         ),
     )]
@@ -37,6 +38,13 @@ pub(crate) struct CaptureOutputArgs {
     pub(crate) compression: CompressionArgs,
 }
 
+pub(crate) struct PreparedCaptureOutput {
+    link_type: Option<LinkType>,
+    timestamp: SystemTime,
+    format: capture_file::Format,
+    compression: crate::command_options::Compression,
+}
+
 pub(crate) struct CaptureOutput {
     pub(crate) link_type: LinkType,
     pub(crate) timestamp: SystemTime,
@@ -45,10 +53,10 @@ pub(crate) struct CaptureOutput {
 }
 
 impl CaptureOutputArgs {
-    pub(crate) fn resolve(
+    pub(crate) fn prepare(
         self,
         format: crate::output::contract::Format,
-    ) -> Result<Option<CaptureOutput>, CliError> {
+    ) -> Result<Option<PreparedCaptureOutput>, CliError> {
         let compression = self.compression.for_output(format)?;
         let captures = match format {
             crate::output::contract::Format::Pcap => Some(capture_file::Format::Pcap),
@@ -70,23 +78,34 @@ impl CaptureOutputArgs {
             }
             return Ok(None);
         };
-        let link_type = self.link_type.ok_or_else(|| {
-            CliError::new(
-                Kind::Usage,
-                "capture output requires --link-type naming the generated frames' link layer",
-            )
-        })?;
         let timestamp = self
             .timestamp
             .map(|source| parse_timestamp(&source))
             .transpose()?
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        Ok(Some(CaptureOutput {
-            link_type,
+        Ok(Some(PreparedCaptureOutput {
+            link_type: self.link_type,
             timestamp,
             format: capture_format,
             compression,
         }))
+    }
+}
+
+impl PreparedCaptureOutput {
+    pub(crate) fn resolve(self, packet: &Packet) -> Result<CaptureOutput, CliError> {
+        let link_type = match self.link_type {
+            Some(link_type) => link_type,
+            None => infer_link_type(packet)?,
+        };
+        let capture = CaptureOutput {
+            link_type,
+            timestamp: self.timestamp,
+            format: self.format,
+            compression: self.compression,
+        };
+        capture.validate_root(packet)?;
+        Ok(capture)
     }
 }
 
@@ -191,6 +210,23 @@ impl CaptureOutput {
     }
 }
 
+fn infer_link_type(packet: &Packet) -> Result<LinkType, CliError> {
+    let first = packet
+        .layer(0)
+        .ok_or_else(|| CliError::new(Kind::Usage, "the recipe has no layers"))?;
+    BuiltinProtocol::of(first)
+        .and_then(LinkType::for_root_protocol)
+        .ok_or_else(|| {
+            CliError::new(
+                Kind::Usage,
+                format!(
+                    "recipe first layer {} has no built-in capture root; pass --link-type to select one",
+                    first.protocol_id().as_str(),
+                ),
+            )
+        })
+}
+
 fn validate_link_type(
     registry: &Registry,
     packet: &Packet,
@@ -222,4 +258,79 @@ fn validate_link_type(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_options::Compression;
+    use packetcraftr_core::protocol::link::Ethernet;
+    use packetcraftr_core::protocol::network::{Ipv4, Ipv6};
+    use packetcraftr_core::protocol::transport::Tcp;
+
+    fn prepared(
+        link_type: Option<LinkType>,
+        format: capture_file::Format,
+    ) -> PreparedCaptureOutput {
+        PreparedCaptureOutput {
+            link_type,
+            timestamp: SystemTime::UNIX_EPOCH,
+            format,
+            compression: Compression::None,
+        }
+    }
+
+    #[test]
+    fn infers_link_type_from_builtin_capture_root() {
+        let mut ipv4 = Packet::default();
+        ipv4.push(Ipv4::default());
+        let resolved = prepared(None, capture_file::Format::PcapNg)
+            .resolve(&ipv4)
+            .unwrap();
+        assert_eq!(resolved.link_type, LinkType::IPV4);
+
+        let mut ipv6 = Packet::default();
+        ipv6.push(Ipv6::default());
+        let resolved = prepared(None, capture_file::Format::Pcap)
+            .resolve(&ipv6)
+            .unwrap();
+        assert_eq!(resolved.link_type, LinkType::IPV6);
+
+        let mut ethernet = Packet::default();
+        ethernet.push(Ethernet::default());
+        let resolved = prepared(None, capture_file::Format::PcapNg)
+            .resolve(&ethernet)
+            .unwrap();
+        assert_eq!(resolved.link_type, LinkType::ETHERNET);
+    }
+
+    #[test]
+    fn explicit_link_type_overrides_inference() {
+        let mut ipv4 = Packet::default();
+        ipv4.push(Ipv4::default());
+        let resolved = prepared(Some(LinkType::RAW), capture_file::Format::PcapNg)
+            .resolve(&ipv4)
+            .unwrap();
+        assert_eq!(resolved.link_type, LinkType::RAW);
+    }
+
+    #[test]
+    fn rejects_recipe_without_builtin_capture_root() {
+        let mut tcp = Packet::default();
+        tcp.push(Tcp::default());
+        let error = prepared(None, capture_file::Format::PcapNg)
+            .resolve(&tcp)
+            .err()
+            .unwrap();
+        assert_eq!(error.classification.kind, Kind::Usage);
+        assert!(error.message.contains("tcp"));
+        assert!(error.message.contains("--link-type"));
+
+        let empty = Packet::default();
+        let error = prepared(None, capture_file::Format::PcapNg)
+            .resolve(&empty)
+            .err()
+            .unwrap();
+        assert_eq!(error.classification.kind, Kind::Usage);
+    }
 }

@@ -224,3 +224,141 @@ fn ndjson_failure_preserves_context_and_cause() {
     assert_eq!(code, ExitCode::from(5));
     assert_eq!(*writer.bytes.lock().unwrap(), before);
 }
+
+#[test]
+fn text_broken_pipe_exits_cleanly_without_stderr() {
+    let invocation = invocation(Format::Text, Writer::default());
+    let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
+
+    let code = command_failure_with(
+        &invocation,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &broken_pipe),
+        |_, _| panic!("text format must not emit JSON"),
+        |_| panic!("broken pipe on text output must not write to stderr"),
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    let generated = generation_exit(
+        &invocation,
+        Err(CliError::text_stdout("write stdout failed", &broken_pipe)),
+        |_| panic!("broken pipe on text generator must not write to stderr"),
+    );
+    assert_eq!(generated, ExitCode::SUCCESS);
+
+    let other_io = io::Error::other("no space left on device");
+    let reported = RefCell::new(false);
+    let code = command_failure_with(
+        &invocation,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &other_io),
+        |_, _| panic!("text format must not emit JSON"),
+        |error| {
+            assert_eq!(error.classification.code, crate::code::IoStdout);
+            *reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*reported.borrow());
+    assert_eq!(code, ExitCode::from(5));
+
+    let combined = CliError::text_stdout("write stdout failed", &broken_pipe).with_secondary(
+        "output finalization",
+        CliError::new(Kind::Io, "capture output finalization was not confirmed"),
+    );
+    let secondary_reported = RefCell::new(false);
+    let code = command_failure_with(
+        &invocation,
+        Command::Capture,
+        combined,
+        |_, _| panic!("text format must not emit JSON"),
+        |error| {
+            assert_eq!(error.classification.code, crate::code::IoRuntime);
+            assert!(
+                error
+                    .message
+                    .contains("capture output finalization was not confirmed")
+            );
+            *secondary_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*secondary_reported.borrow());
+    assert_eq!(code, ExitCode::from(5));
+
+    let generated_combined = CliError::text_stdout("write stdout failed", &broken_pipe)
+        .with_secondary(
+            "output finalization",
+            CliError::new(Kind::Io, "capture output finalization was not confirmed"),
+        );
+    let generated_reported = RefCell::new(false);
+    let generated = generation_exit(&invocation, Err(generated_combined), |error| {
+        assert_eq!(error.classification.code, crate::code::IoRuntime);
+        *generated_reported.borrow_mut() = true;
+        Ok(())
+    });
+    assert!(*generated_reported.borrow());
+    assert_eq!(generated, ExitCode::from(5));
+
+    let cancelled = self::invocation(Format::Text, Writer::default());
+    cancelled.control.cancellation.cancel();
+    let cancelled_reported = RefCell::new(false);
+    let code = command_failure_with(
+        &cancelled,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &broken_pipe),
+        |_, _| panic!("text format must not emit JSON"),
+        |_| {
+            *cancelled_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*cancelled_reported.borrow());
+    assert_eq!(code, ExitCode::from(130));
+
+    let cancelled_generated_reported = RefCell::new(false);
+    let generated = generation_exit(
+        &cancelled,
+        Err(CliError::text_stdout("write stdout failed", &broken_pipe)),
+        |_| {
+            *cancelled_generated_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*cancelled_generated_reported.borrow());
+    assert_eq!(generated, ExitCode::from(130));
+}
+
+#[test]
+fn non_text_formats_still_report_broken_pipes() {
+    let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
+    for format in [
+        Format::Json,
+        Format::Ndjson,
+        Format::Raw,
+        Format::Pcap,
+        Format::PcapNg,
+    ] {
+        let writer = Writer {
+            fail: true,
+            ..Default::default()
+        };
+        let invocation = invocation(format, writer);
+        if format == Format::Json {
+            invocation.begin_json().unwrap();
+        }
+        let reported = RefCell::new(false);
+        let code = command_failure_with(
+            &invocation,
+            Command::Build,
+            CliError::text_stdout("write stdout failed", &broken_pipe),
+            |_, _| Err(CliError::stdout("write stdout failed", &broken_pipe)),
+            |_| {
+                *reported.borrow_mut() = true;
+                Ok(())
+            },
+        );
+        assert!(*reported.borrow(), "format {format} must report to stderr");
+        assert_eq!(code, ExitCode::from(5), "format {format} must exit 5");
+    }
+}

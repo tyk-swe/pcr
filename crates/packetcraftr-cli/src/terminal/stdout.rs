@@ -26,7 +26,7 @@ impl From<WriteError> for CliError {
     fn from(error: WriteError) -> Self {
         match error {
             WriteError::Interrupted(interrupted) => Self::classified(interrupted),
-            WriteError::Write(source) => Self::stdout("write stdout failed", &source),
+            WriteError::Write(source) => Self::text_stdout("write stdout failed", &source),
         }
     }
 }
@@ -191,18 +191,30 @@ fn batch<T, W: Write>(
     let mut pending = invocation.stdout_batch().expect("batch installed");
     let flushed = write_batch(&mut pending, stdout());
     let value = result?;
-    flushed.map_err(|source| CliError::stdout("write stdout failed", &source))?;
+    flushed.map_err(|source| CliError::text_stdout("write stdout failed", &source))?;
     Ok(value)
 }
 
 pub(crate) fn write_raw_line(invocation: &Invocation, bytes: &[u8]) -> Result<(), CliError> {
+    write_raw_line_to(invocation, bytes, || io::stdout().lock())
+}
+
+fn write_raw_line_to<W: Write>(
+    invocation: &Invocation,
+    bytes: &[u8],
+    stdout: impl FnOnce() -> W,
+) -> Result<(), CliError> {
     let Some(mut pending) = invocation.stdout_batch() else {
-        return crate::publication::write_raw(bytes);
+        let mut stdout = stdout();
+        return stdout
+            .write_all(bytes)
+            .and_then(|()| stdout.flush())
+            .map_err(|source| CliError::text_stdout("write stdout failed", &source));
     };
     pending.extend_from_slice(bytes);
     if pending.len() >= BATCH_BYTES {
-        write_batch(&mut pending, io::stdout().lock())
-            .map_err(|source| CliError::stdout("write stdout failed", &source))?;
+        write_batch(&mut pending, stdout())
+            .map_err(|source| CliError::text_stdout("write stdout failed", &source))?;
     }
     Ok(())
 }
@@ -336,5 +348,64 @@ mod tests {
         .unwrap();
         assert_eq!(output.lines().count(), 1);
         assert!(output.starts_with("  \\n\\u{1b}[31m0000  48 69"));
+    }
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "injected write error"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "injected flush error"))
+        }
+    }
+
+    fn text_invocation() -> Invocation {
+        Invocation::new(
+            crate::output::contract::Format::Text,
+            crate::invocation::StreamEncoder::unattributed(io::sink()),
+            None,
+            Default::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn stdout_write_errors_distinguish_broken_pipe_from_other_io() {
+        for (kind, expect_broken_pipe, expected_code) in [
+            (
+                io::ErrorKind::BrokenPipe,
+                true,
+                crate::code::IoStdoutBrokenPipe,
+            ),
+            (io::ErrorKind::Other, false, crate::code::IoStdout),
+        ] {
+            let direct = CliError::from(WriteError::Write(io::Error::new(kind, "write failed")));
+            assert_eq!(direct.is_broken_pipe(), expect_broken_pipe);
+            assert_eq!(direct.classification.code, expected_code);
+
+            let invocation = text_invocation();
+            let batched = batch(
+                &invocation,
+                |batched| write_stdout_line(batched, format_args!("hello")),
+                || FailingWriter(kind),
+            )
+            .unwrap_err();
+            assert_eq!(batched.is_broken_pipe(), expect_broken_pipe);
+            assert_eq!(batched.classification.code, expected_code);
+
+            let raw_unbatched =
+                write_raw_line_to(&invocation, b"row\n", || FailingWriter(kind)).unwrap_err();
+            assert_eq!(raw_unbatched.is_broken_pipe(), expect_broken_pipe);
+
+            let raw_batched_invocation = invocation.with_stdout_batch();
+            let full_row = vec![b'a'; BATCH_BYTES];
+            let raw_batched =
+                write_raw_line_to(&raw_batched_invocation, &full_row, || FailingWriter(kind))
+                    .unwrap_err();
+            assert_eq!(raw_batched.is_broken_pipe(), expect_broken_pipe);
+        }
     }
 }

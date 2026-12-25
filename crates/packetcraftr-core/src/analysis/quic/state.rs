@@ -35,6 +35,7 @@ pub(super) enum PendingReason {
 }
 pub(super) struct Pending {
     pub(super) reason: PendingReason,
+    pub(super) kind: PacketKind,
     pub(super) bytes: Bytes,
     pub(super) direction: Direction,
     pub(super) dcid_length: usize,
@@ -42,6 +43,7 @@ pub(super) struct Pending {
     pub(super) timestamp: SystemTime,
     pub(super) flow: FlowKey,
     pub(super) keylog_revision: u64,
+    pub(super) attempted_epoch: u64,
 }
 #[derive(Default)]
 pub(super) struct Protection {
@@ -56,6 +58,7 @@ pub(super) struct Protection {
     pub(super) largest: [Option<u64>; 3],
     pub(super) seen: [BTreeSet<u64>; 3],
     pub(super) sent: [BTreeMap<u64, SystemTime>; 3],
+    pub(super) level_epochs: [u64; 4],
 }
 #[derive(Default)]
 pub(super) struct CryptoStream {
@@ -67,6 +70,7 @@ pub(super) struct State {
     pub(super) version: Version,
     pub(super) cids: Vec<Cid>,
     pub(super) indexed_cids: usize,
+    pub(super) indexed_paths: usize,
     pub(super) indexed_tokens: BTreeSet<[u8; 16]>,
     pub(super) indexed_time: Option<SystemTime>,
     pub(super) reset_index_dirty: bool,
@@ -175,6 +179,7 @@ impl State {
                 },
             ],
             indexed_cids: 0,
+            indexed_paths: 0,
             indexed_tokens: BTreeSet::new(),
             indexed_time: None,
             reset_index_dirty: false,
@@ -290,6 +295,7 @@ impl State {
         }
         self.retired_sequences
             .remove(&(issued.owner, issued.sequence));
+        self.protections[issued.owner.index()].level_epochs[3] += 1;
         self.context_changed = true;
         Ok(())
     }
@@ -349,6 +355,16 @@ impl State {
     }
     pub(super) fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub(super) fn level_epoch(&self, direction: Direction, kind: PacketKind) -> u64 {
+        let level = match kind {
+            PacketKind::Initial => 0,
+            PacketKind::Handshake => 1,
+            PacketKind::ZeroRtt => 2,
+            _ => 3,
+        };
+        self.protections[direction.index()].level_epochs[level]
     }
 
     pub(super) fn discard_pending(&mut self) {

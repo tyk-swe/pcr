@@ -2086,3 +2086,775 @@ fn quic_unassociated_reset_candidates_respect_the_pending_limit() {
     assert_eq!(summary.unassociated_packets, 1);
     assert_eq!(summary.decrypted_packets, 4);
 }
+
+#[test]
+fn quic_cid_length_bitmask_tracks_active_lengths_across_scopes_and_evictions() {
+    let mut interner = scope::Interner::with_limits(scope::Limits::default()).unwrap();
+    let scope_a = interner.intern(Some(0), Vec::new()).unwrap();
+    let scope_b = interner.intern(Some(1), Vec::new()).unwrap();
+    let def_a = interner.definition(scope_a).unwrap().clone();
+    let def_b = interner.definition(scope_b).unwrap().clone();
+    let mut collector = Collector::new(Limits {
+        max_connections: 2,
+        ..Limits::default()
+    })
+    .unwrap();
+    collector.append_keylog(keylog(0x1301).as_bytes(), true);
+    let flow = |scope, port| ScopedFlowKey {
+        scope,
+        flow: FlowKey {
+            source: "192.0.2.1".parse().unwrap(),
+            source_port: port,
+            destination: "192.0.2.2".parse().unwrap(),
+            destination_port: 443,
+        },
+    };
+    let dcid_a = [0xa1; 8];
+    let scid_a = [0xb1; 4];
+    let flow_a = flow(scope_a, 44001);
+    collector
+        .ingest(Datagram {
+            number: 1,
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            flow: &flow_a,
+            scope: &def_a,
+            payload: &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &dcid_a,
+                &scid_a,
+                0,
+                &crypto_frame(&hello(true, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid_a, true).unwrap(),
+            ),
+            source_frames: &[1],
+            truncated: false,
+        })
+        .unwrap();
+    assert_eq!(
+        collector.cid_lengths.get(&scope_a.get()).map(|l| l.mask),
+        Some((1u32 << 4) | (1u32 << 8))
+    );
+    assert!(!collector.cid_lengths.contains_key(&scope_b.get()));
+
+    let dcid_b = [0xc2; 12];
+    let flow_b = flow(scope_b, 44002);
+    collector
+        .ingest(Datagram {
+            number: 2,
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(2),
+            flow: &flow_b,
+            scope: &def_b,
+            payload: &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &dcid_b,
+                &[],
+                0,
+                &crypto_frame(&hello(true, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid_b, true).unwrap(),
+            ),
+            source_frames: &[2],
+            truncated: false,
+        })
+        .unwrap();
+    assert_eq!(
+        collector.cid_lengths.get(&scope_b.get()).map(|l| l.mask),
+        Some((1u32 << 0) | (1u32 << 12))
+    );
+
+    let dcid_c = [0xd3; 6];
+    let scid_c = [0xe3; 6];
+    let flow_c = flow(scope_b, 44003);
+    let evicted = collector
+        .ingest(Datagram {
+            number: 3,
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(3),
+            flow: &flow_c,
+            scope: &def_b,
+            payload: &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &dcid_c,
+                &scid_c,
+                0,
+                &crypto_frame(&hello(true, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid_c, true).unwrap(),
+            ),
+            source_frames: &[3],
+            truncated: false,
+        })
+        .unwrap();
+    assert_eq!(evicted.len(), 1);
+    assert!(!collector.cid_lengths.contains_key(&scope_a.get()));
+    assert_eq!(
+        collector.cid_lengths.get(&scope_b.get()).map(|l| l.mask),
+        Some((1u32 << 0) | (1u32 << 6) | (1u32 << 12))
+    );
+}
+
+#[test]
+fn quic_zero_length_cid_path_index_resolves_migrations_and_evictions() {
+    let mut h = Harness::new(Limits {
+        max_connections: 4,
+        ..Limits::default()
+    });
+    h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
+    let server_keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+    let client_keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x33)).unwrap();
+    let base_flow = h.flow.clone();
+    for port in 45000u16..45003 {
+        h.flow = ScopedFlowKey {
+            scope: base_flow.scope,
+            flow: FlowKey {
+                source_port: port,
+                ..base_flow.flow.clone()
+            },
+        };
+        let dcid = [(port & 0xff) as u8; 8];
+        h.feed(
+            true,
+            &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &dcid,
+                &[],
+                0,
+                &crypto_frame(&hello(true, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid, true).unwrap(),
+            ),
+        );
+        h.feed(
+            false,
+            &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &[],
+                &[],
+                0,
+                &crypto_frame(&hello(false, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid, false).unwrap(),
+            ),
+        );
+    }
+    assert_eq!(h.collector.zero_cid_paths.len(), 3);
+
+    h.flow = ScopedFlowKey {
+        scope: base_flow.scope,
+        flow: FlowKey {
+            source_port: 45001,
+            ..base_flow.flow.clone()
+        },
+    };
+    h.feed(
+        true,
+        &short_packet_to(&[], 0, false, &stream_frame(0, b"c2s", true), &client_keys),
+    );
+    h.feed(
+        false,
+        &short_packet_to(
+            &[],
+            0,
+            false,
+            &[stream_frame(0, b"s2c", true), vec![29, 0, 0]].concat(),
+            &server_keys,
+        ),
+    );
+    let (connections, summary) = h.finish();
+    assert_eq!(connections.len(), 3);
+    assert_eq!(summary.ambiguous_packets, 0);
+    assert!(connections[1].closed && !connections[1].incomplete);
+    assert_eq!(connections[1].metrics.one_rtt_packets, 2);
+}
+
+#[test]
+fn quic_reset_candidate_token_index_expires_and_replays_selectively() {
+    let mut h = Harness::new(Limits {
+        idle_expiry: Duration::from_secs(10),
+        max_pending_packets: 128,
+        ..Limits::default()
+    });
+    h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let expired_token = [0xe1; 16];
+    let target_token = [0xab; 16];
+    let other_token = [0xcd; 16];
+
+    let feed_at =
+        |collector: &mut Collector, frame: u64, ts: SystemTime, client: bool, payload: &[u8]| {
+            let flow = if client {
+                h.flow.clone()
+            } else {
+                h.flow.reverse()
+            };
+            collector
+                .ingest(Datagram {
+                    number: frame,
+                    timestamp: ts,
+                    flow: &flow,
+                    scope: &h.scope,
+                    payload,
+                    source_frames: &[frame],
+                    truncated: false,
+                })
+                .unwrap()
+        };
+
+    feed_at(
+        &mut h.collector,
+        1,
+        base,
+        false,
+        &[&[0x40][..], &[0x99; 8], &[0x98; 12], &expired_token].concat(),
+    );
+    feed_at(
+        &mut h.collector,
+        2,
+        base + Duration::from_secs(5),
+        false,
+        &[&[0x40][..], &[0x99; 8], &[0x98; 12], &other_token].concat(),
+    );
+    feed_at(
+        &mut h.collector,
+        3,
+        base + Duration::from_secs(6),
+        false,
+        &[&[0x40][..], &[0x99; 8], &[0x98; 12], &target_token].concat(),
+    );
+    assert_eq!(h.collector.reset_candidates.len(), 3);
+    assert_eq!(h.collector.reset_candidate_tokens.len(), 3);
+
+    feed_at(
+        &mut h.collector,
+        4,
+        base + Duration::from_secs(11),
+        true,
+        &long_packet(
+            Version::V1,
+            PacketKind::Initial,
+            true,
+            0,
+            &crypto_frame(&hello(true, 0x1301), 0),
+            &Keys::initial(Version::V1, &ORIGINAL, true).unwrap(),
+        ),
+    );
+    assert_eq!(h.collector.reset_candidates.len(), 2);
+    assert!(
+        !h.collector
+            .reset_candidate_tokens
+            .contains_key(&(h.scope.id.get(), expired_token))
+    );
+
+    feed_at(
+        &mut h.collector,
+        5,
+        base + Duration::from_secs(12),
+        false,
+        &long_packet(
+            Version::V1,
+            PacketKind::Initial,
+            false,
+            0,
+            &crypto_frame(&hello(false, 0x1301), 0),
+            &Keys::initial(Version::V1, &ORIGINAL, false).unwrap(),
+        ),
+    );
+    let keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+    feed_at(
+        &mut h.collector,
+        6,
+        base + Duration::from_secs(13),
+        false,
+        &short_packet(false, 0, false, &[1], &keys),
+    );
+    assert_eq!(h.collector.reset_candidates.len(), 2);
+
+    let issue = [&[24, 1, 0, 8][..], &[0x78; 8], &target_token].concat();
+    feed_at(
+        &mut h.collector,
+        7,
+        base + Duration::from_secs(14),
+        false,
+        &short_packet(false, 1, false, &issue, &keys),
+    );
+    assert_eq!(h.collector.reset_candidates.len(), 1);
+    assert!(
+        !h.collector
+            .reset_candidate_tokens
+            .contains_key(&(h.scope.id.get(), target_token))
+    );
+    assert!(
+        h.collector
+            .reset_candidate_tokens
+            .contains_key(&(h.scope.id.get(), other_token))
+    );
+
+    let (connections, summary) = h.finish();
+    assert_eq!(connections.len(), 1);
+    assert!(connections[0].stateless_reset && connections[0].closed && !connections[0].incomplete);
+    assert_eq!(connections[0].source_frames, vec![3, 4, 5, 6, 7]);
+    assert_eq!(summary.packets, 5);
+}
+
+#[test]
+fn quic_context_gated_retry_skips_unchanged_levels_and_recovers_staged_keys() {
+    let mut h = Harness::new(Limits::default());
+    h.hellos(Version::V1, 0x1301);
+    let handshake_keys =
+        Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x55)).unwrap();
+    let app_keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+    h.feed(
+        false,
+        &long_packet(
+            Version::V1,
+            PacketKind::Handshake,
+            false,
+            0,
+            &crypto_frame(&handshake(20, &[0xaa; 32]), 0),
+            &handshake_keys,
+        ),
+    );
+    h.feed(
+        false,
+        &short_packet(
+            false,
+            0,
+            false,
+            &[stream_frame(0, b"staged", true), vec![29, 0, 0]].concat(),
+            &app_keys,
+        ),
+    );
+    assert_eq!(h.collector.states.get(&0).unwrap().pending_len(), 2);
+
+    h.feed(
+        true,
+        &long_packet(
+            Version::V1,
+            PacketKind::Initial,
+            true,
+            1,
+            &[1],
+            &Keys::initial(Version::V1, &ORIGINAL, true).unwrap(),
+        ),
+    );
+    assert_eq!(h.collector.states.get(&0).unwrap().pending_len(), 2);
+
+    let hs_only = format!(
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}\n",
+        hex(&[0x11; 32]),
+        hex(&traffic_secret(0x1301, 0x55).0),
+    );
+    h.collector.append_keylog(hs_only.as_bytes(), false);
+    h.collector
+        .refresh(&Deadline::new(Duration::from_secs(5)), |_| Ok(()))
+        .unwrap();
+    let state = h.collector.states.get(&0).unwrap();
+    assert_eq!(state.pending_len(), 1);
+    assert_eq!(state.report.server_finished_frame, Some(3));
+    assert_eq!(state.report.metrics.authentication_failures, 0);
+
+    let app_only = format!(
+        "SERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&[0x11; 32]),
+        hex(&traffic_secret(0x1301, 0x44).0),
+    );
+    h.collector.append_keylog(app_only.as_bytes(), true);
+    let (connections, summary) = h.finish();
+    assert_eq!(connections.len(), 1);
+    assert!(connections[0].closed && !connections[0].incomplete);
+    assert_eq!(connections[0].pending_packets, 0);
+    assert_eq!(connections[0].streams[0].ranges[0].data.as_ref(), b"staged");
+    assert_eq!(summary.decrypted_packets, 5);
+}
+
+#[test]
+fn quic_indexed_matching_reset_and_retry_scale_subquadratically() {
+    let mut h = Harness::new(Limits {
+        max_connections: 256,
+        max_pending_packets: 512,
+        max_buffered_bytes: 32 * 1024 * 1024,
+        ..Limits::default()
+    });
+    let base_flow = h.flow.clone();
+    let app_keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+
+    for i in 0u16..128 {
+        let mut token = [0u8; 16];
+        token[..2].copy_from_slice(&i.to_be_bytes());
+        h.feed(
+            false,
+            &[&[0x40][..], &[0xfe; 8], &[0xed; 12], &token].concat(),
+        );
+    }
+
+    for i in 0u16..64 {
+        h.flow = ScopedFlowKey {
+            scope: base_flow.scope,
+            flow: FlowKey {
+                source_port: 46000 + i,
+                ..base_flow.flow.clone()
+            },
+        };
+        let dcid = [
+            0x50,
+            (i >> 8) as u8,
+            (i & 0xff) as u8,
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+        ];
+        h.feed(
+            true,
+            &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &dcid,
+                &[],
+                0,
+                &crypto_frame(&hello(true, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid, true).unwrap(),
+            ),
+        );
+        h.feed(
+            false,
+            &long_packet_with_cids(
+                Version::V1,
+                PacketKind::Initial,
+                &[],
+                &[],
+                0,
+                &crypto_frame(&hello(false, 0x1301), 0),
+                &Keys::initial(Version::V1, &dcid, false).unwrap(),
+            ),
+        );
+        for pn in 0u64..4 {
+            h.feed(
+                false,
+                &short_packet_to(&[], pn, false, &stream_frame(pn, b"x", pn == 3), &app_keys),
+            );
+        }
+    }
+
+    assert_eq!(
+        h.collector
+            .cid_lengths
+            .get(&base_flow.scope.get())
+            .map(|l| l.mask),
+        Some((1u32 << 0) | (1u32 << 8))
+    );
+    assert_eq!(h.collector.zero_cid_paths.len(), 64);
+    assert_eq!(h.collector.reset_candidates.len(), 128);
+    assert_eq!(h.collector.reset_candidate_tokens.len(), 128);
+
+    h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
+    let (connections, summary) = h.finish();
+    assert_eq!(connections.len(), 64);
+    assert_eq!(summary.ambiguous_packets, 0);
+    assert_eq!(summary.decrypted_packets, 64 * 6);
+    for connection in &connections {
+        assert_eq!(connection.pending_packets, 0);
+        assert_eq!(connection.streams[0].ranges[0].data.as_ref(), b"xxxx");
+        assert!(connection.streams[0].complete);
+    }
+}
+
+#[test]
+fn quic_reset_candidate_expiry_handles_regressed_timestamps() {
+    let mut h = Harness::new(Limits {
+        idle_expiry: Duration::from_secs(10),
+        ..Limits::default()
+    });
+    h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let fresh_token = [0xf1; 16];
+    let stale_token = [0x01; 16];
+
+    let feed_at = |collector: &mut Collector,
+                   flow: &ScopedFlowKey,
+                   frame: u64,
+                   ts: SystemTime,
+                   client: bool,
+                   payload: &[u8]| {
+        let directed = if client { flow.clone() } else { flow.reverse() };
+        collector
+            .ingest(Datagram {
+                number: frame,
+                timestamp: ts,
+                flow: &directed,
+                scope: &h.scope,
+                payload,
+                source_frames: &[frame],
+                truncated: false,
+            })
+            .unwrap()
+    };
+
+    let flow_a = h.flow.clone();
+    feed_at(
+        &mut h.collector,
+        &flow_a,
+        1,
+        base,
+        false,
+        &[&[0x40][..], &[0x99; 8], &[0x98; 12], &fresh_token].concat(),
+    );
+    feed_at(
+        &mut h.collector,
+        &flow_a,
+        2,
+        base - Duration::from_secs(50),
+        false,
+        &[&[0x40][..], &[0x99; 8], &[0x98; 12], &stale_token].concat(),
+    );
+
+    feed_at(
+        &mut h.collector,
+        &flow_a,
+        3,
+        base + Duration::from_secs(5),
+        true,
+        &long_packet(
+            Version::V1,
+            PacketKind::Initial,
+            true,
+            0,
+            &crypto_frame(&hello(true, 0x1301), 0),
+            &Keys::initial(Version::V1, &ORIGINAL, true).unwrap(),
+        ),
+    );
+    feed_at(
+        &mut h.collector,
+        &flow_a,
+        4,
+        base + Duration::from_secs(5),
+        false,
+        &long_packet(
+            Version::V1,
+            PacketKind::Initial,
+            false,
+            0,
+            &crypto_frame(&hello(false, 0x1301), 0),
+            &Keys::initial(Version::V1, &ORIGINAL, false).unwrap(),
+        ),
+    );
+    let keys = Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+    let issue_stale = [&[24, 1, 0, 8][..], &[0x78; 8], &stale_token].concat();
+    feed_at(
+        &mut h.collector,
+        &flow_a,
+        5,
+        base + Duration::from_secs(6),
+        false,
+        &short_packet(false, 0, false, &issue_stale, &keys),
+    );
+
+    let flow_b = ScopedFlowKey {
+        scope: flow_a.scope,
+        flow: FlowKey {
+            source_port: 44001,
+            ..flow_a.flow.clone()
+        },
+    };
+    let dcid_b = [0x41; 8];
+    let client_b = [0x42; 8];
+    let server_b = [0x43; 8];
+    feed_at(
+        &mut h.collector,
+        &flow_b,
+        6,
+        base + Duration::from_secs(7),
+        true,
+        &long_packet_with_cids(
+            Version::V1,
+            PacketKind::Initial,
+            &dcid_b,
+            &client_b,
+            0,
+            &crypto_frame(&hello(true, 0x1301), 0),
+            &Keys::initial(Version::V1, &dcid_b, true).unwrap(),
+        ),
+    );
+    feed_at(
+        &mut h.collector,
+        &flow_b,
+        7,
+        base + Duration::from_secs(7),
+        false,
+        &long_packet_with_cids(
+            Version::V1,
+            PacketKind::Initial,
+            &client_b,
+            &server_b,
+            0,
+            &crypto_frame(&hello(false, 0x1301), 0),
+            &Keys::initial(Version::V1, &dcid_b, false).unwrap(),
+        ),
+    );
+    let issue_fresh = [&[24, 1, 0, 8][..], &[0x79; 8], &fresh_token].concat();
+    feed_at(
+        &mut h.collector,
+        &flow_b,
+        8,
+        base + Duration::from_secs(7),
+        false,
+        &short_packet_to(&client_b, 0, false, &issue_fresh, &keys),
+    );
+
+    let (connections, _) = h.finish();
+    assert_eq!(connections.len(), 2);
+    assert!(!connections[0].stateless_reset && !connections[0].closed);
+    assert!(connections[1].stateless_reset && connections[1].closed);
+    assert_eq!(connections[1].source_frames, vec![1, 6, 7, 8]);
+}
+
+#[test]
+fn quic_conflicting_reset_token_replays_when_conflict_clears() {
+    for clear_by_eviction in [true, false] {
+        let mut h = Harness::new(Limits {
+            max_connections: 2,
+            max_pending_packets: 1,
+            idle_expiry: Duration::from_secs(10),
+            ..Limits::default()
+        });
+        h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
+        let server_keys =
+            Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x44)).unwrap();
+        let client_keys =
+            Keys::new(Suite::Aes128, Version::V1, &traffic_secret(0x1301, 0x33)).unwrap();
+        let shared_token = [0xaa; 16];
+        let base_flow = h.flow.clone();
+        let base_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+
+        let mut frame = 0u64;
+        let mut feed_conn = |port: u16, ts_offset: u64, client: bool, payload: &[u8]| {
+            frame += 1;
+            let flow = ScopedFlowKey {
+                scope: base_flow.scope,
+                flow: FlowKey {
+                    source_port: port,
+                    ..base_flow.flow.clone()
+                },
+            };
+            let directed = if client { flow } else { flow.reverse() };
+            h.events.extend(
+                h.collector
+                    .ingest(Datagram {
+                        number: frame,
+                        timestamp: base_ts + Duration::from_secs(ts_offset),
+                        flow: &directed,
+                        scope: &h.scope,
+                        payload,
+                        source_frames: &[frame],
+                        truncated: false,
+                    })
+                    .unwrap(),
+            );
+            frame
+        };
+
+        let mut open_and_advertise = |port: u16, tag: u8, ts_offset: u64| {
+            let dcid = [tag; 8];
+            let client_cid = [tag.wrapping_add(0x10); 8];
+            let server_cid = [tag.wrapping_add(0x20); 8];
+            feed_conn(
+                port,
+                ts_offset,
+                true,
+                &long_packet_with_cids(
+                    Version::V1,
+                    PacketKind::Initial,
+                    &dcid,
+                    &client_cid,
+                    0,
+                    &crypto_frame(&hello(true, 0x1301), 0),
+                    &Keys::initial(Version::V1, &dcid, true).unwrap(),
+                ),
+            );
+            feed_conn(
+                port,
+                ts_offset,
+                false,
+                &long_packet_with_cids(
+                    Version::V1,
+                    PacketKind::Initial,
+                    &client_cid,
+                    &server_cid,
+                    0,
+                    &crypto_frame(&hello(false, 0x1301), 0),
+                    &Keys::initial(Version::V1, &dcid, false).unwrap(),
+                ),
+            );
+            let issue = [
+                &[24, 1, 0, 8][..],
+                &[tag.wrapping_add(0x30); 8],
+                &shared_token,
+            ]
+            .concat();
+            feed_conn(
+                port,
+                ts_offset,
+                false,
+                &short_packet_to(&client_cid, 0, false, &issue, &server_keys),
+            );
+            (client_cid, server_cid)
+        };
+
+        let (_, server_cid_1) = open_and_advertise(47001, 0x11, 0);
+        let (client_cid_2, _) = open_and_advertise(47002, 0x22, 1);
+
+        let reset_frame = feed_conn(
+            47099,
+            2,
+            false,
+            &[&[0x40][..], &[0x99; 8], &[0x98; 12], &shared_token].concat(),
+        );
+
+        if clear_by_eviction {
+            let dcid_3 = [0x33; 8];
+            let client_cid_3 = [0x43; 8];
+            feed_conn(
+                47003,
+                3,
+                true,
+                &long_packet_with_cids(
+                    Version::V1,
+                    PacketKind::Initial,
+                    &dcid_3,
+                    &client_cid_3,
+                    0,
+                    &crypto_frame(&hello(true, 0x1301), 0),
+                    &Keys::initial(Version::V1, &dcid_3, true).unwrap(),
+                ),
+            );
+        } else {
+            feed_conn(
+                47001,
+                3,
+                true,
+                &short_packet_to(&server_cid_1, 0, false, &[25, 1], &client_keys),
+            );
+        }
+
+        feed_conn(
+            47098,
+            4,
+            false,
+            &[&[0x40][..], &[0x88; 8], &[0x87; 12], &[0xbb; 16]].concat(),
+        );
+        feed_conn(
+            47002,
+            15,
+            false,
+            &short_packet_to(&client_cid_2, 1, false, &[1], &server_keys),
+        );
+
+        let (connections, _) = h.finish();
+        let conn_1 = connections.iter().find(|c| c.connection == 0).unwrap();
+        let conn_2 = connections.iter().find(|c| c.connection == 1).unwrap();
+        assert!(!conn_1.stateless_reset);
+        assert!(conn_2.stateless_reset && conn_2.closed);
+        assert!(conn_2.source_frames.contains(&reset_frame));
+    }
+}

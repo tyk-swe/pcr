@@ -161,6 +161,32 @@ pub enum Error {
         other_interface: u32,
         other_link_type: u32,
     },
+    #[error("invalid capture split option: {0}")]
+    SplitOption(&'static str),
+    #[error("capture split exceeded the configured maximum of {limit} output files")]
+    SplitFileLimit { limit: usize },
+    #[error(
+        "capture frame with file headers requires {required} bytes, exceeding split limit of {limit} bytes"
+    )]
+    SplitFrameTooLarge { required: u64, limit: u64 },
+    #[error("interval split requires a timestamp on frame {frame}, but this frame has none")]
+    SplitTimestampUnavailable { frame: u64 },
+    #[error("interval split encountered a timestamp regression at frame {frame}")]
+    SplitClockRegression { frame: u64 },
+    #[error("capture split chunk {chunk} output failed")]
+    SplitSink {
+        chunk: usize,
+        #[source]
+        source: BoundaryError,
+    },
+    #[error("invalid capture dedup option: {0}")]
+    DedupOption(&'static str),
+    #[error("dedup rolling window exceeded its configured limit of {limit} entries")]
+    DedupWindowLimit { limit: usize },
+    #[error("time-window dedup requires a timestamp on frame {frame}, but this frame has none")]
+    DedupTimestampUnavailable { frame: u64 },
+    #[error("time-window dedup encountered a timestamp regression at frame {frame}")]
+    DedupClockRegression { frame: u64 },
 }
 
 fn format_resolution(resolution: TimestampResolution) -> String {
@@ -179,9 +205,9 @@ impl Classified for Error {
                 Some("reduce input or raise the finite invocation duration"),
             ),
             Self::Cancelled(source) => source.classification(),
-            Self::Predicate { source, .. } | Self::Transform { source, .. } => {
-                source.classification()
-            }
+            Self::Predicate { source, .. }
+            | Self::Transform { source, .. }
+            | Self::SplitSink { source, .. } => source.classification(),
             Self::MergeSource { source, .. } => source.classification(),
             Self::TransformMetadata(_) => Classification::new(
                 crate::error::Code::PacketCaptureTransformMetadata,
@@ -256,6 +282,32 @@ impl Classified for Error {
                 Kind::Usage,
                 Some("choose a supported merge order and a reorder window within the limit"),
             ),
+            Self::SplitOption(_) => Classification::new(
+                crate::error::Code::CliCaptureOption,
+                Kind::Usage,
+                Some("provide at least one positive split threshold and a valid file limit"),
+            ),
+            Self::DedupOption(_) => Classification::new(
+                crate::error::Code::CliCaptureOption,
+                Kind::Usage,
+                Some("choose a positive dedup window within the supported limit"),
+            ),
+            Self::SplitTimestampUnavailable { .. } | Self::DedupTimestampUnavailable { .. } => {
+                Classification::new(
+                    crate::error::Code::PacketTimestampUnavailable,
+                    Kind::Packet,
+                    Some("time-based splitting and deduplication require timestamped frames"),
+                )
+            }
+            Self::SplitClockRegression { .. } | Self::DedupClockRegression { .. } => {
+                Classification::new(
+                    crate::error::Code::PacketTimestamp,
+                    Kind::Packet,
+                    Some(
+                        "order frames chronologically before using time-based splitting or deduplication",
+                    ),
+                )
+            }
             Self::WrongWriterFormat { .. } => Classification::new(
                 crate::error::Code::CliCaptureOption,
                 Kind::Usage,
@@ -274,7 +326,10 @@ impl Classified for Error {
             | Self::MetadataByteLimit { .. }
             | Self::OptionLimit { .. }
             | Self::FrameLimitExceeded { .. }
-            | Self::StreamByteLimitExceeded { .. } => Classification::new(
+            | Self::StreamByteLimitExceeded { .. }
+            | Self::SplitFileLimit { .. }
+            | Self::SplitFrameTooLarge { .. }
+            | Self::DedupWindowLimit { .. } => Classification::new(
                 crate::error::Code::PolicyCaptureStreamLimit,
                 Kind::Policy,
                 Some(
@@ -298,6 +353,11 @@ impl Classified for Error {
             | Self::PcapNormalizeInterfaceConflict { number, .. } => {
                 Some(Coordinate::SourceFrame(*number))
             }
+            Self::SplitTimestampUnavailable { frame }
+            | Self::SplitClockRegression { frame }
+            | Self::DedupTimestampUnavailable { frame }
+            | Self::DedupClockRegression { frame } => Some(Coordinate::SourceFrame(*frame)),
+            Self::SplitSink { source, .. } => source.context(),
             Self::MergeSource { source, .. } => source.context(),
             _ => None,
         }
@@ -306,7 +366,9 @@ impl Classified for Error {
     /// A caller's `BoundaryError` carries a `causes` snapshot its source chain no longer holds.
     fn causes(&self) -> Vec<String> {
         match self {
-            Self::Predicate { source, .. } | Self::Transform { source, .. } => source.as_causes(),
+            Self::Predicate { source, .. }
+            | Self::Transform { source, .. }
+            | Self::SplitSink { source, .. } => source.as_causes(),
             error => crate::error::source_chain(error),
         }
     }

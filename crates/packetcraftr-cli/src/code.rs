@@ -54,6 +54,8 @@ pub(crate) const IoRuntime: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("io.runtime");
 pub(crate) const IoStdout: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("io.stdout");
+pub(crate) const IoStdoutBrokenPipe: packetcraftr_core::error::Code =
+    packetcraftr_core::error::Code::new("io.stdout_broken_pipe");
 pub(crate) const PacketBuildResourceLimit: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("packet.build_resource_limit");
 pub(crate) const PacketError: packetcraftr_core::error::Code =

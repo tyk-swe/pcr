@@ -5661,6 +5661,232 @@ fn retest_plan_verifies_an_anchored_bundle_and_orders_steps() {
     assert!(!stdout(&output).contains("retest_plan"));
 }
 
+fn run_with_stdin(args: &[impl AsRef<OsStr> + Debug], input: &[u8]) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn packetcraftr {args:?}: {error}"));
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("failed to wait on packetcraftr {args:?}: {error}"))
+}
+
+#[test]
+fn packet_build_infers_capture_link_type_and_honors_overrides() {
+    use packetcraftr_core::capture_file::Reader;
+    use packetcraftr_core::frame::LinkType;
+
+    let inferred = run(&[
+        "--output",
+        "pcapng",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4()/icmpv4(identifier=1)",
+    ]);
+    assert!(
+        inferred.status.success(),
+        "expected inferred pcapng build to succeed: {}",
+        String::from_utf8_lossy(&inferred.stderr)
+    );
+    let frames = Reader::with_limits(inferred.stdout.as_slice(), Default::default())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].link_type, LinkType::IPV4);
+
+    let inferred_pcap = run(&[
+        "--output",
+        "pcap",
+        "packet",
+        "build",
+        "--packet",
+        "ipv6()/icmpv6()",
+    ]);
+    assert!(
+        inferred_pcap.status.success(),
+        "expected inferred pcap build to succeed: {}",
+        String::from_utf8_lossy(&inferred_pcap.stderr)
+    );
+    let frames = Reader::with_limits(inferred_pcap.stdout.as_slice(), Default::default())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].link_type, LinkType::IPV6);
+
+    let overridden = run(&[
+        "--output",
+        "pcapng",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4()/icmpv4(identifier=1)",
+        "--link-type",
+        "raw",
+    ]);
+    assert!(
+        overridden.status.success(),
+        "expected explicit --link-type override to succeed: {}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    let frames = Reader::with_limits(overridden.stdout.as_slice(), Default::default())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].link_type, LinkType::RAW);
+
+    let rejected = run(&["--output", "pcapng", "packet", "build", "--packet", "tcp()"]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("tcp"), "{stderr}");
+    assert!(stderr.contains("--link-type"), "{stderr}");
+}
+
+#[test]
+fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
+    let hex_build = run(&[
+        "--output",
+        "hex",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4()/icmpv4(identifier=1)",
+    ]);
+    assert!(hex_build.status.success());
+
+    let hex_without_flag = run_with_stdin(&["packet", "dissect"], &hex_build.stdout);
+    assert_eq!(
+        hex_without_flag.status.code(),
+        Some(2),
+        "{hex_without_flag:?}"
+    );
+    let stderr = String::from_utf8_lossy(&hex_without_flag.stderr);
+    assert!(stderr.contains("--hex -"), "{stderr}");
+
+    let hex_as_raw = run_with_stdin(
+        &[
+            "--output",
+            "json",
+            "packet",
+            "dissect",
+            "--link-type",
+            "ipv4",
+        ],
+        &hex_build.stdout,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&hex_as_raw.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {hex_as_raw:?}"));
+    assert_eq!(
+        report["result"]["dissection"]["length"].as_u64(),
+        Some(hex_build.stdout.len() as u64),
+        "explicit --link-type should decode stdin bytes literally: {report}"
+    );
+
+    let hex_with_flag = run_with_stdin(
+        &["packet", "dissect", "--link-type", "ipv4", "--hex", "-"],
+        &hex_build.stdout,
+    );
+    assert!(
+        hex_with_flag.status.success(),
+        "expected --hex - to succeed: {}",
+        String::from_utf8_lossy(&hex_with_flag.stderr)
+    );
+
+    let raw_ipv4 = run(&[
+        "--output",
+        "raw",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4(src=192.0.2.1,dst=198.51.100.2)/icmpv4(identifier=1)",
+    ]);
+    assert!(raw_ipv4.status.success());
+
+    let raw_without_link_type = run_with_stdin(&["packet", "dissect"], &raw_ipv4.stdout);
+    assert_eq!(
+        raw_without_link_type.status.code(),
+        Some(2),
+        "{raw_without_link_type:?}"
+    );
+    let stderr = String::from_utf8_lossy(&raw_without_link_type.stderr);
+    assert!(stderr.contains("--link-type ipv4"), "{stderr}");
+    assert!(stderr.contains("files read -"), "{stderr}");
+
+    let raw_explicit_eth = run_with_stdin(
+        &["packet", "dissect", "--link-type", "ethernet"],
+        &raw_ipv4.stdout,
+    );
+    assert!(
+        raw_explicit_eth.status.success(),
+        "explicit --link-type ethernet should override raw-IP guard: {}",
+        String::from_utf8_lossy(&raw_explicit_eth.stderr)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw_file = dir.path().join("ipv4.bin");
+    std::fs::write(&raw_file, &raw_ipv4.stdout).unwrap();
+    let file_default_eth = run(&["packet", "dissect", "--file", raw_file.to_str().unwrap()]);
+    assert!(
+        file_default_eth.status.success(),
+        "--file without --link-type should preserve Ethernet default: {}",
+        String::from_utf8_lossy(&file_default_eth.stderr)
+    );
+
+    let raw_ipv6 = run(&[
+        "--output",
+        "raw",
+        "packet",
+        "build",
+        "--packet",
+        "ipv6()/icmpv6()",
+    ]);
+    assert!(raw_ipv6.status.success());
+    let raw_ipv6_without_link_type = run_with_stdin(&["packet", "dissect"], &raw_ipv6.stdout);
+    assert_eq!(
+        raw_ipv6_without_link_type.status.code(),
+        Some(2),
+        "{raw_ipv6_without_link_type:?}"
+    );
+    let stderr = String::from_utf8_lossy(&raw_ipv6_without_link_type.stderr);
+    assert!(stderr.contains("--link-type ipv6"), "{stderr}");
+}
+
+#[test]
+fn files_read_pcap_to_pcapng_rejection_mentions_normalize() {
+    let dir = tempfile::tempdir().unwrap();
+    let pcap = dir.path().join("input.pcap");
+    let built = run(&[
+        "--output",
+        "pcap",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4()/icmpv4(identifier=1)",
+    ]);
+    assert!(built.status.success());
+    std::fs::write(&pcap, &built.stdout).unwrap();
+
+    let output = run(&[
+        "--output",
+        "pcapng",
+        "files",
+        "read",
+        pcap.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--normalize"), "{stderr}");
+}
+
 fn help_line(stderr: &str) -> &str {
     stderr
         .lines()
@@ -6451,4 +6677,65 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
             .len(),
         0
     );
+}
+
+fn run_with_closed_stdout(args: &[impl AsRef<OsStr> + Debug]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(args)
+        .stdout(std::process::Stdio::from(writer))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn packetcraftr {args:?}: {error}"))
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("failed to wait on packetcraftr {args:?}: {error}"))
+}
+
+#[test]
+fn broken_pipe_exits_cleanly_for_text_and_fails_for_structured_output() {
+    let http2_capture = capture_path("http2-multiplexed.pcapng");
+    let http2_path = http2_capture.to_string_lossy().into_owned();
+
+    for args in [
+        vec!["reference", "protocols"],
+        vec!["analyze", "http2", http2_path.as_str()],
+        vec!["reference", "topics"],
+        vec!["--help"],
+    ] {
+        let output = run_with_closed_stdout(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "packetcraftr {args:?} should exit 0 on broken pipe, got {:?}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.is_empty(),
+            "packetcraftr {args:?} should write nothing to stderr on broken pipe, got:\n{stderr}"
+        );
+    }
+
+    for args in [
+        vec!["--output", "json", "reference", "protocols"],
+        vec![
+            "--output",
+            "ndjson",
+            "analyze",
+            "http2",
+            http2_path.as_str(),
+        ],
+    ] {
+        let output = run_with_closed_stdout(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "packetcraftr {args:?} should exit 5 on broken pipe\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("io.stdout"),
+            "packetcraftr {args:?} should report io.stdout on stderr, got:\n{stderr}"
+        );
+    }
 }

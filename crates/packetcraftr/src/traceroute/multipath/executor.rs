@@ -82,6 +82,7 @@ impl<P: PacketProviders, K: Clock> Runner for ClientRunner<'_, P, K> {
                     &operation,
                 )
                 .with_authoritative_matcher(&mut matcher)
+                .with_indexed_matcher()
                 .with_pinned(&mut self.pinned),
             )
             .map(|result| Evidence::from_exchange(grant.permit, result))

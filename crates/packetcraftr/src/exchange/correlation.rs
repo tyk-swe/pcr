@@ -21,6 +21,7 @@ use super::accumulator::{
     Accumulator, DuplicateRecord, ProcessContext, ProcessOutcome, UnsolicitedEvidence,
     UnsolicitedFreshness, WorkflowResponseMatcher,
 };
+use super::index::{CandidateIndex, Candidates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attribution {
@@ -53,19 +54,26 @@ fn ensure_correlation_active(deadline: &Window) -> Result<(), CorrelationDeadlin
 fn select_attribution(
     registry: &Registry,
     sent: &[std::sync::Arc<crate::evidence::SentPacket>],
+    index: &CandidateIndex,
     received_at: Option<Instant>,
     decoded: &DecodedPacket,
     deadline: &Window,
 ) -> Result<Attribution, CorrelationDeadlineExpired> {
+    ensure_correlation_active(deadline)?;
+    let Some(received_at) = received_at else {
+        return Ok(Attribution::None);
+    };
+    if received_at > deadline.ends_at() {
+        return Ok(Attribution::None);
+    }
+
+    let candidates = index.lookup(&decoded.packet);
     let mut best_match: Option<Match> = None;
     let mut equally_best = Vec::new();
-    for (request_index, sent_request) in sent.iter().enumerate() {
+    for request_index in candidates.iter() {
         ensure_correlation_active(deadline)?;
-        let Some(received_at) = received_at else {
-            continue;
-        };
-        let timing = sent_request.timing();
-        if received_at > deadline.ends_at() || !capture_follows_send(received_at, timing) {
+        let sent_request = &sent[request_index];
+        if !capture_follows_send(received_at, sent_request.timing()) {
             continue;
         }
 
@@ -102,9 +110,34 @@ fn select_attribution(
     Ok(attribution(&equally_best))
 }
 
+fn authoritative_attribution(
+    sent: &[std::sync::Arc<crate::evidence::SentPacket>],
+    candidates: Candidates<'_>,
+    received_at: Option<Instant>,
+    decoded: &DecodedPacket,
+    deadline: &Window,
+    matches_request: Option<&mut WorkflowResponseMatcher<'_>>,
+) -> Result<Attribution, CorrelationDeadlineExpired> {
+    let mut winners = Vec::new();
+    if let (Some(received_at), Some(matches)) = (received_at, matches_request) {
+        for index in candidates.iter() {
+            ensure_correlation_active(deadline)?;
+            let sent_request = &sent[index];
+            if received_at <= deadline.ends_at()
+                && capture_follows_send(received_at, sent_request.timing())
+                && matches(index, &sent_request.built().packet, decoded)
+            {
+                winners.push(index);
+            }
+        }
+    }
+    Ok(attribution(&winners))
+}
+
 /// The requests sent before the frame arrived that the workflow accepts it as a reply to.
 fn workflow_attribution(
     sent: &[std::sync::Arc<crate::evidence::SentPacket>],
+    candidates: Candidates<'_>,
     freshness: UnsolicitedFreshness,
     decoded: &DecodedPacket,
     deadline: &Window,
@@ -114,7 +147,11 @@ fn workflow_attribution(
         return Ok(Attribution::None);
     }
     let mut winners = Vec::new();
-    for (request_index, sent_request) in sent.iter().enumerate().take(freshness.eligible_requests) {
+    for request_index in candidates.iter() {
+        if request_index >= freshness.eligible_requests {
+            break;
+        }
+        let sent_request = &sent[request_index];
         let matched = matches_request(request_index, &sent_request.built().packet, decoded);
         ensure_correlation_active(deadline)?;
         if matched {
@@ -226,6 +263,7 @@ impl Accumulator {
         if context.window.expired() {
             return self.expire_decoded(identity, received_at, decoded, context);
         }
+        self.sync_sent(context.sent, context.registry);
         if integrity_failure {
             self.diagnostics.push_once(Diagnostic::new(
                 Severity::Warning,
@@ -245,25 +283,24 @@ impl Accumulator {
         }
 
         let selected = if self.authoritative_matcher {
-            let mut winners = Vec::new();
-            if let (Some(received_at), Some(matches)) = (received_at, matcher.as_deref_mut()) {
-                for (index, sent) in context.sent.iter().enumerate() {
-                    if context.window.expired() {
-                        return self.expire_decoded(identity, Some(received_at), decoded, context);
-                    }
-                    if received_at <= context.window.ends_at()
-                        && capture_follows_send(received_at, sent.timing())
-                        && matches(index, &sent.built().packet, &decoded)
-                    {
-                        winners.push(index);
-                    }
-                }
-            }
-            Ok(attribution(&winners))
+            let candidates = if self.indexed_workflow_matcher {
+                self.index.lookup(&decoded.packet)
+            } else {
+                Candidates::All(0..context.sent.len())
+            };
+            authoritative_attribution(
+                context.sent,
+                candidates,
+                received_at,
+                &decoded,
+                context.window,
+                matcher.as_deref_mut(),
+            )
         } else {
             select_attribution(
                 context.registry,
                 context.sent,
+                &self.index,
                 received_at,
                 &decoded,
                 context.window,
@@ -370,8 +407,14 @@ impl Accumulator {
         let Some(matches_request) = matcher else {
             return;
         };
+        let candidates = if self.indexed_workflow_matcher {
+            self.index.lookup(&refused.decoded.packet)
+        } else {
+            Candidates::All(0..refused.freshness.eligible_requests)
+        };
         if let Ok(Attribution::Unique(request_index)) = workflow_attribution(
             context.sent,
+            candidates,
             refused.freshness,
             &refused.decoded,
             context.window,
@@ -387,6 +430,7 @@ impl Accumulator {
         matches_request: &mut WorkflowResponseMatcher<'_>,
     ) -> ProcessOutcome {
         let ProcessContext {
+            registry,
             sent,
             window: deadline,
             collection,
@@ -400,6 +444,7 @@ impl Accumulator {
         if deadline.expired() {
             return self.expire_workflow_candidates(candidates);
         }
+        self.sync_sent(sent, registry);
 
         while let Some(candidate) = candidates.next() {
             if deadline.expired() {
@@ -410,8 +455,14 @@ impl Accumulator {
                 self.queue_unsolicited(candidate);
                 continue;
             };
+            let candidate_requests = if self.indexed_workflow_matcher {
+                self.index.lookup(&candidate.decoded.packet)
+            } else {
+                Candidates::All(0..freshness.eligible_requests)
+            };
             let request_index = match workflow_attribution(
                 sent,
+                candidate_requests,
                 freshness,
                 &candidate.decoded,
                 deadline,

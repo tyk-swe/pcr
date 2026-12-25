@@ -251,7 +251,9 @@ fn validate_rewrite_format(
             Classification::new(
                 crate::code::CliCaptureRewriteFormat,
                 Kind::Usage,
-                Some("select the capture output format matching the input capture"),
+                Some(
+                    "pass --normalize to convert between capture formats, or select the capture output format matching the input capture",
+                ),
             ),
             format!(
                 "capture rewriting cannot convert {input} input to {output} without normalization"

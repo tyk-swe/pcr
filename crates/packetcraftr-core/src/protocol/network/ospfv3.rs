@@ -5,8 +5,8 @@
 
 use crate::codec::{DecodeContext, EncodeContext, Error};
 use crate::field;
-use crate::protocol::common::{invalid, transport_checksum_parts, unsupported};
-use crate::protocol::message::{Reader, Records, Writer, message_codec};
+use crate::protocol::common::{invalid, transport_checksum_parts};
+use crate::protocol::message::{Reader, Records, message_codec};
 use bytes::Bytes;
 
 use super::ospf;
@@ -80,9 +80,14 @@ const VERSION: u8 = 3;
 const DD_MINIMUM: usize = 12;
 impl Ospfv3 {
     fn encode_wire(&self, c: &EncodeContext<'_>) -> Result<Vec<u8>, Error> {
-        let mut p = Writer::new(NAME, c.remaining_packet_bytes);
-        match self.packet_type {
-            1 => {
+        let body = ospf::encode_body(
+            NAME,
+            c,
+            self.packet_type,
+            &self.neighbors,
+            &self.lsas,
+            &self.data,
+            |p| {
                 p.u32(self.interface_id)?;
                 p.u8(self.priority)?;
                 if self.options > 0xff_ffff {
@@ -92,27 +97,28 @@ impl Ospfv3 {
                 p.u16(self.hello_interval)?;
                 p.u16(self.dead_interval)?;
                 p.u32(self.designated_router)?;
-                p.u32(self.backup_router)?;
-                ospf::encode_neighbors(&mut p, &self.neighbors, NAME)?;
-            }
-            4 | 5 => ospf::encode_lsas(&mut p, &self.lsas, self.packet_type, NAME)?,
-            2 | 3 => p.put(&self.data)?,
-            _ => return Err(unsupported(NAME, "unknown packet type")),
-        }
-        let mut w = Writer::new(NAME, c.remaining_packet_bytes);
-        w.u8(VERSION)?;
-        w.u8(self.packet_type)?;
-        let len = p.bytes.len() + 16;
-        w.u16(u16::try_from(len).map_err(|_| invalid(NAME, "packet too long"))?)?;
-        w.u32(self.router_id)?;
-        w.u32(self.area_id)?;
-        w.u16(0)?;
-        w.u8(self.instance_id)?;
-        w.u8(self.reserved)?;
-        w.put(&p.bytes)?;
-        let expected = transport_checksum_parts(NAME, c.network_envelope()?, 89, &[&w.bytes])?;
-        let sum = crate::protocol::message::checksum_value(NAME, &self.checksum, expected, c)?;
-        w.bytes[12..14].copy_from_slice(&sum.to_be_bytes());
+                p.u32(self.backup_router)
+            },
+        )?;
+        let header = ospf::Header {
+            version: VERSION,
+            packet_type: self.packet_type,
+            len: body.len() + 16,
+            router_id: self.router_id,
+            area_id: self.area_id,
+            checksum: &self.checksum,
+        };
+        let w = ospf::encode_packet(
+            NAME,
+            &header,
+            &body,
+            c,
+            |w| {
+                w.u8(self.instance_id)?;
+                w.u8(self.reserved)
+            },
+            |bytes| transport_checksum_parts(NAME, c.network_envelope()?, 89, &[bytes]),
+        )?;
         Ok(w.bytes)
     }
     fn parse_wire(
@@ -120,47 +126,37 @@ impl Ospfv3 {
         c: &DecodeContext<'_>,
     ) -> Result<(Self, Vec<crate::layout::FieldLayout>), Error> {
         let mut r = Reader::new(NAME, &b);
-        if r.u8()? != VERSION {
-            return Err(unsupported(NAME, "wrong OSPF version"));
-        }
+        let header = ospf::parse_header(&mut r, VERSION, |len| len == b.len())?;
         let mut s = Self {
-            packet_type: r.u8()?,
+            packet_type: header.packet_type,
+            router_id: header.router_id,
+            area_id: header.area_id,
+            checksum: header.checksum,
+            instance_id: r.u8()?,
+            reserved: r.u8()?,
             ..Self::default()
         };
-        let len = r.u16()? as usize;
-        if len != b.len() {
-            return Err(invalid(NAME, "packet length mismatch"));
-        }
-        s.router_id = r.u32()?;
-        s.area_id = r.u32()?;
-        s.checksum = field::WireValue::Exact(r.u16()?);
-        s.instance_id = r.u8()?;
-        s.reserved = r.u8()?;
-        let valid = c
-            .network
-            .map(|net| transport_checksum_parts(NAME, net, 89, &[&b]))
-            .transpose()?
-            .is_none_or(|sum| sum == 0);
-        if !valid {
-            return Err(invalid(NAME, "OSPF checksum mismatch"));
-        }
-        match s.packet_type {
-            1 => {
-                s.interface_id = r.u32()?;
-                s.priority = r.u8()?;
-                let opts = r.take(3)?;
-                s.options = u32::from_be_bytes([0, opts[0], opts[1], opts[2]]);
-                s.hello_interval = r.u16()?;
-                s.dead_interval = r.u16()?;
-                s.designated_router = r.u32()?;
-                s.backup_router = r.u32()?;
-                s.neighbors = ospf::parse_neighbors(&mut r, NAME)?;
-            }
-            4 | 5 => s.lsas = ospf::parse_lsas(&mut r, s.packet_type, NAME)?,
-            2 | 3 => s.data = ospf::parse_opaque_body(&mut r, s.packet_type, DD_MINIMUM, NAME)?,
-            _ => return Err(unsupported(NAME, "unsupported packet type")),
-        }
-        r.finish()?;
+        ospf::verify_checksum(
+            c.network
+                .map(|net| transport_checksum_parts(NAME, net, 89, &[&b]))
+                .transpose()?
+                .is_none_or(|sum| sum == 0),
+            NAME,
+        )?;
+        let body = ospf::parse_body(&mut r, s.packet_type, DD_MINIMUM, |r| {
+            s.interface_id = r.u32()?;
+            s.priority = r.u8()?;
+            let opts = r.take(3)?;
+            s.options = u32::from_be_bytes([0, opts[0], opts[1], opts[2]]);
+            s.hello_interval = r.u16()?;
+            s.dead_interval = r.u16()?;
+            s.designated_router = r.u32()?;
+            s.backup_router = r.u32()?;
+            Ok(())
+        })?;
+        s.neighbors = body.neighbors;
+        s.lsas = body.lsas;
+        s.data = body.data;
         Ok((s, ospf::header_layout(&b)))
     }
 }

@@ -4,13 +4,11 @@
 use std::fmt::Write as _;
 use std::time::SystemTime;
 
-use packetcraftr_core::error::Kind;
 use packetcraftr_netio::link::{Capability, Mode};
 
 use crate::command_options::{InterfaceSelector, ScopeArgs};
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Preflight is passive: it sends no packet, resolves no name, and opens no capture. It reports what this build and each selected interface can do, and it validates an engagement scope file when one is given. Operating system permission for raw sockets or capture is not probed, because probing it would need the very operation preflight exists to avoid, so permission is always reported as not probed.
@@ -35,13 +33,7 @@ impl Generate for Args {
         invocation: &crate::invocation::Invocation,
         _command_factory: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("preflight prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("preflight")?;
         let selector = self
             .interface
             .as_ref()

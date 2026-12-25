@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use crate::command_options::OfflineCaptureLimitsArgs;
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Classify recorded TCP SYN segments by their source and destination, sequence range, and TCP option bytes. Attempt sequences use base + variant * 4096 + attempt. The output counts distinct attempts and lists the SHA-256 digests of the option bytes seen for each variant.
@@ -50,13 +49,7 @@ impl Generate for TcpVantage {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("tcp-vantage prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("tcp-vantage")?;
         if !(1..=tcp_vantage::MAX_VARIANTS).contains(&self.variants)
             || !(1..=tcp_vantage::ATTEMPTS_PER_VARIANT).contains(&self.repeats)
         {

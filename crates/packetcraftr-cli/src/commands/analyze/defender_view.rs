@@ -163,13 +163,7 @@ impl Generate for DefenderView {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("defender-view prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("defender-view")?;
         if self.max_tls_buffer_bytes < analysis::tls::MAX_DIRECTION_BUFFER {
             return Err(CliError::classified(analysis::Error::InvalidLimit {
                 field: "--max-tls-buffer-bytes",

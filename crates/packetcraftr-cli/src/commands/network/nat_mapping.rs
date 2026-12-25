@@ -6,12 +6,10 @@ use std::path::PathBuf;
 
 use clap::Args;
 use packetcraftr::differential as lib;
-use packetcraftr_core::error::Kind;
 
 use super::differential::campaign;
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Classify NAT source-tuple stability from a differential Responder reception log. Only records matching a planned campaign attempt Variant, sequence, and payload digest are classified. Repeated records for one attempt count once. Conflicting sources for the same attempt make the log invalid. With --expected-source, a single matching tuple is reported as preserved; otherwise stable, port-varying, and address-varying mappings are distinguished. This observes one responder destination only, so stability here does not prove endpoint-independent mapping to other destinations.
@@ -39,13 +37,7 @@ impl Generate for NatMapping {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("nat-mapping prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("nat-mapping")?;
         let inputs = campaign::load(invocation, &self.campaign, &self.log, Some(MAX_RECORDS))?;
         let mapping = lib::nat_mapping(
             &inputs.receptions,

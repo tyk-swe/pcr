@@ -11,7 +11,6 @@ use crate::command_options::{DecodeArgs, OfflineLimitsArgs};
 use crate::commands::offline_analysis::prepare;
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Compare passive inventories from a baseline capture and a later capture. Hosts, observed transport ports, protocols, and ARP-established MAC addresses are compared by identity. New in this output means observed in the later capture and not observed in the baseline. It does not prove the host or service first existed then. No packets are sent and no names are resolved.
@@ -50,13 +49,7 @@ impl Generate for CaptureDiff {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("capture-diff prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("capture-diff")?;
         if self.before == Path::new("-") && self.after == Path::new("-") {
             return Err(CliError::new(
                 Kind::Usage,

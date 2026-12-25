@@ -131,14 +131,8 @@ pub(super) fn prepare(
     let targets = ingested.targets;
     let origins = ingested.origins;
 
-    if gate.plan_only && invocation.format != crate::output::contract::Format::Text {
-        return Err(CliError::new(
-            Kind::Usage,
-            format!(
-                "--plan-only prints text only, not --output {}",
-                invocation.format
-            ),
-        ));
+    if gate.plan_only {
+        invocation.require_text("--plan-only")?;
     }
     let list = list && !gate.plan_only;
     let policy = crate::system::resolve_policy(invocation, policy)?;

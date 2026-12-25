@@ -10,7 +10,6 @@ use packetcraftr_core::error::Kind;
 use crate::command_options::OfflineCaptureLimitsArgs;
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Measures how much of the operator capture a sensor capture can see. Frames pair first by exact bytes, then by strict prefix of at least 20 captured bytes so snap-length truncation is counted separately from loss without treating degenerate prefixes as visibility. Timestamp skew is reported only for paired frames and assumes the two capture clocks are comparable. This measures capture visibility, not forwarding or detection.
@@ -34,13 +33,7 @@ impl Generate for CaptureFidelity {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("capture-fidelity prints text only, not --output {format}"),
-            ));
-        }
+        invocation.require_text("capture-fidelity")?;
         if self.operator == Path::new("-") && self.sensor == Path::new("-") {
             return Err(CliError::new(
                 Kind::Usage,

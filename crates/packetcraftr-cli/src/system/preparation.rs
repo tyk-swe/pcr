@@ -140,15 +140,7 @@ pub(crate) fn enforce_plan_gate(
         ));
     };
     if gate.plan_only {
-        if invocation.format != crate::output::contract::Format::Text {
-            return Err(CliError::new(
-                core::error::Kind::Usage,
-                format!(
-                    "--plan-only prints text only, not --output {}",
-                    invocation.format
-                ),
-            ));
-        }
+        invocation.require_text("--plan-only")?;
         crate::terminal::emit_stdout_document(
             invocation,
             &format!(

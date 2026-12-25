@@ -155,6 +155,16 @@ impl Invocation {
         self.control.check()
     }
 
+    pub(crate) fn require_text(&self, subject: &str) -> Result<(), CliError> {
+        if self.format != Format::Text {
+            return Err(CliError::new(
+                packetcraftr_core::error::Kind::Usage,
+                format!("{subject} prints text only, not --output {}", self.format),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn json_attempted(&self) -> bool {
         self.json_attempted.load(Ordering::Relaxed)
     }
@@ -219,5 +229,52 @@ impl std::fmt::Debug for Invocation {
             .field("format", &self.format)
             .field("deadline", &self.control.deadline)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::contract::Command;
+    use packetcraftr_core::error::Kind;
+
+    fn invocation_with_format(format: Format) -> Invocation {
+        Invocation::new(
+            format,
+            StreamEncoder::new(Command::Build, std::io::sink()),
+            None,
+            Cancellation::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn require_text_accepts_text_format() {
+        let invocation = invocation_with_format(Format::Text);
+        assert!(invocation.require_text("topics").is_ok());
+    }
+
+    #[test]
+    fn require_text_rejects_non_text_formats_with_usage_error() {
+        for format in [
+            Format::Json,
+            Format::Csv,
+            Format::Ndjson,
+            Format::Hex,
+            Format::Raw,
+            Format::Pcap,
+            Format::PcapNg,
+        ] {
+            let invocation = invocation_with_format(format);
+            let error = invocation
+                .require_text("--plan-only")
+                .expect_err("non-text format should fail");
+            assert_eq!(error.classification.kind, Kind::Usage);
+            assert_eq!(error.classification.remediation, None);
+            assert_eq!(
+                error.message,
+                format!("--plan-only prints text only, not --output {format}")
+            );
+        }
     }
 }

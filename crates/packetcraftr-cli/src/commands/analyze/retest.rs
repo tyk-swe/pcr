@@ -10,7 +10,6 @@ use packetcraftr_core::security::{bundle, diff};
 use crate::commands::security::{Bounds, input, invalid, read, source};
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const PLAN_AFTER_LONG_HELP: &str = r"Build an ordered checklist of commands and recorded digests from an engagement journal. With --bundle, verify the journal head. Failure gates evaluate journaled commands supported by analyze report. At least one such result is required, and every distinct result of those commands must have a file with matching bytes. All records still appear in the checklist. The combined bytes read from input files must fit within --max-result-bytes.
@@ -58,16 +57,6 @@ pub(crate) struct BundleVerify {
     results: Vec<PathBuf>,
     #[command(flatten)]
     bounds: Bounds,
-}
-
-fn require_text(format: Format, command: &str) -> Result<(), CliError> {
-    if format != Format::Text {
-        return Err(CliError::new(
-            Kind::Usage,
-            format!("{command} prints text only, not --output {format}"),
-        ));
-    }
-    Ok(())
 }
 
 fn journaled_gate_fails(
@@ -181,8 +170,7 @@ impl Generate for FindingsDiff {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        require_text(format, "findings-diff")?;
+        invocation.require_text("findings-diff")?;
         input::validate_stdin_sources([self.before.as_path(), self.after.as_path()])?;
         let before = input::report(&read(
             invocation,
@@ -235,8 +223,7 @@ impl Generate for BundleVerify {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        require_text(format, "bundle-verify")?;
+        invocation.require_text("bundle-verify")?;
         input::validate_stdin_sources(
             std::iter::once(&self.bundle)
                 .chain(self.results.iter())
@@ -293,7 +280,7 @@ impl Generate for RetestPlan {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        require_text(invocation.format, "retest-plan")?;
+        invocation.require_text("retest-plan")?;
         input::validate_stdin_sources(
             std::iter::once(&self.journal)
                 .chain(self.bundle.iter())

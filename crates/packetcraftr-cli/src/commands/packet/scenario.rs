@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use crate::command_options::{link_type, parse_timestamp};
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Generate a deterministic labelled synthetic capture from a packetcraftr.scenario/v1 document. Each step names one packet expression or packet document, a ground-truth label, its delay before each generated frame, and a repeat count. Frames are built offline with default addresses and checksums, never sent, and the side labels file records every frame index, timestamp offset, step, tags, and exact byte digest. Both destinations must be new files.
@@ -102,13 +101,6 @@ impl Generate for ScenarioBuild {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("scenario-build prints text only, not --output {format}"),
-            ));
-        }
         let same_destination = crate::staged_output::same_destination;
         if same_destination(&self.write, &self.labels)
             || same_destination(&self.path, &self.write)

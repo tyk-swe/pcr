@@ -9,7 +9,7 @@ use packetcraftr_core::error::{Classification, Kind};
 
 use crate::commands::{CommandExit, Generate};
 use crate::errors::{CliError, exit_codes_help};
-use crate::output::contract::{Command, Format, OUTPUT_FORMATS_HELP};
+use crate::output::contract::OUTPUT_FORMATS_HELP;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Without NAME, lists the topics. Topics print text only and need no capture, network, or privileges.
@@ -70,13 +70,6 @@ impl Generate for Args {
         invocation: &crate::invocation::Invocation,
         _command_factory: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        let format = invocation.format;
-        if format != Format::Text {
-            return Err(CliError::new(
-                Kind::Usage,
-                format!("topics prints text only, not --output {format}"),
-            ));
-        }
         emit_stdout_document(invocation, &render(self.name.as_deref())?)?;
         Ok(CommandExit::SUCCESS)
     }
@@ -122,15 +115,10 @@ fn listing() -> String {
 }
 
 fn formats() -> String {
-    let commands = Command::ALL;
+    let commands = crate::commands::registry::INVENTORY;
     let width = commands
         .iter()
-        .map(|command| {
-            crate::commands::registry::entry(command.as_str())
-                .expect("registered command")
-                .path()
-                .len()
-        })
+        .map(|entry| entry.path().len())
         .max()
         .unwrap_or(0);
     let mut help = String::from(OUTPUT_FORMATS_HELP);
@@ -150,20 +138,14 @@ fn formats() -> String {
          and --field requires text, csv, or ndjson (CSV requires at least one --field).\n\n\
          Formats by command:\n",
     );
-    for command in commands {
-        let names = command
-            .formats()
+    for entry in commands {
+        let names = entry
+            .formats
             .iter()
             .map(|format| format.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(
-            help,
-            "  {:<width$}  {names}",
-            crate::commands::registry::entry(command.as_str())
-                .expect("registered command")
-                .path()
-        );
+        let _ = writeln!(help, "  {:<width$}  {names}", entry.path());
     }
     help
 }

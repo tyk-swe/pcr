@@ -241,7 +241,7 @@ fn validate_output_enforces_csv_field_write_and_dissect_rules() {
     assert_eq!(missing_fields.classification.kind, Kind::Usage);
     assert_eq!(
         missing_fields.message,
-        crate::field_projection::missing_fields_error().message
+        crate::field_projection::missing_fields_error(Format::Csv).message
     );
 
     let write_without_fields =
@@ -249,7 +249,7 @@ fn validate_output_enforces_csv_field_write_and_dissect_rules() {
     assert_eq!(write_without_fields.classification.kind, Kind::Usage);
     assert_eq!(
         write_without_fields.message,
-        crate::field_projection::missing_fields_error().message
+        crate::field_projection::missing_fields_error(Format::Csv).message
     );
 
     let dissect_csv = validate_output(&parse(&["--dissect"]), Format::Csv).unwrap_err();

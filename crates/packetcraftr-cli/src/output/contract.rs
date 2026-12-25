@@ -82,10 +82,32 @@ pub(crate) fn aggregate_input<T: DeserializeOwned>(
 
 macro_rules! published_commands {
     (@variant $name:literal, $variant:expr) => { $variant };
+    (@formats_match $self:ident; $( $variant:ident => $formats:expr, )*; ) => {
+        match $self {
+            $( Self::$variant => $formats, )*
+        }
+    };
+    (@formats_match $self:ident; $( $acc_v:ident => $acc_f:expr, )*;
+        $variant:ident = $name:literal [$($format:ident),+], $($rest:tt)*
+    ) => {
+        published_commands!(@formats_match $self;
+            $( $acc_v => $acc_f, )*
+            $variant => &[$(Format::$format),+], ;
+            $($rest)*
+        )
+    };
+    (@formats_match $self:ident; $( $acc_v:ident => $acc_f:expr, )*;
+        $variant:ident [$($format:ident),+], $($rest:tt)*
+    ) => {
+        published_commands!(@formats_match $self;
+            $( $acc_v => $acc_f, )* ;
+            $($rest)*
+        )
+    };
     (
         $(
             $(#[$attribute:meta])*
-            $variant:ident($arguments:ty) $(= $name:literal [$($format:ident),+])?
+            $variant:ident($arguments:ty) $(= $name:literal)? [$($format:ident),+]
                 => ($group:literal, $canonical:literal $(, $category:ident)?),
         )*
     ) => {
@@ -113,9 +135,7 @@ macro_rules! published_commands {
             }
 
             pub const fn formats(self) -> &'static [Format] {
-                match self {
-                    $( $( Self::$variant => &[$(Format::$format),+], )? )*
-                }
+                published_commands!(@formats_match self; ; $( $variant $(= $name)? [$($format),+], )*)
             }
         }
 
@@ -190,6 +210,40 @@ impl Format {
 impl fmt::Display for Format {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+/// Advertises only one subcommand's supported formats in help and completions
+/// while still parsing every global `Format` so dispatch reports `cli.output_format`.
+#[derive(Clone, Debug)]
+pub(crate) struct FormatValueParser {
+    allowed: &'static [Format],
+}
+
+impl FormatValueParser {
+    pub(crate) const fn new(allowed: &'static [Format]) -> Self {
+        Self { allowed }
+    }
+}
+
+impl clap::builder::TypedValueParser for FormatValueParser {
+    type Value = Format;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        clap::builder::EnumValueParser::<Format>::new().parse_ref(cmd, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(self.allowed.iter().map(|format| {
+            clap::builder::PossibleValue::new(format.as_str())
+        })))
     }
 }
 

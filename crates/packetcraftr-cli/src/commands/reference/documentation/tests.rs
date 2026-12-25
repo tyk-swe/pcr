@@ -6,7 +6,7 @@ use clap::CommandFactory;
 use super::*;
 use crate::app::cli::Cli;
 use crate::commands::Generate;
-use crate::output::contract::Command;
+use crate::output::contract::{Command, Format};
 use crate::output::stream::StreamEncoder;
 use packetcraftr_core::budget::Cancellation;
 
@@ -106,23 +106,6 @@ fn render_errors_create_no_directories() {
     .unwrap_err();
     assert!(error.message.contains("render manual"));
     assert!(error.message.contains("man/test.1"));
-    for format in [
-        Format::Json,
-        Format::Csv,
-        Format::Ndjson,
-        Format::Hex,
-        Format::Raw,
-        Format::Pcap,
-        Format::PcapNg,
-    ] {
-        assert!(
-            Args {
-                directory: destination.clone()
-            }
-            .generate(&invocation_with_format(format), Cli::command)
-            .is_err()
-        );
-    }
     assert!(!destination.exists());
 }
 

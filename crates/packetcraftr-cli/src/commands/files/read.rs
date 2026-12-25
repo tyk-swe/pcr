@@ -86,7 +86,7 @@ pub(super) fn run(
         return projection::run(invocation, arguments);
     }
     if matches!(format, Format::Json | Format::Csv) {
-        return Err(crate::field_projection::missing_fields_error());
+        return Err(crate::field_projection::missing_fields_error(format));
     }
     let Args {
         fields: _,

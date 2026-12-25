@@ -247,7 +247,7 @@ fn validate_output(args: &Args, format: Format) -> Result<Compression, CliError>
         ));
     }
     if format == Format::Csv && args.fields.is_empty() {
-        return Err(crate::field_projection::missing_fields_error());
+        return Err(crate::field_projection::missing_fields_error(format));
     }
     if !args.fields.is_empty() && !matches!(format, Format::Text | Format::Csv | Format::Ndjson) {
         return Err(CliError::from_classification(

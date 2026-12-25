@@ -3,7 +3,8 @@
 
 //! Presentation metadata layered over command-owned argument definitions.
 
-use super::{ANALYZE_CATEGORIES, Command, Entry, INVENTORY, NETWORK_CATEGORIES};
+use super::{ANALYZE_CATEGORIES, Entry, INVENTORY, NETWORK_CATEGORIES};
+use crate::output::contract::FormatValueParser;
 
 const SHORT_HELP_HIDDEN: &[&str] = &[
     "tls-port",
@@ -153,24 +154,22 @@ fn show_in_short_help(arg: &clap::Arg, name: &str, section: &str) -> bool {
     )
 }
 
-pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
+pub(super) fn leaf(
+    command: clap::Command,
+    entry: &Entry,
+    output_arg: Option<&clap::Arg>,
+) -> clap::Command {
     let examples = command
         .get_after_long_help()
         .map(ToString::to_string)
         .unwrap_or_default();
     let short_examples = short_examples(&examples);
-    let formats = Command::ALL
+    let formats = entry
+        .formats
         .iter()
-        .find(|command| command.as_str() == entry.identifier)
-        .map(|command| {
-            command
-                .formats()
-                .iter()
-                .map(|format| format.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_else(|| "text".to_owned());
+        .map(|format| format.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let full = format!(
         "{examples}\n\nSupported output formats: {formats}.\nUse -v/--verbose for retained evidence and technical details in text output.\nCommand: packetcraftr {}.",
         entry.path()
@@ -183,7 +182,7 @@ pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
         )
     );
     let mut order = 0;
-    command
+    let command = command
         .mut_args(|arg| {
             if arg.is_global_set() {
                 return arg;
@@ -209,7 +208,14 @@ pub(super) fn leaf(command: clap::Command, entry: &Entry) -> clap::Command {
                 .hide_short_help(!visible)
         })
         .after_help(short)
-        .after_long_help(full)
+        .after_long_help(full);
+    match output_arg {
+        Some(arg) => command.arg(
+            arg.clone()
+                .value_parser(FormatValueParser::new(entry.formats)),
+        ),
+        None => command,
+    }
 }
 
 fn short_examples(help: &str) -> Option<String> {
@@ -661,5 +667,58 @@ mod tests {
         assert!(!scan_flags.contains("--adaptive"));
         assert!(!scan_flags.contains("--min-window"));
         assert!(!scan_flags.contains("--initial-window"));
+    }
+
+    #[test]
+    fn leaf_help_narrows_output_possible_values_while_preserving_global_parsing() {
+        use clap::FromArgMatches;
+
+        let mut command = crate::app::cli::Cli::command();
+        command.build();
+        let root_output = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "format")
+            .expect("root defines global --output");
+        assert_eq!(root_output.get_possible_values().len(), 8);
+
+        for entry in crate::commands::registry::INVENTORY {
+            let leaf = command
+                .find_subcommand(entry.group)
+                .and_then(|group| group.find_subcommand(entry.name))
+                .unwrap_or_else(|| panic!("{} is registered", entry.path()));
+            let output_arg = leaf
+                .get_arguments()
+                .find(|arg| arg.get_id() == "format")
+                .unwrap_or_else(|| panic!("{} inherits --output", entry.path()));
+            let advertised: Vec<String> = output_arg
+                .get_possible_values()
+                .into_iter()
+                .map(|value| value.get_name().to_owned())
+                .collect();
+            let expected: Vec<String> = entry
+                .formats
+                .iter()
+                .map(|format| format.as_str().to_owned())
+                .collect();
+            assert_eq!(advertised, expected, "{}", entry.path());
+        }
+
+        for argv in [
+            ["packetcraftr", "--output", "json", "network", "preflight"],
+            ["packetcraftr", "network", "preflight", "--output", "json"],
+            ["packetcraftr", "--output", "ndjson", "reference", "topics"],
+            ["packetcraftr", "reference", "topics", "--output", "ndjson"],
+        ] {
+            let matches = crate::app::cli::Cli::command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
+            let parsed = crate::app::cli::Cli::from_arg_matches(&matches).unwrap();
+            let expected = if argv.contains(&"ndjson") {
+                crate::output::contract::Format::Ndjson
+            } else {
+                crate::output::contract::Format::Json
+            };
+            assert_eq!(parsed.format, expected, "{argv:?}");
+        }
     }
 }

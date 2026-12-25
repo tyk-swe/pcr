@@ -337,10 +337,24 @@ impl Projector {
     }
 }
 
-pub(crate) fn missing_fields_error() -> CliError {
-    CliError::new(
-        core::error::Kind::Usage,
-        "this output format requires --field selections",
+pub(crate) fn missing_fields_error(format: Format) -> CliError {
+    let remediation = match format {
+        Format::Json => {
+            "pass one or more --field <EXPR> options, or use --output ndjson without --field"
+        }
+        Format::Ndjson => {
+            "pass one or more --field <EXPR> options, or use --output json without --field"
+        }
+        _ => "pass one or more --field <EXPR> options",
+    };
+    CliError::from_classification(
+        core::error::Classification::new(
+            core::error::Code::CliError,
+            core::error::Kind::Usage,
+            Some(remediation),
+        ),
+        format!("{format} output for this command requires --field selections"),
+        Vec::new(),
     )
 }
 
@@ -569,5 +583,22 @@ mod tests {
             let error = projector.emit(1, &context, &invocation).unwrap_err();
             assert_eq!(error.classification.code, expected);
         }
+    }
+
+    #[test]
+    fn missing_fields_error_names_field_syntax_and_alternative_format() {
+        let json_error = missing_fields_error(Format::Json);
+        assert_eq!(json_error.classification.kind, core::error::Kind::Usage);
+        assert_eq!(json_error.exit_code(), 2);
+        let json_hint = json_error.classification.remediation.unwrap();
+        assert!(json_hint.contains("--field"));
+        assert!(json_hint.contains("--output ndjson"));
+
+        let ndjson_error = missing_fields_error(Format::Ndjson);
+        assert_eq!(ndjson_error.classification.kind, core::error::Kind::Usage);
+        assert_eq!(ndjson_error.exit_code(), 2);
+        let ndjson_hint = ndjson_error.classification.remediation.unwrap();
+        assert!(ndjson_hint.contains("--field"));
+        assert!(ndjson_hint.contains("--output json"));
     }
 }

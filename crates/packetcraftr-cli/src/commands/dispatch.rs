@@ -7,15 +7,16 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use packetcraftr_core::error::Kind;
+use packetcraftr_core::error::{Classification, Kind};
 
+use super::registry::Entry;
 use super::{CommandExit, Generate, Spec};
 use crate::command_options::Bounded;
 use crate::errors::{CANCELLED_EXIT_CODE, CliError};
 use crate::invocation::{Invocation, StreamEncoder};
 use crate::output;
 use crate::output::contract::{Command, Format};
-use crate::publication::{emit_json, stdout_stream};
+use crate::publication::{emit_json, stdout_stream, write_unattributed_error};
 use crate::resources::Preset;
 use crate::terminal::{emit_stderr_error, report_structured_error};
 
@@ -36,7 +37,7 @@ pub(crate) struct Launch<'a> {
 }
 
 impl Launch<'_> {
-    pub(super) fn generate(self, arguments: impl Generate) -> ExitCode {
+    pub(super) fn generate(self, entry: Entry, arguments: impl Generate) -> ExitCode {
         let invocation = crate::invocation::Invocation::new(
             self.format,
             StreamEncoder::unattributed(std::io::stdout()),
@@ -44,20 +45,17 @@ impl Launch<'_> {
             crate::cancellation::signal().clone(),
             None,
         );
-        let result = if self.format == Format::Text {
-            self.validate_output_options()
-        } else {
-            Ok(())
-        }
-        .and_then(|()| crate::cancellation::install())
-        .and_then(|()| arguments.generate(&invocation, self.command_factory))
-        .and_then(|status| {
-            invocation
-                .control
-                .check_cancelled()
-                .map(|()| status)
-                .map_err(CliError::classified)
-        });
+        let result = require_generate_format(entry, self.format)
+            .and_then(|()| self.validate_output_options())
+            .and_then(|()| crate::cancellation::install())
+            .and_then(|()| arguments.generate(&invocation, self.command_factory))
+            .and_then(|status| {
+                invocation
+                    .control
+                    .check_cancelled()
+                    .map(|()| status)
+                    .map_err(CliError::classified)
+            });
         generation_exit(&invocation, result, emit_stderr_error)
     }
 
@@ -266,6 +264,32 @@ fn command_failure_with(
     }
 }
 
+fn require_generate_format(entry: Entry, format: Format) -> Result<(), CliError> {
+    if entry.formats.contains(&format) {
+        return Ok(());
+    }
+    let supported = entry
+        .formats
+        .iter()
+        .copied()
+        .map(Format::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remediation = if entry.formats == [Format::Text] {
+        "choose text output"
+    } else {
+        "choose one of the formats listed for this command"
+    };
+    Err(CliError::from_classification(
+        Classification::new(crate::code::CliOutputFormat, Kind::Usage, Some(remediation)),
+        format!(
+            "{} does not support {format} output; choose {supported}",
+            entry.path()
+        ),
+        Vec::new(),
+    ))
+}
+
 fn generation_exit(
     invocation: &Invocation,
     result: Result<CommandExit, CliError>,
@@ -276,9 +300,25 @@ fn generation_exit(
         Err(error) if is_clean_text_broken_pipe(invocation, &error) => ExitCode::SUCCESS,
         Err(error) => {
             let exit_code = failure_exit(invocation, &error);
-            match stderr(&error) {
-                Ok(()) => ExitCode::from(exit_code),
-                Err(write_error) => ExitCode::from(write_error.exit_code()),
+            match invocation.format {
+                Format::Json => report_structured_error(
+                    error,
+                    exit_code,
+                    |error| {
+                        emit_json(
+                            invocation,
+                            &output::envelope::Envelope::<()>::error(None, error.output_error()),
+                        )
+                    },
+                    stderr,
+                ),
+                Format::Ndjson => report_structured_error(
+                    error,
+                    exit_code,
+                    |error| write_unattributed_error(invocation, None, error.output_error()),
+                    stderr,
+                ),
+                _ => stderr_failure(&error, exit_code, stderr),
             }
         }
     }

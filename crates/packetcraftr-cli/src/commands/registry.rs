@@ -8,7 +8,7 @@ use clap::Subcommand;
 use super::dispatch::Launch;
 use super::{Generate, Spec, analyze, files, network, packet, reference};
 use crate::command_catalog::command_catalog;
-use crate::output::contract::Command;
+use crate::output::contract::{Command, Format};
 use crate::resources::Settings;
 
 macro_rules! commands {
@@ -16,10 +16,19 @@ macro_rules! commands {
     (@identifier $canonical:literal, $name:literal) => { $name };
     (@offline $arguments:ty) => { <$arguments as Generate>::OFFLINE };
     (@offline $arguments:ty, $name:literal) => { <$arguments as Spec>::OFFLINE };
-    (@start $launch:ident, $arguments:ident, $variant:ident) => {
-        $launch.generate($arguments)
+    (@start $launch:ident, $arguments:ident, $variant:ident, $group:literal, $canonical:literal, [$($format:ident),+], $category:expr) => {
+        $launch.generate(
+            Entry {
+                group: $group,
+                name: $canonical,
+                identifier: $canonical,
+                category: $category,
+                formats: &[$(Format::$format),+],
+            },
+            $arguments,
+        )
     };
-    (@start $launch:ident, $arguments:ident, $variant:ident, $name:literal) => {
+    (@start $launch:ident, $arguments:ident, $variant:ident, $group:literal, $canonical:literal, [$($format:ident),+], $category:expr, $name:literal) => {
         $launch.publish(Command::$variant, $arguments)
     };
     (@presets $arguments:ident, $preset:ident) => {{
@@ -35,7 +44,7 @@ macro_rules! commands {
     (
         $(
             $(#[$attribute:meta])*
-            $variant:ident($arguments:ty) $(= $name:literal [$($format:ident),+])?
+            $variant:ident($arguments:ty) $(= $name:literal)? [$($format:ident),+]
                 => ($group:literal, $canonical:literal $(, $category:ident)?),
         )*
     ) => {
@@ -95,7 +104,16 @@ macro_rules! commands {
                 match self {
                     $(
                         Self::$variant(arguments) => {
-                            commands!(@start launch, arguments, $variant $(, $name)?)
+                            commands!(@start
+                                launch,
+                                arguments,
+                                $variant,
+                                $group,
+                                $canonical,
+                                [$($format),+],
+                                commands!(@category $($category)?)
+                                $(, $name)?
+                            )
                         }
                     )*
                 }
@@ -119,6 +137,7 @@ macro_rules! commands {
                     name: $canonical,
                     identifier: commands!(@identifier $canonical $(, $name)?),
                     category: commands!(@category $($category)?),
+                    formats: &[$(Format::$format),+],
                 },
             )*
         ];
@@ -189,6 +208,7 @@ pub(crate) struct Entry {
     pub(crate) name: &'static str,
     pub(crate) identifier: &'static str,
     pub(crate) category: Option<Category>,
+    pub(crate) formats: &'static [Format],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,7 +265,6 @@ pub(crate) fn resolve_identifier(group: &str, name: &str) -> Option<&'static str
                 .map(|alias| alias.target_identifier)
         })
 }
-
 impl clap::FromArgMatches for CommandLine {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let (name, values) = matches
@@ -267,6 +286,10 @@ impl clap::FromArgMatches for CommandLine {
 
 impl clap::Subcommand for CommandLine {
     fn augment_subcommands(command: clap::Command) -> clap::Command {
+        let output_arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "format")
+            .cloned();
         let leaves = LeafDefinitions::augment_subcommands(clap::Command::new("packetcraftr"));
         let mut command = command;
         for (group, about) in GROUPS {
@@ -279,7 +302,11 @@ impl clap::Subcommand for CommandLine {
                     .find_subcommand(entry.identifier)
                     .expect("registered command")
                     .clone();
-                workflow = workflow.subcommand(help::leaf(leaf.name(entry.name), entry));
+                workflow = workflow.subcommand(help::leaf(
+                    leaf.name(entry.name),
+                    entry,
+                    output_arg.as_ref(),
+                ));
             }
             for alias in ALIASES.iter().filter(|alias| alias.group == *group) {
                 let target = entry(alias.target_identifier).expect("registered alias target");
@@ -287,8 +314,9 @@ impl clap::Subcommand for CommandLine {
                     .find_subcommand(alias.target_identifier)
                     .expect("registered command")
                     .clone();
-                workflow =
-                    workflow.subcommand(help::leaf(leaf.name(alias.name), target).hide(true));
+                workflow = workflow.subcommand(
+                    help::leaf(leaf.name(alias.name), target, output_arg.as_ref()).hide(true),
+                );
             }
             command = command.subcommand(help::group(workflow, group));
         }

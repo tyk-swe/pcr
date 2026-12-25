@@ -362,3 +362,38 @@ fn non_text_formats_still_report_broken_pipes() {
         assert_eq!(code, ExitCode::from(5), "format {format} must exit 5");
     }
 }
+
+#[test]
+fn generate_format_check_classifies_unsupported_formats_with_remediation() {
+    let entry = Entry {
+        group: "network",
+        name: "preflight",
+        identifier: "preflight",
+        category: None,
+        formats: &[Format::Text],
+    };
+    assert!(require_generate_format(entry, Format::Text).is_ok());
+    for format in [
+        Format::Json,
+        Format::Ndjson,
+        Format::Csv,
+        Format::Hex,
+        Format::Raw,
+        Format::Pcap,
+        Format::PcapNg,
+    ] {
+        let error = require_generate_format(entry, format).unwrap_err();
+        assert_eq!(error.classification.code, crate::code::CliOutputFormat);
+        assert_eq!(error.classification.kind, Kind::Usage);
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error
+                .classification
+                .remediation
+                .is_some_and(|hint| hint.contains("text")),
+            "{format}: {:?}",
+            error.classification.remediation
+        );
+        assert!(error.message.contains("network preflight"));
+    }
+}

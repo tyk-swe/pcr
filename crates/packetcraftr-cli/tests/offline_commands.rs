@@ -8893,3 +8893,339 @@ fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete()
         false
     );
 }
+
+#[test]
+fn reference_topics_formats_lists_all_62_commands_including_generate_commands() {
+    let args = ["reference", "topics", "formats"];
+    let text = assert_success(&run(&args), &args);
+    let table: Vec<&str> = text
+        .split_once("Formats by command:\n")
+        .expect("formats topic includes command table")
+        .1
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        table.len(),
+        62,
+        "expected all 62 subcommands, got {}",
+        table.len()
+    );
+    for command in [
+        "reference topics",
+        "reference documentation",
+        "network preflight",
+        "packet scenario-build",
+        "network nat-mapping",
+        "analyze journal-build",
+        "analyze journal-verify",
+        "analyze capture-fidelity",
+        "analyze tcp-vantage",
+        "analyze retest-plan",
+        "analyze findings-diff",
+        "analyze bundle-verify",
+        "analyze capture-diff",
+        "analyze first-hop",
+        "analyze defender-view",
+        "files scrub",
+    ] {
+        let row = table
+            .iter()
+            .find(|line| line.trim_start().starts_with(command))
+            .unwrap_or_else(|| panic!("missing {command} from reference topics formats"));
+        assert!(
+            row.ends_with("  text"),
+            "expected text-only row for {command}, got: {row}"
+        );
+    }
+    for command in ["files split", "files dedup"] {
+        let row = table
+            .iter()
+            .find(|line| line.trim_start().starts_with(command))
+            .unwrap_or_else(|| panic!("missing {command} from reference topics formats"));
+        assert!(
+            row.ends_with("  text, json, ndjson"),
+            "expected text, json, ndjson row for {command}, got: {row}"
+        );
+    }
+    let files_info_row = table
+        .iter()
+        .find(|line| line.trim_start().starts_with("files info"))
+        .expect("missing files info from reference topics formats");
+    assert!(
+        files_info_row.ends_with("  text, json, ndjson, csv"),
+        "expected text, json, ndjson, csv row for files info, got: {files_info_row}"
+    );
+}
+
+#[test]
+fn generate_commands_emit_structured_output_format_errors() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["reference", "topics"], "reference topics"),
+        (
+            &["reference", "documentation", "--directory", "unused"],
+            "reference documentation",
+        ),
+        (&["network", "preflight"], "network preflight"),
+        (
+            &[
+                "packet",
+                "scenario-build",
+                "s.json",
+                "--write",
+                "o.pcapng",
+                "--labels",
+                "l.json",
+                "--link-type",
+                "ethernet",
+            ],
+            "packet scenario-build",
+        ),
+        (
+            &[
+                "network",
+                "nat-mapping",
+                "log.jsonl",
+                "--campaign",
+                "c.json",
+            ],
+            "network nat-mapping",
+        ),
+        (
+            &[
+                "analyze",
+                "journal-build",
+                "--label",
+                "lab",
+                "--journal",
+                "j.json",
+                "r.json",
+            ],
+            "analyze journal-build",
+        ),
+        (
+            &["analyze", "journal-verify", "j.json"],
+            "analyze journal-verify",
+        ),
+        (
+            &["analyze", "capture-fidelity", "a.pcap", "b.pcap"],
+            "analyze capture-fidelity",
+        ),
+        (
+            &[
+                "analyze",
+                "tcp-vantage",
+                "a.pcap",
+                "--base-sequence",
+                "1",
+                "--source",
+                "192.0.2.1:1000",
+                "--endpoint",
+                "198.51.100.1:443",
+                "--variants",
+                "1",
+                "--repeats",
+                "1",
+            ],
+            "analyze tcp-vantage",
+        ),
+        (
+            &["analyze", "retest-plan", "--journal", "j.json"],
+            "analyze retest-plan",
+        ),
+        (
+            &["analyze", "findings-diff", "a.json", "b.json"],
+            "analyze findings-diff",
+        ),
+        (
+            &["analyze", "bundle-verify", "b.json"],
+            "analyze bundle-verify",
+        ),
+        (
+            &["analyze", "capture-diff", "a.pcap", "b.pcap"],
+            "analyze capture-diff",
+        ),
+        (&["analyze", "first-hop", "a.pcap"], "analyze first-hop"),
+        (
+            &["analyze", "defender-view", "a.pcap"],
+            "analyze defender-view",
+        ),
+        (
+            &["files", "scrub", "a.pcap", "--write", "out.pcapng"],
+            "files scrub",
+        ),
+    ];
+    assert_eq!(cases.len(), 16);
+
+    for (subcommand, path) in cases {
+        let mut json_args = vec!["--output", "json"];
+        json_args.extend_from_slice(subcommand);
+        let output = run(&json_args);
+        assert_eq!(output.status.code(), Some(2), "{json_args:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "{json_args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!("{json_args:?} invalid JSON: {error}\n{}", stdout(&output))
+            });
+        assert_eq!(envelope["schema"], "packetcraftr.output/v23");
+        assert!(envelope["command"].is_null());
+        assert_eq!(envelope["mode"], "aggregate");
+        assert_eq!(envelope["status"], "error");
+        assert_eq!(envelope["error"]["code"], "cli.output_format");
+        assert_eq!(envelope["error"]["kind"], "usage");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(path)),
+            "{envelope}"
+        );
+        assert!(
+            envelope["error"]["remediation"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("text")),
+            "{envelope}"
+        );
+
+        let mut ndjson_args = vec!["--output", "ndjson"];
+        ndjson_args.extend_from_slice(subcommand);
+        let output = run(&ndjson_args);
+        assert_eq!(output.status.code(), Some(2), "{ndjson_args:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "{ndjson_args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = stdout(&output);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{ndjson_args:?}: {text}");
+        let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record["schema"], "packetcraftr.output/v23");
+        assert!(record["command"].is_null());
+        assert_eq!(record["mode"], "stream");
+        assert_eq!(record["event"], "error");
+        assert_eq!(record["seq"], 0);
+        assert_eq!(record["status"], "error");
+        assert_eq!(record["error"]["code"], "cli.output_format");
+        assert_eq!(record["error"]["kind"], "usage");
+        assert!(
+            record["error"]["remediation"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("text")),
+            "{record}"
+        );
+
+        let mut csv_args = vec!["--output", "csv"];
+        csv_args.extend_from_slice(subcommand);
+        let output = run(&csv_args);
+        assert_eq!(output.status.code(), Some(2), "{csv_args:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "{csv_args:?}: {}",
+            stdout(&output)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error[cli.output_format]"), "{stderr}");
+        assert!(stderr.contains("help:"), "{stderr}");
+        assert!(stderr.contains("text"), "{stderr}");
+    }
+
+    let post_args = ["network", "preflight", "--output", "json"];
+    let output = run(&post_args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "cli.output_format");
+    assert!(
+        envelope["error"]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("text")
+    );
+
+    let alias_args = [
+        "--output",
+        "json",
+        "analyze",
+        "scrub",
+        "a.pcap",
+        "--write",
+        "out.pcapng",
+    ];
+    let output = run(&alias_args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "cli.output_format");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("files scrub")),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn leaf_help_lists_only_supported_output_formats() {
+    let args = ["network", "preflight", "--help"];
+    let help = assert_success(&run(&args), &args);
+    let output_block = help
+        .split_once("--output <FORMAT>")
+        .expect("help documents --output")
+        .1
+        .split_once("\n\n")
+        .map_or("", |(block, _)| block);
+    assert!(
+        output_block.contains("[possible values: text]"),
+        "expected text-only possible values, got:\n{output_block}"
+    );
+    assert!(
+        !output_block.contains("json"),
+        "text-only command should not advertise json:\n{output_block}"
+    );
+}
+
+#[test]
+fn missing_field_errors_include_remediation_with_alternative_format() {
+    let read_args = [
+        "--output",
+        "json",
+        "files",
+        "read",
+        "examples/captures/dns-response.pcap",
+    ];
+    let read_output = run(&read_args);
+    assert_eq!(read_output.status.code(), Some(2));
+    let read_envelope: serde_json::Value = serde_json::from_slice(&read_output.stdout).unwrap();
+    assert_eq!(read_envelope["error"]["kind"], "usage");
+    let read_hint = read_envelope["error"]["remediation"]
+        .as_str()
+        .expect("files read missing --field includes remediation");
+    assert!(read_hint.contains("--field"), "{read_hint}");
+    assert!(read_hint.contains("--output ndjson"), "{read_hint}");
+
+    let dissect_args = [
+        "--output",
+        "ndjson",
+        "packet",
+        "dissect",
+        "--link-type",
+        "228",
+        "--hex",
+        "4500001c0000000040018eaac0000201c63364020800f7ff00000000",
+    ];
+    let dissect_output = run(&dissect_args);
+    assert_eq!(dissect_output.status.code(), Some(2));
+    let dissect_text = stdout(&dissect_output);
+    let dissect_record: serde_json::Value =
+        serde_json::from_str(dissect_text.lines().next().unwrap()).unwrap();
+    assert_eq!(dissect_record["error"]["kind"], "usage");
+    let dissect_hint = dissect_record["error"]["remediation"]
+        .as_str()
+        .expect("packet dissect missing --field includes remediation");
+    assert!(dissect_hint.contains("--field"), "{dissect_hint}");
+    assert!(dissect_hint.contains("--output json"), "{dissect_hint}");
+}

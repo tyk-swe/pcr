@@ -13,7 +13,6 @@ use serde_json::Value;
 use crate::commands::security::{input, invalid, read};
 use crate::commands::{CommandExit, Generate};
 use crate::errors::CliError;
-use crate::output::contract::Format;
 use crate::terminal::emit_stdout_document;
 
 pub(crate) const BUILD_AFTER_LONG_HELP: &str = r"Builds a hash-chained engagement journal from successful aggregate JSON results, in the order given. Each record binds the command, the SHA-256 of the exact result file bytes, the Scope digest when --scope-file is given, and a plan digest when the result carries one. The output is a new packetcraftr.journal/v1 file and existing destinations are refused. Nothing is sent.
@@ -61,16 +60,6 @@ pub(crate) struct Verify {
     bounds: ResultLimit,
 }
 
-fn require_text(format: Format, command: &str) -> Result<(), CliError> {
-    if format != Format::Text {
-        return Err(CliError::new(
-            Kind::Usage,
-            format!("{command} prints text only, not --output {format}"),
-        ));
-    }
-    Ok(())
-}
-
 pub(in crate::commands) fn record_input(
     bytes: &[u8],
     scope_digest: Option<String>,
@@ -106,7 +95,6 @@ impl Generate for Build {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        require_text(invocation.format, "journal-build")?;
         if self.results.len() > security::journal::MAX_JOURNAL_RECORDS {
             return Err(invalid(format!(
                 "journal-build accepts at most {} result files",
@@ -200,7 +188,6 @@ impl Generate for Verify {
         invocation: &crate::invocation::Invocation,
         _: fn() -> clap::Command,
     ) -> Result<CommandExit, CliError> {
-        require_text(invocation.format, "journal-verify")?;
         input::validate_stdin_sources(
             std::iter::once(self.journal.as_path())
                 .chain(self.results.iter().map(PathBuf::as_path)),

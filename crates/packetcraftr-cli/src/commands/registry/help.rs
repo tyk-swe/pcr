@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(
             actual,
             vec![
-                "read", "merge", "rewrite", "scrub", "export", "split", "dedup", "help"
+                "read", "info", "merge", "rewrite", "scrub", "export", "split", "dedup", "help"
             ]
         );
     }

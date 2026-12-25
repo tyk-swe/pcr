@@ -5575,7 +5575,7 @@ fn help_line(stderr: &str) -> &str {
         .unwrap_or_else(|| panic!("expected a help line:\n{stderr}"))
 }
 
-fn assert_hint_commands_run(hint: &str, protocol: &str) {
+fn run_hint_commands(hint: &str, substitutions: &[(&str, &str)]) -> Vec<String> {
     let commands: Vec<&str> = hint
         .split('`')
         .skip(1)
@@ -5583,14 +5583,26 @@ fn assert_hint_commands_run(hint: &str, protocol: &str) {
         .filter(|quoted| quoted.starts_with("packetcraftr "))
         .collect();
     assert!(!commands.is_empty(), "hint names no command: {hint}");
-    for command in commands {
-        let args: Vec<&str> = command
-            .split_whitespace()
-            .skip(1)
-            .map(|word| if word == "<PROTOCOL>" { protocol } else { word })
-            .collect();
-        assert_success(&run(&args), &args);
-    }
+    commands
+        .into_iter()
+        .map(|command| {
+            let args: Vec<&str> = command
+                .split_whitespace()
+                .skip(1)
+                .map(|word| {
+                    substitutions
+                        .iter()
+                        .find_map(|&(placeholder, value)| (word == placeholder).then_some(value))
+                        .unwrap_or(word)
+                })
+                .collect();
+            assert_success(&run(&args), &args)
+        })
+        .collect()
+}
+
+fn assert_hint_commands_run(hint: &str, protocol: &str) {
+    run_hint_commands(hint, &[("<PROTOCOL>", protocol)]);
 }
 
 #[test]
@@ -5810,10 +5822,15 @@ fn absent_stream_and_quic_selectors_include_remediation() {
         assert!(text_output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&text_output.stderr);
         assert!(
-            stderr.contains("cli.stream_not_present")
-                && stderr.contains("help:")
-                && stderr.contains("analyze stats"),
+            stderr.contains("cli.stream_not_present"),
             "{subcommand}: {stderr}"
+        );
+        let hint = help_line(&stderr);
+        assert!(hint.contains("analyze stats"), "{subcommand}: {hint}");
+        let outputs = run_hint_commands(hint, &[("<PATH>", dns_path)]);
+        assert!(
+            outputs.iter().any(|output| output.contains("udp stream 0")),
+            "{subcommand}: {outputs:?}"
         );
 
         let json_output = run(&[
@@ -5823,12 +5840,10 @@ fn absent_stream_and_quic_selectors_include_remediation() {
         assert!(json_output.stderr.is_empty());
         assert_error(&json_output, "cli.stream_not_present");
         let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
-        let remediation = report["error"]["remediation"]
-            .as_str()
-            .expect("remediation string");
-        assert!(
-            remediation.contains("analyze stats"),
-            "{subcommand}: {remediation}"
+        assert_eq!(
+            report["error"]["remediation"].as_str(),
+            Some(hint),
+            "{subcommand}: {report}"
         );
     }
 

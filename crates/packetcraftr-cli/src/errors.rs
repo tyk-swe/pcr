@@ -78,7 +78,7 @@ impl CliError {
             Classification::new(
                 crate::code::CliStreamNotPresent,
                 Kind::Usage,
-                Some("run `packetcraftr analyze stats` to list available stream indices"),
+                Some("run `packetcraftr analyze stats <PATH>` to list available stream indices"),
             ),
             message,
             Vec::new(),

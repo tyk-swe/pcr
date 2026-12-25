@@ -3,7 +3,7 @@
 
 use super::output::{EntryStatus, FileEntry, Interface, PcapNgOption, Section};
 use crate::errors::CliError;
-use crate::terminal::{duration_text, terminal_safe, write_stdout_line};
+use crate::terminal::{duration_text, write_stdout_line};
 
 pub(super) fn render_entry(
     invocation: &crate::invocation::Invocation,
@@ -18,7 +18,7 @@ pub(super) fn render_entry(
     }
     write_stdout_line(
         invocation,
-        format_args!("File name:           {}", terminal_safe(&entry.path)),
+        format_args!("File name:           {}", entry.path),
     )?;
     if let Some(format) = entry.format {
         write_stdout_line(
@@ -136,28 +136,16 @@ fn render_section(
         ),
     )?;
     if let Some(hardware) = &section.hardware {
-        write_stdout_line(
-            invocation,
-            format_args!("  Hardware:          {}", terminal_safe(hardware)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Hardware:          {hardware}"))?;
     }
     if let Some(os) = &section.os {
-        write_stdout_line(
-            invocation,
-            format_args!("  OS:                {}", terminal_safe(os)),
-        )?;
+        write_stdout_line(invocation, format_args!("  OS:                {os}"))?;
     }
     if let Some(app) = &section.user_application {
-        write_stdout_line(
-            invocation,
-            format_args!("  Application:       {}", terminal_safe(app)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Application:       {app}"))?;
     }
     for comment in &section.comments {
-        write_stdout_line(
-            invocation,
-            format_args!("  Comment:           {}", terminal_safe(comment)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Comment:           {comment}"))?;
     }
     for option in &section.options {
         render_option(invocation, option)?;
@@ -192,28 +180,19 @@ fn render_interface(
         )?,
     }
     if let Some(name) = &interface.name {
-        write_stdout_line(
-            invocation,
-            format_args!("  Name:              {}", terminal_safe(name)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Name:              {name}"))?;
     }
     if let Some(description) = &interface.description {
         write_stdout_line(
             invocation,
-            format_args!("  Description:       {}", terminal_safe(description)),
+            format_args!("  Description:       {description}"),
         )?;
     }
     if let Some(os) = &interface.os {
-        write_stdout_line(
-            invocation,
-            format_args!("  OS:                {}", terminal_safe(os)),
-        )?;
+        write_stdout_line(invocation, format_args!("  OS:                {os}"))?;
     }
     if let Some(hardware) = &interface.hardware {
-        write_stdout_line(
-            invocation,
-            format_args!("  Hardware:          {}", terminal_safe(hardware)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Hardware:          {hardware}"))?;
     }
     if let Some(speed) = interface.speed_bps {
         write_stdout_line(invocation, format_args!("  Speed:             {speed} bps"))?;
@@ -222,10 +201,7 @@ fn render_interface(
         write_stdout_line(invocation, format_args!("  FCS length:        {fcs} bits"))?;
     }
     for comment in &interface.comments {
-        write_stdout_line(
-            invocation,
-            format_args!("  Comment:           {}", terminal_safe(comment)),
-        )?;
+        write_stdout_line(invocation, format_args!("  Comment:           {comment}"))?;
     }
     for option in &interface.options {
         render_option(invocation, option)?;
@@ -238,12 +214,12 @@ fn render_option(
     option: &PcapNgOption,
 ) -> Result<(), CliError> {
     let label = match &option.name {
-        Some(name) => format!("{} ({})", terminal_safe(name), option.code),
+        Some(name) => format!("{name} ({})", option.code),
         None => format!("code {}", option.code),
     };
     let value = match (&option.value, &option.value_hex) {
-        (Some(text), _) => terminal_safe(text),
-        (None, Some(hex)) => format!("0x{}", terminal_safe(hex)),
+        (Some(text), _) => text.clone(),
+        (None, Some(hex)) => format!("0x{hex}"),
         (None, None) => String::new(),
     };
     write_stdout_line(

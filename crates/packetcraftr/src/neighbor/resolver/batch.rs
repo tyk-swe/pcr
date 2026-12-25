@@ -49,10 +49,12 @@ pub(crate) enum BatchOutcome {
         attempts: u32,
         cache_hit: bool,
         observed_at: Option<SystemTime>,
+        resolved_at: Instant,
     },
     Silent {
         attempts: u32,
         request_bytes: usize,
+        completed_at: Instant,
     },
     HostExpired {
         completed_attempts: u32,
@@ -77,6 +79,7 @@ struct PendingSlot {
     host_deadline: Option<Instant>,
     attempts: u32,
     completed_attempts: u32,
+    last_attempt_ended_at: Option<Instant>,
     state: SlotState,
 }
 
@@ -85,6 +88,7 @@ enum SlotState {
     Resolved {
         mac_address: MacAddress,
         observed_at: Option<SystemTime>,
+        resolved_at: Instant,
     },
     HostExpired,
 }
@@ -156,6 +160,7 @@ where
                     attempts: 0,
                     cache_hit: true,
                     observed_at: None,
+                    resolved_at: now,
                 });
                 continue;
             }
@@ -175,6 +180,7 @@ where
                 host_deadline: item.host_deadline,
                 attempts: 0,
                 completed_attempts: 0,
+                last_attempt_ended_at: None,
                 state: SlotState::Pending,
             });
         }
@@ -247,17 +253,20 @@ where
             ));
         }
 
-        let elapsed = self.clock.now().saturating_duration_since(started);
+        let finished_at = self.clock.now();
+        let elapsed = finished_at.saturating_duration_since(started);
         for slot in slots {
             let outcome = match slot.state {
                 SlotState::Resolved {
                     mac_address,
                     observed_at,
+                    resolved_at,
                 } => BatchOutcome::Resolved {
                     mac_address,
                     attempts: slot.attempts,
                     cache_hit: false,
                     observed_at,
+                    resolved_at,
                 },
                 SlotState::HostExpired => BatchOutcome::HostExpired {
                     completed_attempts: slot.completed_attempts,
@@ -265,6 +274,7 @@ where
                 SlotState::Pending => BatchOutcome::Silent {
                     attempts: slot.attempts,
                     request_bytes: slot.request_bytes.len(),
+                    completed_at: slot.last_attempt_ended_at.unwrap_or(finished_at),
                 },
             };
             outcomes[slot.output_index] = Some(outcome);
@@ -428,6 +438,7 @@ where
                     let freshness_marker = report.timing().freshness_marker().monotonic();
 
                     slot.attempts = slot.attempts.saturating_add(1);
+                    slot.last_attempt_ended_at = None;
                     total_sent = total_sent.saturating_add(1);
                     total_sent_bytes =
                         total_sent_bytes.saturating_add(slot.request_bytes.len() as u64);
@@ -672,6 +683,7 @@ where
             slots[slot_idx].state = SlotState::Resolved {
                 mac_address,
                 observed_at: frame.timestamp,
+                resolved_at: received_at,
             };
             remove_in_flight(
                 slot_idx,
@@ -712,6 +724,7 @@ fn expire_due(
                 slot.state = SlotState::HostExpired;
             } else {
                 slot.completed_attempts = slot.attempts;
+                slot.last_attempt_ended_at = Some(clock_now);
             }
         }
     }

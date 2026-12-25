@@ -1482,7 +1482,10 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
             attempts: 1,
             cache_hit: false,
             observed_at,
-        } if mac_address == mac1 && observed_at == Some(observed1)
+            resolved_at,
+        } if mac_address == mac1
+            && observed_at == Some(observed1)
+            && resolved_at == clock.base + Duration::from_millis(15)
     ));
     assert_eq!(state.cached_with_clock(&req1, &clock).unwrap(), Some(mac1));
 
@@ -1493,7 +1496,10 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
             attempts: 2,
             cache_hit: false,
             observed_at,
-        } if mac_address == mac2 && observed_at == Some(observed2)
+            resolved_at,
+        } if mac_address == mac2
+            && observed_at == Some(observed2)
+            && resolved_at == clock.base + Duration::from_millis(260)
     ));
     assert_eq!(state.cached_with_clock(&req2, &clock).unwrap(), Some(mac2));
 

@@ -258,7 +258,6 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
 
         self.operation.spend.record_neighbors(&resolution.stats);
 
-        let now = services.now();
         let mut outcomes = Vec::new();
         for (entry, outcome) in batch.entries.into_iter().zip(resolution.outcomes) {
             match outcome {
@@ -267,6 +266,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                     attempts,
                     cache_hit,
                     observed_at,
+                    resolved_at: _,
                 } => {
                     if attempts > 0 {
                         for member in &entry.members {
@@ -294,14 +294,18 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         });
                     }
                 }
-                BatchOutcome::Silent { attempts, .. } => {
+                BatchOutcome::Silent {
+                    attempts,
+                    completed_at,
+                    ..
+                } => {
                     if attempts > 0 {
                         for member in &entry.members {
                             self.requested.insert(member.target.key());
                         }
                     }
                     for member in entry.members {
-                        let expired = member.host_deadline.is_some_and(|hd| now >= hd);
+                        let expired = member.host_deadline.is_some_and(|hd| completed_at >= hd);
                         outcomes.push(DiscoveryBatchOutcome {
                             index: member.index,
                             neighbor: Some(Neighbor {
@@ -472,18 +476,21 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
 
         self.operation.spend.record_neighbors(&resolution.stats);
 
-        let now = services.now();
         let mut outcomes = Vec::new();
         for (entry, outcome) in batch.entries.into_iter().zip(resolution.outcomes) {
             match outcome {
-                BatchOutcome::Resolved { attempts, .. } => {
+                BatchOutcome::Resolved {
+                    attempts,
+                    resolved_at,
+                    ..
+                } => {
                     if attempts > 0 {
                         for member in &entry.members {
                             self.requested.insert(member.target.key());
                         }
                     }
                     for member in entry.members {
-                        let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
+                        let outcome = if member.host_deadline.is_some_and(|hd| resolved_at >= hd) {
                             NextHopBatchOutcome::HostExpired
                         } else {
                             NextHopBatchOutcome::Resolved
@@ -494,6 +501,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 BatchOutcome::Silent {
                     attempts,
                     request_bytes,
+                    completed_at,
                 } => {
                     if attempts > 0 {
                         for member in &entry.members {
@@ -510,7 +518,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         capture_statistics: resolution.stats.capture,
                     };
                     for member in entry.members {
-                        let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
+                        let outcome = if member.host_deadline.is_some_and(|hd| completed_at >= hd) {
                             NextHopBatchOutcome::HostExpired
                         } else {
                             NextHopBatchOutcome::Silent(error.clone())

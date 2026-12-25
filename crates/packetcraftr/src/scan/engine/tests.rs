@@ -83,6 +83,7 @@ struct MockLanState {
     arp_requests: Vec<Ipv4Addr>,
     ipv4_probes: Vec<(MacAddress, Ipv4Addr)>,
     replies: HashMap<Ipv4Addr, (MacAddress, std::time::SystemTime)>,
+    reply_delays: HashMap<Ipv4Addr, Duration>,
     unrelated_on_arp: Vec<packetcraftr_core::frame::Frame>,
     gateway_overrides: HashMap<Ipv4Addr, Ipv4Addr>,
     queued: std::collections::VecDeque<packetcraftr_netio::capture::Captured>,
@@ -224,11 +225,17 @@ impl packetcraftr_netio::transmit::Provider for MockLanProviders {
             state.arp_requests.push(target_ip);
             if let Some(&(mac, observed_at)) = state.replies.get(&target_ip) {
                 let frame = self.build_arp_reply(target_ip, mac, observed_at);
+                let received_at = state
+                    .reply_delays
+                    .get(&target_ip)
+                    .copied()
+                    .and_then(|delay| sent_at.checked_add(delay))
+                    .unwrap_or(sent_at);
                 state
                     .queued
                     .push_back(packetcraftr_netio::capture::Captured::new(
                         frame,
-                        Some(sent_at),
+                        Some(received_at),
                     ));
                 state.received_frames_per_session += 1;
             }
@@ -860,4 +867,179 @@ fn shared_next_hop_marks_every_target_as_requested() {
         "expected UnresolvedNeighbor for {gateway2}, got {error}"
     );
     assert_eq!(state.lock().unwrap().arp_requests, vec![gateway1]);
+}
+
+#[test]
+fn next_hop_batch_checks_host_deadline_at_entry_resolution_time() {
+    use crate::scan::executor::{ClientExecutor, NeighborTarget, NextHopBatchOutcome};
+    use crate::scan::{Limits, TcpScan, discovery};
+    use crate::target::Family;
+    use packetcraftr_core::protocol::builtin;
+
+    let fast_gw = Ipv4Addr::new(192, 0, 2, 251);
+    let silent_gw = Ipv4Addr::new(192, 0, 2, 252);
+    let shared_gw = Ipv4Addr::new(192, 0, 2, 253);
+    let fast_mac = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0xfb]);
+    let shared_mac = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0xfd]);
+    let observed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_300);
+
+    let fast_target = Ipv4Addr::new(198, 51, 100, 1);
+    let silent_target = Ipv4Addr::new(198, 51, 100, 2);
+    let shared_expired_target = Ipv4Addr::new(198, 51, 100, 3);
+    let shared_timely_target = Ipv4Addr::new(198, 51, 100, 4);
+
+    let state = Arc::new(std::sync::Mutex::new(MockLanState {
+        wait_out_idle_polls: true,
+        ..MockLanState::default()
+    }));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.replies.insert(fast_gw, (fast_mac, observed));
+        guard.replies.insert(shared_gw, (shared_mac, observed));
+        guard
+            .reply_delays
+            .insert(shared_gw, Duration::from_millis(80));
+        guard.gateway_overrides.insert(fast_target, fast_gw);
+        guard.gateway_overrides.insert(silent_target, silent_gw);
+        guard
+            .gateway_overrides
+            .insert(shared_expired_target, shared_gw);
+        guard
+            .gateway_overrides
+            .insert(shared_timely_target, shared_gw);
+    }
+
+    let providers = MockLanProviders {
+        interface: packetcraftr_netio::interface::Id {
+            index: 1,
+            name: "eth0".to_owned(),
+        },
+        source_ip: Ipv4Addr::new(192, 0, 2, 1),
+        source_mac: MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        gateway: None,
+        second_interface: None,
+        state: Arc::clone(&state),
+    };
+    let targets = [
+        "198.51.100.1",
+        "198.51.100.2",
+        "198.51.100.3",
+        "198.51.100.4",
+    ];
+    let client = Client::new(
+        builtin::registry(),
+        allow_destinations(&[
+            "198.51.100.1",
+            "198.51.100.2",
+            "198.51.100.3",
+            "198.51.100.4",
+            "192.0.2.251",
+            "192.0.2.252",
+            "192.0.2.253",
+        ]),
+        crate::ProviderSet::packet(
+            providers.clone(),
+            providers.clone(),
+            providers.clone(),
+            providers,
+        )
+        .with_resolver(crate::target::SystemResolver),
+    )
+    .with_neighbor_options(crate::neighbor::Options {
+        max_attempts: 1,
+        attempt_timeout: Duration::from_millis(200),
+        ..crate::neighbor::Options::default()
+    })
+    .unwrap();
+    let request = Request {
+        max_in_flight: 4,
+        targets: selection_of(&targets),
+        target_sources: Vec::new(),
+        endpoints: Vec::new(),
+        tcp_scan: TcpScan::default(),
+        sctp_scan: crate::scan::SctpScan::default(),
+        discovery: discovery::Options::default(),
+        udp_payload: bytes::Bytes::new(),
+        udp_profiles: Default::default(),
+        address_family: Family::Any,
+        attempts: 1,
+        adaptive: None,
+        timeout: Duration::from_millis(200),
+        probes_per_second: None,
+        limits: Limits::default(),
+        route: crate::route::Options::default(),
+        collection: crate::exchange::Collection::default(),
+    };
+
+    let operation = crate::engine::operation::Operation::new(&client, Duration::from_secs(2));
+    let mut executor = ClientExecutor::new(&client, &request, &operation);
+    let selected = [
+        SelectedAddress::new(IpAddr::V4(fast_target)),
+        SelectedAddress::new(IpAddr::V4(silent_target)),
+        SelectedAddress::new(IpAddr::V4(shared_expired_target)),
+        SelectedAddress::new(IpAddr::V4(shared_timely_target)),
+    ];
+    let start = Instant::now();
+    let fast_deadline = start + Duration::from_millis(40);
+    let silent_deadline = start + Duration::from_millis(180);
+    let shared_expired_deadline = start + Duration::from_millis(40);
+    let shared_timely_deadline = start + Duration::from_millis(120);
+    let deadline = Deadline::new(Duration::from_secs(2));
+
+    let prepared = executor
+        .prepare_next_hops(
+            &[
+                NeighborTarget {
+                    index: 0,
+                    target: &selected[0],
+                    host_deadline: Some(fast_deadline),
+                },
+                NeighborTarget {
+                    index: 1,
+                    target: &selected[1],
+                    host_deadline: Some(silent_deadline),
+                },
+                NeighborTarget {
+                    index: 2,
+                    target: &selected[2],
+                    host_deadline: Some(shared_expired_deadline),
+                },
+                NeighborTarget {
+                    index: 3,
+                    target: &selected[3],
+                    host_deadline: Some(shared_timely_deadline),
+                },
+            ],
+            &deadline,
+        )
+        .unwrap();
+    assert_eq!(prepared.batches.len(), 1);
+    let batch = prepared.batches.into_iter().next().unwrap();
+    let executed = executor
+        .execute_next_hop_batch(batch, 4, None, &deadline)
+        .unwrap();
+
+    let finished = Instant::now();
+    assert!(
+        finished >= fast_deadline && finished >= shared_timely_deadline,
+        "silent entry should have kept the batch open past the timely hosts' deadlines"
+    );
+
+    let mut by_index: HashMap<usize, NextHopBatchOutcome> = executed.outcomes.into_iter().collect();
+    assert!(matches!(
+        by_index.remove(&0),
+        Some(NextHopBatchOutcome::Resolved)
+    ));
+    assert!(matches!(
+        by_index.remove(&1),
+        Some(NextHopBatchOutcome::HostExpired)
+    ));
+    assert!(matches!(
+        by_index.remove(&2),
+        Some(NextHopBatchOutcome::HostExpired)
+    ));
+    assert!(matches!(
+        by_index.remove(&3),
+        Some(NextHopBatchOutcome::Resolved)
+    ));
 }

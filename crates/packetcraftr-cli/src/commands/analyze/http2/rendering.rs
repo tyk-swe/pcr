@@ -71,6 +71,12 @@ pub(super) fn render_message(
             &message.compression_sources,
         )?;
     }
+    if let Some(path) = &message.exported_object {
+        write_stdout_line(
+            invocation,
+            format_args!("  exported object: {}", escaped(path)),
+        )?;
+    }
     Ok(())
 }
 
@@ -131,5 +137,17 @@ pub(super) fn render_complete(
             complete.summary.limited_messages,
             complete.summary.issues
         ),
-    )
+    )?;
+    if let Some(exported) = &complete.exported_objects {
+        write_summary_line(
+            invocation,
+            format_args!(
+                "exported {} HTTP/2 object(s) ({} bytes), manifest: {}",
+                exported.count,
+                exported.bytes,
+                escaped(&exported.manifest),
+            ),
+        )?;
+    }
+    Ok(())
 }

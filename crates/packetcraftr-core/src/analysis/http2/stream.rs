@@ -158,6 +158,7 @@ pub(crate) struct StreamState {
     pub window_granted: PerSide<i64>,
     pub early_response: Option<EarlyResponse>,
     pub method: Option<Bytes>,
+    pub path: Option<Bytes>,
     pub response_bodyless: bool,
     pub unprocessed: bool,
 }
@@ -176,6 +177,7 @@ impl StreamState {
             window_granted: PerSide::new(0, 0),
             early_response: None,
             method: None,
+            path: None,
             response_bodyless: false,
             unprocessed: false,
         }

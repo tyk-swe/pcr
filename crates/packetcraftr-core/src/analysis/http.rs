@@ -56,6 +56,18 @@ pub enum Event {
     Message(Box<Message>),
     Issue(Issue),
 }
+#[derive(Clone, Copy, Debug)]
+pub struct BodyChunk<'a> {
+    pub message_index: u64,
+    pub stream: u64,
+    pub generation: u64,
+    pub request_target: Option<&'a [u8]>,
+    pub content_disposition: Option<&'a [u8]>,
+    pub bytes: &'a [u8],
+}
+
+type BodySink = Box<dyn FnMut(BodyChunk<'_>) -> Result<(), BoundaryError>>;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Summary {
     pub messages: u64,
@@ -69,6 +81,7 @@ pub struct Summary {
 struct Pending {
     index: u64,
     method: String,
+    target: Bytes,
     first_source: SourceFrame,
 }
 struct Live {
@@ -78,6 +91,7 @@ struct Live {
     body: Option<BodyDecoder>,
     framing: Option<Body>,
     request: Option<u64>,
+    request_target: Option<Bytes>,
     response_order_uncertain: bool,
     sources: Accumulator,
 }
@@ -175,6 +189,7 @@ pub struct Collector {
     buffered: usize,
     retained: Retained,
     summary: Summary,
+    body_sink: Option<BodySink>,
 }
 impl Collector {
     pub fn new(
@@ -200,7 +215,16 @@ impl Collector {
             buffered: 0,
             retained: Retained::new(limits),
             summary: Summary::default(),
+            body_sink: None,
         })
+    }
+
+    pub fn with_body_sink(
+        mut self,
+        sink: impl FnMut(BodyChunk<'_>) -> Result<(), BoundaryError> + 'static,
+    ) -> Self {
+        self.body_sink = Some(Box::new(sink));
+        self
     }
     pub fn scopes(&self) -> impl Iterator<Item = &Definition> {
         self.tcp.scopes()
@@ -457,6 +481,7 @@ impl Collector {
                     body: None,
                     framing: None,
                     request: None,
+                    request_target: None,
                     response_order_uncertain: false,
                     sources: Accumulator::new(&chunk.sources)?,
                 });
@@ -511,14 +536,16 @@ impl Collector {
                 }
             };
             let mut wake_peer = false;
-            if let Some(method) = head.method() {
+            if let http::StartLine::Request { method, target, .. } = &head.start {
                 let first_source = *live.sources.first().expect("message has sources");
+                live.request_target = Some(target.clone());
                 self.requests
                     .entry((connection, flow.clone()))
                     .or_default()
                     .push_back(Pending {
                         index: live.index,
-                        method: method.to_owned(),
+                        method: method.clone(),
+                        target: target.clone(),
                         first_source,
                     });
                 wake_peer = !ending
@@ -564,6 +591,7 @@ impl Collector {
                         let queue = queue.expect("ordering a pending request requires a queue");
                         let request = queue.front().expect("front request exists");
                         live.request = Some(request.index);
+                        live.request_target = Some(request.target.clone());
                         if status >= 200 || status == 101 {
                             let method = queue.pop_front().expect("front request exists").method;
                             if queue.is_empty() {
@@ -629,12 +657,34 @@ impl Collector {
             .expect("head has body state")
             .additional_buffer_bound(input.len());
         self.check_buffer(direction.deferred_bytes + live.buffered().saturating_add(growth))?;
-        match live
-            .body
-            .as_mut()
-            .expect("head has body state")
-            .consume(input)
-        {
+        let consumed = if let Some(sink) = self.body_sink.as_mut() {
+            let message_index = live.index;
+            let stream = direction.stream;
+            let generation = direction.generation;
+            let request_target = live.request_target.as_deref();
+            let content_disposition = live
+                .head
+                .as_ref()
+                .and_then(|head| head.values("content-disposition").next());
+            let body = live.body.as_mut().expect("head has body state");
+            body.consume_with(input, |bytes| {
+                sink(BodyChunk {
+                    message_index,
+                    stream,
+                    generation,
+                    request_target,
+                    content_disposition,
+                    bytes,
+                })
+            })
+            .map_err(Error::Output)?
+        } else {
+            live.body
+                .as_mut()
+                .expect("head has body state")
+                .consume(input)
+        };
+        match consumed {
             Ok(progress) => {
                 if progress.complete {
                     self.flush(flow, direction, Status::Complete, None, output)?;

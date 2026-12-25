@@ -156,19 +156,32 @@ pub(super) fn inspect<C: analysis::Collector>(
     invocation: &crate::invocation::Invocation,
     inspection: Inspection<'_>,
     collector: C,
+    publish: impl FnMut(&mut EventOutput<'_>, C::Event) -> Result<(), CliError>,
+) -> Result<analysis::Outcome<C>, CliError> {
+    let budget = std::rc::Rc::new(std::cell::Cell::new(
+        inspection.application.max_output_bytes(),
+    ));
+    inspect_with_budget(invocation, inspection, budget, collector, publish)
+}
+
+pub(super) fn inspect_with_budget<C: analysis::Collector>(
+    invocation: &crate::invocation::Invocation,
+    inspection: Inspection<'_>,
+    budget: std::rc::Rc<std::cell::Cell<usize>>,
+    collector: C,
     mut publish: impl FnMut(&mut EventOutput<'_>, C::Event) -> Result<(), CliError>,
 ) -> Result<analysis::Outcome<C>, CliError> {
     let Inspection {
         path,
         limits,
         decode,
-        application,
         selector,
+        ..
     } = inspection;
     let setup = prepare(limits, None, decode)?;
     let session = setup.session(invocation, collector, selector);
     let mut reader = setup.open(invocation, path)?;
-    let mut output = EventOutput::new(invocation, application.max_output_bytes());
+    let mut output = EventOutput::with_budget(invocation, budget);
     let outcome = session
         .run(
             &mut reader,

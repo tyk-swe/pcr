@@ -432,6 +432,7 @@ impl ActiveState {
                         stream_id,
                         length: frame.header.length,
                         data_bytes: data.len() as u64,
+                        data,
                         end_stream: flags & wire::FLAG_END_STREAM != 0,
                     },
                     Evidence::new(

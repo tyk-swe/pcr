@@ -9,17 +9,26 @@ use crate::{
 };
 use packetcraftr_core::error::Kind;
 use serde::Serialize;
+use std::cell::Cell;
+use std::rc::Rc;
 
 pub(crate) struct EventOutput<'a> {
     invocation: &'a crate::invocation::Invocation,
-    remaining: usize,
+    remaining: Rc<Cell<usize>>,
 }
 
 impl<'a> EventOutput<'a> {
     pub(crate) fn new(invocation: &'a crate::invocation::Invocation, maximum: usize) -> Self {
+        Self::with_budget(invocation, Rc::new(Cell::new(maximum)))
+    }
+
+    pub(crate) fn with_budget(
+        invocation: &'a crate::invocation::Invocation,
+        remaining: Rc<Cell<usize>>,
+    ) -> Self {
         Self {
             invocation,
-            remaining: maximum,
+            remaining,
         }
     }
 
@@ -32,9 +41,10 @@ impl<'a> EventOutput<'a> {
         if self.format() == Format::Ndjson {
             return self.emit_ndjson(value);
         }
-        let bytes = bounded_json_len(&value, self.remaining, serde_json::ser::CompactFormatter)
+        let available = self.remaining.get();
+        let bytes = bounded_json_len(&value, available, serde_json::ser::CompactFormatter)
             .map_err(|error| error.into_cli_error(limit_error))?;
-        self.remaining -= bytes;
+        self.remaining.set(available - bytes);
         match self.format() {
             Format::Json => retained.push(value),
             Format::Ndjson => {
@@ -51,10 +61,14 @@ impl<'a> EventOutput<'a> {
     }
 
     pub(crate) fn emit_ndjson(&mut self, value: impl StreamRecord) -> Result<(), CliError> {
-        self.invocation
+        let mut available = self.remaining.get();
+        let result = self
+            .invocation
             .output
-            .emit_data_counted(value, Vec::new(), &mut self.remaining)
-            .map_err(|error| crate::publication::metered_error(error, limit_error))
+            .emit_data_counted(value, Vec::new(), &mut available)
+            .map_err(|error| crate::publication::metered_error(error, limit_error));
+        self.remaining.set(available);
+        result
     }
 
     pub(crate) fn retain_pretty_item<T: Serialize>(
@@ -63,18 +77,21 @@ impl<'a> EventOutput<'a> {
         retained: &mut Vec<T>,
         depth: usize,
     ) -> Result<(), CliError> {
-        let bytes = bounded_pretty_item_len(&value, self.remaining, depth, retained.is_empty())
+        let available = self.remaining.get();
+        let bytes = bounded_pretty_item_len(&value, available, depth, retained.is_empty())
             .map_err(|error| error.into_cli_error(limit_error))?;
-        self.remaining -= bytes;
+        self.remaining.set(available - bytes);
         retained.push(value);
         Ok(())
     }
 
     pub(crate) fn emit_text(&mut self, block: &str) -> Result<(), CliError> {
-        self.remaining = self
+        let next = self
             .remaining
+            .get()
             .checked_sub(block.len())
             .ok_or_else(limit_error)?;
+        self.remaining.set(next);
         write_stdout_block(self.invocation, block)
     }
 }

@@ -176,6 +176,11 @@ impl ActiveState {
         }
         if kind == HeadKind::Request {
             stream.request = Some(msg.index);
+            stream.path = msg
+                .headers
+                .iter()
+                .find(|header| header.name.as_ref() == b":path")
+                .map(|header| header.value.clone());
         } else {
             msg.request = stream.request;
         }

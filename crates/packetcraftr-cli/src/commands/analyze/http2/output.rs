@@ -5,7 +5,8 @@ pub(crate) mod frame;
 
 pub(crate) use frame::Frame;
 
-use crate::commands::offline_analysis::output::{ScopedFlowKey, analysis_complete, sources};
+use crate::commands::analyze::http_objects::ExportedObjects;
+use crate::commands::offline_analysis::output::{Scope, ScopedFlowKey, reassembly, sources};
 use crate::output::published_enum;
 
 use crate::output::contract::Error;
@@ -133,6 +134,8 @@ pub(crate) struct Message {
     pub body_bytes: u64,
     pub sources: Vec<Source>,
     pub compression_sources: Vec<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exported_object: Option<String>,
 }
 impl TryFrom<analysis::Message> for Message {
     type Error = Error;
@@ -158,6 +161,7 @@ impl TryFrom<analysis::Message> for Message {
             body_bytes: value.body_bytes,
             sources: sources(&value.sources)?,
             compression_sources: optional_sources(value.compression_sources.as_ref())?,
+            exported_object: None,
         })
     }
 }
@@ -310,7 +314,50 @@ impl From<analysis::Summary> for Summary {
         }
     }
 }
-analysis_complete!(analysis::Summary);
+#[derive(Debug, Serialize)]
+pub(crate) struct Complete {
+    pub(crate) frames_read: u64,
+    pub(crate) frames_matched: u64,
+    pub(crate) summary: Summary,
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) incomplete_datagrams: usize,
+    pub(crate) source_outcomes_omitted: u64,
+    pub(crate) ip_reassembly: reassembly::Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exported_objects: Option<ExportedObjects>,
+}
+
+impl
+    TryFrom<(
+        &packetcraftr_core::analysis::Summary,
+        analysis::Summary,
+        Vec<packetcraftr_core::analysis::scope::Definition>,
+    )> for Complete
+{
+    type Error = Error;
+
+    fn try_from(
+        (run, summary, scopes): (
+            &packetcraftr_core::analysis::Summary,
+            analysis::Summary,
+            Vec<packetcraftr_core::analysis::scope::Definition>,
+        ),
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            frames_read: run.frames_read,
+            frames_matched: run.frames_matched,
+            summary: summary.into(),
+            scopes: scopes
+                .into_iter()
+                .map(Scope::try_from)
+                .collect::<Result<_, _>>()?,
+            incomplete_datagrams: run.incomplete_sources.len(),
+            source_outcomes_omitted: run.source_outcomes_omitted,
+            ip_reassembly: (&run.ip_reassembly).into(),
+            exported_objects: None,
+        })
+    }
+}
 #[derive(Debug, Serialize)]
 pub(crate) struct Report {
     pub frames: Vec<Frame>,

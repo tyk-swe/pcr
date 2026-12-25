@@ -24,6 +24,7 @@ struct PromisedStream {
     promised: u32,
     index: u64,
     method: Option<Bytes>,
+    path: Option<Bytes>,
     promised_reset_in_flight: bool,
     rejected: bool,
 }
@@ -56,6 +57,11 @@ impl ActiveState {
         // idle-stream evidence for that id is only released once it is admitted.
         self.streams.resolve_pending_opener(promised, context)?;
         let meta = validate_pushed_request(&decoded.headers);
+        let promised_path = decoded
+            .headers
+            .iter()
+            .find(|header| header.name.as_ref() == b":path")
+            .map(|header| header.value.clone());
         let mut msg = Self::new_message(promised, MessageKind::PushPromise, context)?;
         let sources = decoded.sources.clone();
         msg.retain_headers(HeaderSection::Initial, decoded, context)?;
@@ -98,6 +104,7 @@ impl ActiveState {
                 promised,
                 index,
                 method: promised_method,
+                path: promised_path,
                 promised_reset_in_flight: envelope.promised_reset_in_flight,
                 rejected,
             },
@@ -218,6 +225,7 @@ impl ActiveState {
             promised,
             index,
             method,
+            path,
             promised_reset_in_flight,
             rejected,
         } = stream;
@@ -254,6 +262,7 @@ impl ActiveState {
         let mut promised_stream = StreamState::reserved(parent_id, windows);
         promised_stream.request = Some(index);
         promised_stream.method = method;
+        promised_stream.path = path;
         promised_stream.unprocessed =
             self.control.goaway[Side::Client].is_some_and(|last| promised > last);
         self.streams

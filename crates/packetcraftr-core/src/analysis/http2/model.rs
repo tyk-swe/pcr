@@ -164,6 +164,17 @@ pub struct Summary {
     pub limited_messages: u64,
     pub issues: u64,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct BodyChunk<'a> {
+    pub message_index: u64,
+    pub stream: u64,
+    pub generation: u64,
+    pub http2_stream_id: u32,
+    pub request_target: Option<&'a [u8]>,
+    pub content_disposition: Option<&'a [u8]>,
+    pub bytes: &'a [u8],
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Frame(Box<Frame>),

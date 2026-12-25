@@ -11,11 +11,12 @@ use crate::command_options::{
 
 pub(crate) const AFTER_LONG_HELP: &str = r"Offline cleartext HTTP/2 (prior-knowledge and h2c) inspection over reassembled
 TCP streams on ports 80, 8080, and each --http2-port (TLS is not decrypted).
-DATA bodies are counted and discarded.
+DATA bodies are counted and discarded unless --export-objects DIR is given.
 
 Examples:
   packetcraftr analyze http2 capture.pcapng
   packetcraftr analyze http2 capture.pcapng --http2-port 8000 --stream tcp:1
+  packetcraftr analyze http2 capture.pcapng --export-objects ./out --stream tcp:1
   packetcraftr --output ndjson analyze http2 capture.pcapng";
 
 #[derive(Debug, clap::Args)]
@@ -36,6 +37,12 @@ pub(crate) struct Args {
         help = "Additional ports to inspect; repeat to add services. Ports 80 and 8080 are always inspected. Add 443 explicitly to classify encrypted HTTPS traffic as unsupported; TLS is not decrypted."
     )]
     pub(crate) http2_ports: Vec<u16>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Export unpadded HTTP/2 DATA payloads and http2-objects.json into an existing writable directory without overwriting existing files."
+    )]
+    pub(crate) export_objects: Option<PathBuf>,
     #[arg(
         long,
         default_value_t = Limits::default().max_frames,
@@ -99,7 +106,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         default_value_t = Limits::default().max_body_bytes,
-        help = "Maximum counted entity bytes in one message. Bodies are discarded."
+        help = "Maximum counted entity bytes in one message. Bodies are discarded unless --export-objects is set."
     )]
     pub(crate) max_http2_body_bytes: u64,
     #[command(flatten)]

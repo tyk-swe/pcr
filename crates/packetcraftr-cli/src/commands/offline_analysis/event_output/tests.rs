@@ -96,7 +96,7 @@ fn ndjson_serializes_once_with_exact_charges() {
             })
             .unwrap();
         assert_eq!(count.load(Ordering::Relaxed), index + 1);
-        assert_eq!(output.remaining, bytes * (63 - index));
+        assert_eq!(output.remaining.get(), bytes * (63 - index));
         assert_eq!(tape.writes.load(Ordering::Relaxed), index + 1);
         assert_eq!(tape.flushes.load(Ordering::Relaxed), index + 1);
     }
@@ -118,7 +118,7 @@ fn ndjson_serializes_once_with_exact_charges() {
         .unwrap_err();
     assert_eq!(failed.classification.kind, Kind::Policy);
     assert_eq!(*tape.bytes.lock().unwrap(), snapshot);
-    assert_eq!(output.remaining, 0);
+    assert_eq!(output.remaining.get(), 0);
     invocation
         .output
         .complete_published(Published::new(
@@ -154,7 +154,7 @@ fn encoding_failure_allows_one_terminal_error() {
             }
         );
         assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert_eq!(output.remaining, bytes - 1);
+        assert_eq!(output.remaining.get(), bytes - 1);
         assert_eq!(tape.writes.load(Ordering::Relaxed), 0);
         assert_eq!(tape.flushes.load(Ordering::Relaxed), 0);
         assert!(invocation.output.is_open());
@@ -189,7 +189,7 @@ fn failed_writer_stays_charged_without_completion() {
         .emit(record(&count, &value), &mut Vec::new(), |_, _| Ok(()))
         .unwrap_err();
     assert_eq!(count.load(Ordering::Relaxed), 1);
-    assert_eq!(output.remaining, 0);
+    assert_eq!(output.remaining.get(), 0);
     assert_eq!(failure.classification.code.as_str(), "io.stdout");
     assert!(!invocation.output.is_open());
     assert!(!invocation.output.is_complete());

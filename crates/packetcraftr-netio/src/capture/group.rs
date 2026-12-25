@@ -49,7 +49,7 @@ impl WakeupSignal {
 
 /// Sources one group arms at once, leaving one native worker slot for other work.
 pub const MAX_SOURCES: usize = crate::resources::WORKER_CAPACITY - 1;
-/// Longest wait on one source before the group checks the others.
+/// Longest wait before the group rechecks cancellation or polls another source.
 const POLL_SLICE: Duration = Duration::from_millis(5);
 const MAX_INTERFACE_NAME_BYTES: usize = 4096;
 
@@ -321,7 +321,7 @@ impl<C: Session> Group<C> {
             };
             if let Some(observed) = generation {
                 self.wakeup
-                    .wait_timeout(observed, remaining.min(crate::deadline::POLL_INTERVAL));
+                    .wait_timeout(observed, remaining.min(POLL_SLICE));
                 continue;
             }
             let index = self.cursor;

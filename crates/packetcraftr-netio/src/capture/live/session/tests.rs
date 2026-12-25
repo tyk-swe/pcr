@@ -726,6 +726,6 @@ fn cancellation_and_deadline_interrupt_blocked_shared_wakeup_group() {
     let cancel_latency = returned_at.saturating_duration_since(cancelled_at);
     assert!(
         cancel_latency <= POLL_INTERVAL * 4,
-        "cancellation took {cancel_latency:?}, expected within POLL_INTERVAL ({POLL_INTERVAL:?})"
+        "cancellation took {cancel_latency:?}, expected prompt wakeup bounded by POLL_SLICE"
     );
 }

@@ -210,7 +210,7 @@ fn command_failure_with(
     stderr: impl Fn(&CliError) -> Result<(), CliError>,
 ) -> ExitCode {
     let format = invocation.format;
-    if format == Format::Text && error.is_broken_pipe() {
+    if is_clean_text_broken_pipe(invocation, &error) {
         return ExitCode::SUCCESS;
     }
     let mut exit_code = failure_exit(invocation, &error);
@@ -273,9 +273,7 @@ fn generation_exit(
 ) -> ExitCode {
     match result {
         Ok(status) => ExitCode::from(status.get()),
-        Err(error) if invocation.format == Format::Text && error.is_broken_pipe() => {
-            ExitCode::SUCCESS
-        }
+        Err(error) if is_clean_text_broken_pipe(invocation, &error) => ExitCode::SUCCESS,
         Err(error) => {
             let exit_code = failure_exit(invocation, &error);
             match stderr(&error) {
@@ -284,6 +282,12 @@ fn generation_exit(
             }
         }
     }
+}
+
+fn is_clean_text_broken_pipe(invocation: &Invocation, error: &CliError) -> bool {
+    invocation.format == Format::Text
+        && !invocation.control.cancellation.is_cancelled()
+        && error.is_broken_pipe()
 }
 
 fn failure_exit(invocation: &Invocation, error: &CliError) -> u8 {

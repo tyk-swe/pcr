@@ -299,6 +299,34 @@ fn text_broken_pipe_exits_cleanly_without_stderr() {
     });
     assert!(*generated_reported.borrow());
     assert_eq!(generated, ExitCode::from(5));
+
+    let cancelled = self::invocation(Format::Text, Writer::default());
+    cancelled.control.cancellation.cancel();
+    let cancelled_reported = RefCell::new(false);
+    let code = command_failure_with(
+        &cancelled,
+        Command::Protocols,
+        CliError::text_stdout("write stdout failed", &broken_pipe),
+        |_, _| panic!("text format must not emit JSON"),
+        |_| {
+            *cancelled_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*cancelled_reported.borrow());
+    assert_eq!(code, ExitCode::from(130));
+
+    let cancelled_generated_reported = RefCell::new(false);
+    let generated = generation_exit(
+        &cancelled,
+        Err(CliError::text_stdout("write stdout failed", &broken_pipe)),
+        |_| {
+            *cancelled_generated_reported.borrow_mut() = true;
+            Ok(())
+        },
+    );
+    assert!(*cancelled_generated_reported.borrow());
+    assert_eq!(generated, ExitCode::from(130));
 }
 
 #[test]

@@ -22,7 +22,7 @@ use packetcraftr::route;
 use packetcraftr::{PacketProviders, Sink};
 use packetcraftr_core::capture_file as capture;
 use packetcraftr_core::capture_file::{Limits, Reader, Writer, compression};
-use packetcraftr_core::error::{BoundaryError, Kind};
+use packetcraftr_core::error::{BoundaryError, Classified, Kind};
 
 use self::arguments::Args;
 use crate::capture_output::{SourceCaptureWriter, finish_compressed_output, stream_capture_error};
@@ -363,7 +363,23 @@ where
     K: Clock,
     R: Read,
 {
-    client.replay(request, sink).map_err(CliError::classified)
+    client.replay(request, sink).map_err(replay_error)
+}
+
+fn replay_error(error: packetcraftr::replay::Error) -> CliError {
+    let broken_pipe = match &error {
+        packetcraftr::replay::Error::Output { source, .. }
+            if source.classification().code == crate::code::IoStdoutBrokenPipe =>
+        {
+            Some(source.classification())
+        }
+        _ => None,
+    };
+    let mut cli = CliError::classified(error);
+    if let Some(classification) = broken_pipe {
+        cli.classification = classification;
+    }
+    cli
 }
 
 fn replay_text<P: PacketProviders, K: Clock, R: Read>(
@@ -562,7 +578,9 @@ fn text_record_with(
     let result = output_frame(evidence)?;
     write_record(&result, presentation).map_err(|source| match source {
         WriteError::Interrupted(interrupted) => BoundaryError::from_error(interrupted),
-        WriteError::Write(source) => output_failure("write stdout failed", source),
+        WriteError::Write(source) => {
+            CliError::text_stdout("write stdout failed", &source).into_boundary_error()
+        }
     })
 }
 
@@ -647,4 +665,35 @@ fn render_capture_record<W: Write>(
             evidence.frame,
         )
         .map_err(|source| output_failure("write capture output failed", source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_error_preserves_text_broken_pipe_classification() {
+        let broken_pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe");
+        let text_broken = replay_error(packetcraftr::replay::Error::Output {
+            source_index: 0,
+            source: CliError::text_stdout("write stdout failed", &broken_pipe)
+                .into_boundary_error(),
+        });
+        assert!(text_broken.is_broken_pipe());
+
+        let other_io = io::Error::other("disk full");
+        let text_other = replay_error(packetcraftr::replay::Error::Output {
+            source_index: 0,
+            source: CliError::text_stdout("write stdout failed", &other_io).into_boundary_error(),
+        });
+        assert!(!text_other.is_broken_pipe());
+        assert_eq!(text_other.classification.code.as_str(), "io.replay");
+
+        let stream_broken = replay_error(packetcraftr::replay::Error::Output {
+            source_index: 0,
+            source: output_failure("write replay record failed", broken_pipe),
+        });
+        assert!(!stream_broken.is_broken_pipe());
+        assert_eq!(stream_broken.classification.code.as_str(), "io.replay");
+    }
 }

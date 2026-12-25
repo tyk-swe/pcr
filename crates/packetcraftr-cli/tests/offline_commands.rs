@@ -6202,3 +6202,64 @@ fn absent_stream_and_quic_selectors_include_remediation() {
         "{remediation}"
     );
 }
+
+fn run_with_closed_stdout(args: &[impl AsRef<OsStr> + Debug]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(args)
+        .stdout(std::process::Stdio::from(writer))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn packetcraftr {args:?}: {error}"))
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("failed to wait on packetcraftr {args:?}: {error}"))
+}
+
+#[test]
+fn broken_pipe_exits_cleanly_for_text_and_fails_for_structured_output() {
+    let http2_capture = capture_path("http2-multiplexed.pcapng");
+    let http2_path = http2_capture.to_string_lossy().into_owned();
+
+    for args in [
+        vec!["reference", "protocols"],
+        vec!["analyze", "http2", http2_path.as_str()],
+        vec!["reference", "topics"],
+        vec!["--help"],
+    ] {
+        let output = run_with_closed_stdout(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "packetcraftr {args:?} should exit 0 on broken pipe, got {:?}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        assert!(
+            stderr.is_empty(),
+            "packetcraftr {args:?} should write nothing to stderr on broken pipe, got:\n{stderr}"
+        );
+    }
+
+    for args in [
+        vec!["--output", "json", "reference", "protocols"],
+        vec![
+            "--output",
+            "ndjson",
+            "analyze",
+            "http2",
+            http2_path.as_str(),
+        ],
+    ] {
+        let output = run_with_closed_stdout(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "packetcraftr {args:?} should exit 5 on broken pipe\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("io.stdout"),
+            "packetcraftr {args:?} should report io.stdout on stderr, got:\n{stderr}"
+        );
+    }
+}

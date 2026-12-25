@@ -13,6 +13,7 @@ use super::fingerprint::{self, Fingerprint};
 use super::source::{Source, interrupted_or, is_stdin_path};
 use crate::command_options::OfflineCaptureLimits;
 use crate::errors::CliError;
+use crate::output::stream::OutputBatch;
 
 fn capture_source(control: &crate::invocation::Control, path: &Path) -> Result<Source, CliError> {
     control.check()?;
@@ -30,8 +31,47 @@ pub(crate) fn open_capture(
     limits: OfflineCaptureLimits,
 ) -> Result<Reader<Box<dyn Read>>, CliError> {
     let source = capture_source(control, path)?;
-    output.observe_input(source.is_regular_file() && !io::stdout().is_terminal());
+    output.observe_input(output_batch(source.is_regular_file()));
     capture_reader(control, source, limits)
+}
+
+fn output_batch(input_is_regular_file: bool) -> OutputBatch {
+    output_batch_for(
+        input_is_regular_file,
+        io::stdout().is_terminal(),
+        stdout_is_regular_file(),
+    )
+}
+
+const fn output_batch_for(
+    input_is_regular_file: bool,
+    stdout_is_terminal: bool,
+    stdout_is_regular_file: bool,
+) -> OutputBatch {
+    if !input_is_regular_file || stdout_is_terminal {
+        return OutputBatch::None;
+    }
+    if stdout_is_regular_file {
+        return OutputBatch::RegularFile;
+    }
+    OutputBatch::Stream
+}
+
+#[cfg(unix)]
+fn fd_is_regular_file(fd: impl std::os::fd::AsFd) -> bool {
+    rustix::fs::fstat(fd).is_ok_and(|stat| {
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+    })
+}
+
+#[cfg(unix)]
+fn stdout_is_regular_file() -> bool {
+    fd_is_regular_file(io::stdout())
+}
+
+#[cfg(not(unix))]
+const fn stdout_is_regular_file() -> bool {
+    false
 }
 
 pub(crate) fn open_capture_hashed(
@@ -214,5 +254,24 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_batching_applies_only_to_regular_file_destinations() {
+        let regular = tempfile::tempfile().unwrap();
+        let (_reader, pipe_writer) = io::pipe().unwrap();
+        assert!(fd_is_regular_file(&regular));
+        assert!(!fd_is_regular_file(&pipe_writer));
+        assert_eq!(
+            output_batch_for(true, false, fd_is_regular_file(&regular)),
+            OutputBatch::RegularFile
+        );
+        assert_eq!(
+            output_batch_for(true, false, fd_is_regular_file(&pipe_writer)),
+            OutputBatch::Stream
+        );
+        assert_eq!(output_batch_for(false, false, true), OutputBatch::None);
+        assert_eq!(output_batch_for(true, true, false), OutputBatch::None);
     }
 }

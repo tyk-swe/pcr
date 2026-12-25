@@ -68,15 +68,28 @@ pub(super) fn serialize_line(
     limit: usize,
     meter: Option<&ResultMeter>,
 ) -> Result<Vec<u8>, EncodeError> {
+    let mut bytes = Vec::with_capacity(LINE_CAPACITY.min(limit));
+    serialize_line_into(&mut bytes, record, sequence, limit, meter)?;
+    Ok(bytes)
+}
+
+pub(super) fn serialize_line_into(
+    out: &mut Vec<u8>,
+    record: &impl Serialize,
+    sequence: u64,
+    limit: usize,
+    meter: Option<&ResultMeter>,
+) -> Result<(), EncodeError> {
     struct BoundedLine<'a> {
         meter: Option<&'a ResultMeter>,
-        bytes: Vec<u8>,
+        bytes: &'a mut Vec<u8>,
+        start_len: usize,
         limit: usize,
         exceeded: bool,
     }
-    impl Write for BoundedLine<'_> {
+    impl BoundedLine<'_> {
         #[inline]
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
             if let Some(meter) = self.meter.filter(|meter| meter.active.get()) {
                 if bytes.len() > meter.limit.saturating_sub(meter.bytes.get()) {
                     meter.exceeded.set(true);
@@ -86,39 +99,61 @@ pub(super) fn serialize_line(
                 }
                 meter.bytes.set(meter.bytes.get() + bytes.len());
             }
-            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            let record_len = self.bytes.len() - self.start_len;
+            if bytes.len() > self.limit.saturating_sub(record_len) {
                 self.exceeded = true;
                 return Err(io::Error::other("NDJSON record byte ceiling exceeded"));
             }
             let required = self.bytes.len() + bytes.len();
             if required > self.bytes.capacity() {
+                let max_capacity = self.start_len.saturating_add(self.limit);
                 let capacity = required
                     .max(self.bytes.capacity().saturating_mul(2))
-                    .min(self.limit);
+                    .max(self.start_len.saturating_add(LINE_CAPACITY))
+                    .min(max_capacity);
                 self.bytes
                     .try_reserve_exact(capacity - self.bytes.len())
                     .map_err(io::Error::other)?;
             }
             self.bytes.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+    impl Write for BoundedLine<'_> {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.append(bytes)?;
             Ok(bytes.len())
+        }
+        #[inline]
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.append(bytes)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
+    let start_len = out.len();
     let mut line = BoundedLine {
         meter,
-        bytes: Vec::with_capacity(LINE_CAPACITY),
+        bytes: out,
+        start_len,
         limit,
         exceeded: false,
     };
     let result = serde_json::to_writer(&mut line, record);
     if line.exceeded || limit == 0 {
+        super::rollback_pending(line.bytes, start_len);
         return Err(EncodeError::RecordLimit { sequence, limit });
     }
-    result.map_err(|source| EncodeError::Serialize { sequence, source })?;
+    if let Err(source) = result {
+        super::rollback_pending(line.bytes, start_len);
+        return Err(EncodeError::Serialize { sequence, source });
+    }
     if let Err(source) = line.write_all(b"\n") {
-        if line.exceeded {
+        let exceeded = line.exceeded;
+        super::rollback_pending(line.bytes, start_len);
+        if exceeded {
             return Err(EncodeError::RecordLimit { sequence, limit });
         }
         return Err(EncodeError::Serialize {
@@ -126,5 +161,5 @@ pub(super) fn serialize_line(
             source: serde_json::Error::io(source),
         });
     }
-    Ok(line.bytes)
+    Ok(())
 }

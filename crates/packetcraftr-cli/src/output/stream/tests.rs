@@ -412,7 +412,7 @@ fn regular_file_records_match_the_unbatched_stream_through_either_terminal() {
 
             let batched = CountingWriter::default();
             let stream = bounded_stream(&runtime, batched.clone());
-            stream.observe_input(true);
+            stream.observe_input(OutputBatch::RegularFile);
             emit_records(&stream, count);
             terminal(&stream);
             drop(stream);
@@ -431,7 +431,7 @@ fn expired_batch_admission_preserves_accepted_records_for_terminal_error() {
         let runtime = Runtime::new(1).unwrap();
         let writer = CountingWriter::default();
         let stream = bounded_stream(&runtime, writer.clone());
-        stream.observe_input(true);
+        stream.observe_input(OutputBatch::RegularFile);
         emit_records(&stream, 3);
         assert!(writer.published.lock().unwrap().is_empty());
 
@@ -443,7 +443,7 @@ fn expired_batch_admission_preserves_accepted_records_for_terminal_error() {
         let result = if complete {
             stream.complete_published(Published::new((), Vec::new()))
         } else {
-            stream.observe_input(false);
+            stream.observe_input(OutputBatch::None);
             stream.emit_published(Published::new(Data { value: 3 }, Vec::new()))
         };
         assert!(matches!(
@@ -486,7 +486,7 @@ fn regular_file_records_coalesce_their_writes() {
     let runtime = Runtime::new(1).unwrap();
     let writer = CountingWriter::default();
     let stream = bounded_stream(&runtime, writer.clone());
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::RegularFile);
     emit_records(&stream, 2000);
     stream
         .complete_published(Published::new((), Vec::new()))
@@ -495,13 +495,66 @@ fn regular_file_records_coalesce_their_writes() {
 }
 
 #[test]
+fn piped_stream_flushes_at_standard_batch_threshold() {
+    let payload = "p".repeat(BATCH_BYTES + 1024);
+
+    let runtime = Runtime::new(1).unwrap();
+    let file_writer = CountingWriter::default();
+    let file_stream = bounded_stream(&runtime, file_writer.clone());
+    file_stream.observe_input(OutputBatch::RegularFile);
+    file_stream
+        .emit_published(Published::new(
+            SizedData {
+                payload: payload.clone(),
+            },
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(file_writer.writes.load(Ordering::Relaxed), 0);
+    file_stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+    drop(file_stream);
+
+    for modes in [
+        &[OutputBatch::Stream][..],
+        &[OutputBatch::RegularFile, OutputBatch::Stream],
+    ] {
+        let runtime = Runtime::new(1).unwrap();
+        let pipe_writer = CountingWriter::default();
+        let pipe_stream = bounded_stream(&runtime, pipe_writer.clone());
+        for mode in modes {
+            pipe_stream.observe_input(*mode);
+        }
+        pipe_stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: payload.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(pipe_writer.writes.load(Ordering::Relaxed), 1);
+        pipe_stream
+            .complete_published(Published::new((), Vec::new()))
+            .unwrap();
+        drop(pipe_stream);
+    }
+}
+
+#[test]
 fn any_stalling_input_publishes_each_record_at_once() {
-    for inputs in [&[false][..], &[true, false], &[false, true]] {
+    for inputs in [
+        &[OutputBatch::None][..],
+        &[OutputBatch::RegularFile, OutputBatch::None],
+        &[OutputBatch::None, OutputBatch::RegularFile],
+        &[OutputBatch::Stream, OutputBatch::None],
+    ] {
         let runtime = Runtime::new(1).unwrap();
         let writer = CountingWriter::default();
         let stream = bounded_stream(&runtime, writer.clone());
-        for regular_file in inputs {
-            stream.observe_input(*regular_file);
+        for mode in inputs {
+            stream.observe_input(*mode);
         }
         emit_records(&stream, 1);
         assert!(!writer.published.lock().unwrap().is_empty());
@@ -527,7 +580,7 @@ fn stalled_consumer_still_fails_within_the_write_timeout_when_batching() {
         Duration::from_millis(50),
     )
     .unwrap();
-    stream.observe_input(true);
+    stream.observe_input(OutputBatch::Stream);
     let failed = (0..BATCH_BYTES).any(|value| {
         stream
             .emit_published(Published::new(Data { value }, Vec::new()))
@@ -537,4 +590,235 @@ fn stalled_consumer_still_fails_within_the_write_timeout_when_batching() {
     assert!(!stream.is_open());
     *release.0.lock().unwrap() = true;
     release.1.notify_all();
+}
+
+#[derive(Serialize)]
+struct SizedData {
+    payload: String,
+}
+
+impl StreamRecord for SizedData {
+    fn event_name(&self) -> &'static str {
+        "message"
+    }
+}
+
+#[test]
+fn batched_flushes_keep_pending_buffer_warm_and_cap_oversized_buffers() {
+    let runtime = Runtime::new(1).unwrap();
+    let writer = CountingWriter::default();
+    let stream = bounded_stream(&runtime, writer.clone());
+    stream.observe_input(OutputBatch::RegularFile);
+
+    let chunk = "a".repeat(32 * 1024);
+    for _ in 0..8 {
+        stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: chunk.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    let flushes_after_warmup = writer.writes.load(Ordering::Relaxed);
+    assert!(flushes_after_warmup >= 2);
+    let warm_capacity = stream.output.lock().unwrap().pending.capacity();
+    assert!(warm_capacity >= FILE_BATCH_BYTES);
+    assert!(warm_capacity <= MAX_RECYCLED_BUFFER_BYTES);
+
+    for _ in 0..8 {
+        stream
+            .emit_published(Published::new(
+                SizedData {
+                    payload: chunk.clone(),
+                },
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    assert!(writer.writes.load(Ordering::Relaxed) > flushes_after_warmup);
+    let retained_capacity = stream.output.lock().unwrap().pending.capacity();
+    assert!(retained_capacity >= FILE_BATCH_BYTES);
+    assert!(retained_capacity <= MAX_RECYCLED_BUFFER_BYTES);
+
+    stream
+        .emit_published(Published::new(
+            SizedData {
+                payload: "b".repeat(MAX_RECYCLED_BUFFER_BYTES + 64 * 1024),
+            },
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(stream.output.lock().unwrap().pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+
+    stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+}
+
+#[test]
+fn serialize_line_into_reuses_buffer_and_rolls_back_on_error() {
+    let mut buffer = Vec::with_capacity(1024);
+    let initial_ptr = buffer.as_ptr();
+    let initial_capacity = buffer.capacity();
+
+    for value in 0..5 {
+        serialize_line_into(&mut buffer, &Data { value }, value as u64, 1024, None).unwrap();
+    }
+    assert_eq!(buffer.as_ptr(), initial_ptr);
+    assert_eq!(buffer.capacity(), initial_capacity);
+
+    let accepted_len = buffer.len();
+    let accepted_snapshot = buffer.clone();
+    assert!(matches!(
+        serialize_line_into(
+            &mut buffer,
+            &SizedData {
+                payload: "x".repeat(128),
+            },
+            5,
+            32,
+            None,
+        ),
+        Err(EncodeError::RecordLimit {
+            sequence: 5,
+            limit: 32
+        })
+    ));
+    assert_eq!(buffer.len(), accepted_len);
+    assert_eq!(buffer, accepted_snapshot);
+}
+
+#[derive(Serialize)]
+struct ChunkedData<'a> {
+    chunks: Vec<&'a str>,
+}
+
+impl StreamRecord for ChunkedData<'_> {
+    fn event_name(&self) -> &'static str {
+        "message"
+    }
+}
+
+#[test]
+fn rejected_oversized_records_release_expanded_pending_capacity() {
+    let runtime = Runtime::new(1).unwrap();
+    let chunk = "x".repeat(64 * 1024);
+    let over_record_limit = vec![chunk.as_str(); (MAX_RECORD_BYTES / chunk.len()) + 1];
+
+    let unbatched = StreamEncoder::new(Command::Http, RecordingWriter(Arc::default()));
+    assert!(matches!(
+        unbatched.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_record_limit.clone(),
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::RecordLimit {
+            sequence: 0,
+            limit: MAX_RECORD_BYTES,
+        })
+    ));
+    {
+        let output = unbatched.output.lock().unwrap();
+        assert!(output.pending.is_empty());
+        assert_eq!(output.pending.capacity(), 0);
+    }
+
+    let writer = CountingWriter::default();
+    let stream = bounded_stream(&runtime, writer.clone());
+    stream.observe_input(OutputBatch::RegularFile);
+
+    stream
+        .emit_published(Published::new(Data { value: 1 }, Vec::new()))
+        .unwrap();
+    let accepted_len = stream.output.lock().unwrap().pending.len();
+    assert!(accepted_len > 0);
+
+    assert!(matches!(
+        stream.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_record_limit,
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::RecordLimit {
+            sequence: 1,
+            limit: MAX_RECORD_BYTES,
+        })
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    let mut remaining = MAX_RECYCLED_BUFFER_BYTES + chunk.len();
+    let over_meter_limit = vec![chunk.as_str(); (remaining / chunk.len()) + 1];
+    assert!(matches!(
+        stream.emit_data_counted(
+            ChunkedData {
+                chunks: over_meter_limit,
+            },
+            Vec::new(),
+            &mut remaining,
+        ),
+        Err(MeteredError::Limit)
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    let now = Instant::now();
+    let expired = stream
+        .clone()
+        .with_deadline(Arc::new(Deadline::with_time_source(
+            Duration::ZERO,
+            move || now,
+        )));
+    let over_recycle_cap = vec![chunk.as_str(); (MAX_RECYCLED_BUFFER_BYTES / chunk.len()) + 2];
+    assert!(matches!(
+        expired.emit_published(Published::new(
+            ChunkedData {
+                chunks: over_recycle_cap,
+            },
+            Vec::new(),
+        )),
+        Err(EncodeError::Deadline {
+            phase: "publication",
+            ..
+        })
+    ));
+    {
+        let output = stream.output.lock().unwrap();
+        assert_eq!(output.pending.len(), accepted_len);
+        assert!(output.pending.capacity() <= MAX_RECYCLED_BUFFER_BYTES);
+    }
+
+    stream
+        .complete_published(Published::new((), Vec::new()))
+        .unwrap();
+    let bytes = writer.published.lock().unwrap();
+    let records: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["seq"], 0);
+    assert_eq!(records[0]["result"]["value"], 1);
+    assert_eq!(records[1]["seq"], 1);
+    assert_eq!(records[1]["event"], "complete");
+}
+
+#[test]
+fn command_payload_schema_matches_contract_format() {
+    for &command in Command::ALL {
+        assert_eq!(
+            command.payload_schema(),
+            crate::output::contract::payload_schema(command.as_str())
+        );
+    }
 }

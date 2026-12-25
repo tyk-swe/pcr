@@ -24,7 +24,7 @@ mod record;
 pub use error::EncodeError;
 pub use record::MAX_RECORD_BYTES;
 pub(crate) use record::MeteredError;
-use record::{Counted, ResultMeter, serialize_line};
+use record::{Counted, ResultMeter, serialize_line, serialize_line_into};
 
 pub trait StreamRecord: Serialize {
     fn event_name(&self) -> &'static str;
@@ -60,11 +60,30 @@ enum EncoderState {
 
 /// The output timeout covers one write, so a consumer must drain this much per timeout.
 pub(crate) const BATCH_BYTES: usize = 16 * 1024;
+const FILE_BATCH_BYTES: usize = 128 * 1024;
+const MAX_RECYCLED_BUFFER_BYTES: usize = FILE_BATCH_BYTES * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputBatch {
+    None,
+    Stream,
+    RegularFile,
+}
+
+impl OutputBatch {
+    const fn limit(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Stream => Some(BATCH_BYTES),
+            Self::RegularFile => Some(FILE_BATCH_BYTES),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Batching {
     Off,
-    On,
+    On(usize),
     Refused,
 }
 
@@ -79,7 +98,7 @@ struct EncoderOutput {
 enum EncoderWriter {
     Direct(Box<dyn Write + Send>),
     Bounded {
-        sink: Worker<Vec<u8>>,
+        sink: Worker<Vec<u8>, Vec<u8>>,
         timeout: Duration,
     },
 }
@@ -177,6 +196,7 @@ impl StreamEncoder {
             writer
                 .write_all(&line)
                 .and_then(|()| writer.flush())
+                .map(|()| recycle_buffer(line))
                 .map_err(|source| {
                     BoundaryError::with_source(
                         "write NDJSON output failed",
@@ -211,21 +231,24 @@ impl StreamEncoder {
 
     /// Records batch only while every input is a regular file nobody is watching. A pipe,
     /// socket or device can stall indefinitely and a terminal has a reader waiting, so both
-    /// must see each record promptly.
-    pub(crate) fn observe_input(&self, regular_file: bool) {
+    /// must see each record promptly. Non-terminal streams keep the 16 KiB ceiling so piped
+    /// consumers still receive progressive output, while regular-file destinations batch to
+    /// 128 KiB.
+    pub(crate) fn observe_input(&self, batch: OutputBatch) {
         let Ok(mut output) = self.output.lock() else {
             return;
         };
-        output.batching = match (output.batching, regular_file) {
-            (Batching::Refused, _) | (_, false) => Batching::Refused,
-            (Batching::Off | Batching::On, true) => Batching::On,
+        output.batching = match (output.batching, batch.limit()) {
+            (Batching::Refused, _) | (_, None) => Batching::Refused,
+            (Batching::Off, Some(limit)) => Batching::On(limit),
+            (Batching::On(current), Some(limit)) => Batching::On(current.min(limit)),
         };
     }
 
     pub(crate) fn batches_records(&self) -> bool {
         self.output
             .lock()
-            .is_ok_and(|output| output.batching == Batching::On)
+            .is_ok_and(|output| matches!(output.batching, Batching::On(_)))
     }
 
     pub(crate) fn emit_data_counted<T: StreamRecord>(
@@ -281,16 +304,21 @@ impl StreamEncoder {
         if let Some(observe) = &self.resources {
             record = record.with_resources(observe());
         }
-        let line = serialize_line(
+        let start_len = output.pending.len();
+        serialize_line_into(
+            &mut output.pending,
             &record,
             sequence,
             crate::output::stream::MAX_RECORD_BYTES,
             None,
         )?;
-        check_publication_budget(self.deadline.as_deref(), "serialization")?;
-        write_line(
+        if let Err(error) = check_publication_budget(self.deadline.as_deref(), "serialization") {
+            rollback_pending(&mut output.pending, start_len);
+            return Err(error);
+        }
+        write_pending(
             &mut output,
-            line,
+            start_len,
             sequence,
             EncoderState::Error,
             self.deadline.as_deref(),
@@ -356,14 +384,24 @@ impl StreamEncoder {
         if let Some(stats) = stats {
             record = record.with_stats(stats);
         }
-        let line = serialize_line(&record, sequence, MAX_RECORD_BYTES, meter)?;
+        let start_len = output.pending.len();
+        serialize_line_into(
+            &mut output.pending,
+            &record,
+            sequence,
+            MAX_RECORD_BYTES,
+            meter,
+        )?;
         if let Some((meter, remaining)) = budget {
             *remaining -= meter.bytes.get();
         }
-        check_publication_budget(self.deadline.as_deref(), "serialization")?;
-        write_line(
+        if let Err(error) = check_publication_budget(self.deadline.as_deref(), "serialization") {
+            rollback_pending(&mut output.pending, start_len);
+            return Err(error);
+        }
+        write_pending(
             &mut output,
-            line,
+            start_len,
             sequence,
             if terminal {
                 EncoderState::Complete
@@ -409,39 +447,53 @@ fn validate_data_event(event: &str) -> Result<(), EncodeError> {
     Ok(())
 }
 
-fn write_line(
+fn write_pending(
     output: &mut EncoderOutput,
-    line: Vec<u8>,
+    start_len: usize,
     sequence: u64,
     next_state: EncoderState,
     deadline: Option<&Deadline>,
     timeout_override: Option<Duration>,
 ) -> Result<(), EncodeError> {
-    check_publication_budget(deadline, "publication")?;
-    if batches(output, next_state) && output.pending.len() + line.len() < BATCH_BYTES {
-        output.pending.extend_from_slice(&line);
+    if let Err(error) = check_publication_budget(deadline, "publication") {
+        rollback_pending(&mut output.pending, start_len);
+        return Err(error);
+    }
+    if batch_limit(output, next_state).is_some_and(|limit| output.pending.len() < limit) {
         output.state = next_state;
         return Ok(());
     }
     let written = match &mut output.writer {
-        EncoderWriter::Direct(writer) => writer
-            .write_all(&take_batch(&mut output.pending, line))
-            .and_then(|()| writer.flush()),
+        EncoderWriter::Direct(writer) => {
+            let result = writer
+                .write_all(&output.pending)
+                .and_then(|()| writer.flush());
+            output.pending = recycle_buffer(std::mem::take(&mut output.pending));
+            result
+        }
         EncoderWriter::Bounded { sink, timeout } => {
             let timeout = timeout_override.unwrap_or(*timeout);
             let wait = match deadline {
-                Some(deadline) => {
-                    deadline
-                        .for_wait(timeout)
-                        .map_err(|source| EncodeError::Deadline {
+                Some(deadline) => match deadline.for_wait(timeout) {
+                    Ok(wait) => wait,
+                    Err(source) => {
+                        rollback_pending(&mut output.pending, start_len);
+                        return Err(EncodeError::Deadline {
                             phase: "publication",
                             source,
-                        })?
-                }
+                        });
+                    }
+                },
                 None => Deadline::new(timeout),
             };
-            sink.emit(take_batch(&mut output.pending, line), &wait)
-                .map_err(io::Error::other)
+            let batch = std::mem::take(&mut output.pending);
+            match sink.emit(batch, &wait) {
+                Ok(recycled) => {
+                    output.pending = recycled;
+                    Ok(())
+                }
+                Err(source) => Err(io::Error::other(source)),
+            }
         }
     };
     if let Err(source) = written {
@@ -452,16 +504,26 @@ fn write_line(
     Ok(())
 }
 
-fn take_batch(pending: &mut Vec<u8>, line: Vec<u8>) -> Vec<u8> {
-    if pending.is_empty() {
-        return line;
+fn rollback_pending(buffer: &mut Vec<u8>, start_len: usize) {
+    buffer.truncate(start_len);
+    if buffer.capacity() > MAX_RECYCLED_BUFFER_BYTES {
+        buffer.shrink_to(start_len);
     }
-    pending.extend_from_slice(&line);
-    std::mem::take(pending)
 }
 
-fn batches(output: &EncoderOutput, next_state: EncoderState) -> bool {
-    output.batching == Batching::On && next_state == EncoderState::Open
+fn recycle_buffer(mut buffer: Vec<u8>) -> Vec<u8> {
+    buffer.clear();
+    if buffer.capacity() > MAX_RECYCLED_BUFFER_BYTES {
+        return Vec::with_capacity(FILE_BATCH_BYTES);
+    }
+    buffer
+}
+
+const fn batch_limit(output: &EncoderOutput, next_state: EncoderState) -> Option<usize> {
+    match (output.batching, next_state) {
+        (Batching::On(limit), EncoderState::Open) => Some(limit),
+        _ => None,
+    }
 }
 
 fn check_publication_budget(

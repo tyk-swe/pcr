@@ -101,6 +101,8 @@ enum Tracked {
 #[derive(Debug)]
 pub struct Collector {
     limits: Limits,
+    keylog: crate::analysis::keylog::KeyLog,
+    keylog_revision: u64,
     entries: HashMap<CanonicalFlow, Entry>,
     order: BTreeMap<u64, CanonicalFlow>,
     seen_streams: HashSet<u64>,
@@ -115,6 +117,8 @@ impl Collector {
         limits.validate()?;
         Ok(Self {
             limits,
+            keylog: crate::analysis::keylog::KeyLog::new(),
+            keylog_revision: 0,
             entries: HashMap::new(),
             order: BTreeMap::new(),
             seen_streams: HashSet::new(),
@@ -125,8 +129,16 @@ impl Collector {
         })
     }
 
+    pub fn append_keylog(&mut self, bytes: &[u8], finish: bool) -> crate::analysis::keylog::Import {
+        self.keylog.append(bytes, finish)
+    }
+
     pub fn observe(&mut self, record: &FrameRecord<'_>) -> Vec<SessionEvent> {
+        for secrets in record.tls_secrets {
+            self.keylog.append(secrets, true);
+        }
         let mut events = Vec::new();
+        self.retry_crypto_activation(record.number, &mut events);
         if let Some(conversation) = record.udp.and_then(|view| view.conversation)
             && let flow = conversation.flow
             && (flow.flow.source_port == QUIC_UDP_PORT
@@ -229,6 +241,14 @@ impl Collector {
         mut emit: impl FnMut(Vec<SessionEvent>) -> Result<(), BoundaryError>,
     ) -> Result<Summary, BoundaryError> {
         check()?;
+        for secrets in &summary.trailing_tls_secrets {
+            self.keylog.append(secrets, true);
+        }
+        let mut activated_events = Vec::new();
+        self.retry_crypto_activation(summary.frames_read, &mut activated_events);
+        if !activated_events.is_empty() {
+            emit(activated_events)?;
+        }
         let trailing = &summary.trailing_tcp_events;
         for event in trailing {
             check()?;
@@ -236,13 +256,15 @@ impl Collector {
             if let TcpEvent::Gap { flow, .. } = &event.event {
                 let key = CanonicalFlow::from_flow(flow);
                 let number = self.last_frame(&key);
-                self.retire(
-                    &key,
-                    Status::Gap,
-                    Some(REASON_REASSEMBLY_GAP.to_owned()),
-                    number,
-                    &mut events,
-                );
+                let (status, reason) = if self
+                    .live_mut(&key)
+                    .is_some_and(|live| live.has_both_hellos())
+                {
+                    (Status::Complete, None)
+                } else {
+                    (Status::Gap, Some(REASON_REASSEMBLY_GAP.to_owned()))
+                };
+                self.retire(&key, status, reason, number, &mut events);
             }
             emit(events)?;
         }
@@ -252,13 +274,18 @@ impl Collector {
             let number = self.last_frame(&key);
             let (status, reason) = if self
                 .live_mut(&key)
+                .is_some_and(|live| live.has_both_hellos())
+            {
+                (Status::Complete, None)
+            } else if self
+                .live_mut(&key)
                 .is_some_and(|live| live.awaiting_client_hello())
             {
-                (Status::Gap, REASON_NO_CLIENT_HELLO)
+                (Status::Gap, Some(REASON_NO_CLIENT_HELLO.to_owned()))
             } else {
-                (Status::Truncated, REASON_TRUNCATED)
+                (Status::Truncated, Some(REASON_TRUNCATED.to_owned()))
             };
-            self.retire(&key, status, Some(reason.to_owned()), number, &mut events);
+            self.retire(&key, status, reason, number, &mut events);
             emit(events)?;
         }
         debug_assert_eq!(
@@ -282,13 +309,15 @@ impl Collector {
         for event in tcp_events {
             if let TcpEvent::Gap { flow, .. } = &event.event {
                 let key = CanonicalFlow::from_flow(flow);
-                self.retire(
-                    &key,
-                    Status::Gap,
-                    Some(REASON_REASSEMBLY_GAP.to_owned()),
-                    number,
-                    events,
-                );
+                let (status, reason) = if self
+                    .live_mut(&key)
+                    .is_some_and(|live| live.has_both_hellos())
+                {
+                    (Status::Complete, None)
+                } else {
+                    (Status::Gap, Some(REASON_REASSEMBLY_GAP.to_owned()))
+                };
+                self.retire(&key, status, reason, number, events);
             }
         }
         for (index, record) in tcp_events.iter().enumerate() {
@@ -300,6 +329,9 @@ impl Collector {
                 let Some(live) = self.live_mut(&key) else {
                     continue;
                 };
+                if live.has_pending_encrypted() {
+                    continue;
+                }
                 let status = live.close_status();
                 let Some(status) = status else {
                     self.discard(&key);
@@ -312,17 +344,16 @@ impl Collector {
         for record in tcp_events {
             if let TcpEvent::Evicted { flow, .. } = &record.event {
                 let key = CanonicalFlow::from_flow(flow);
-                if self.live_mut(&key).is_none() {
+                let Some(live) = self.live_mut(&key) else {
                     self.discard_closed(&key);
                     continue;
-                }
-                self.retire(
-                    &key,
-                    Status::Gap,
-                    Some(REASON_FLOW_EVICTED.to_owned()),
-                    number,
-                    events,
-                );
+                };
+                let (status, reason) = if live.has_both_hellos() {
+                    (Status::Complete, None)
+                } else {
+                    (Status::Gap, Some(REASON_FLOW_EVICTED.to_owned()))
+                };
+                self.retire(&key, status, reason, number, events);
                 self.discard_closed(&key);
             }
         }
@@ -366,24 +397,31 @@ impl Collector {
                 && self.evict_oldest(Some(key), REASON_AGGREGATE_LIMIT, events)
             {}
             if self.buffered_bytes.saturating_add(charge) > self.limits.max_buffered_bytes {
-                if self.retire(
-                    key,
-                    Status::Gap,
-                    Some(REASON_AGGREGATE_LIMIT.to_owned()),
-                    record.number,
-                    events,
-                ) {
+                let complete = self
+                    .live_mut(key)
+                    .is_some_and(|live| live.has_both_hellos());
+                let (status, reason) = if complete {
+                    (Status::Complete, None)
+                } else {
+                    (Status::Gap, Some(REASON_AGGREGATE_LIMIT.to_owned()))
+                };
+                if self.retire(key, status, reason, record.number, events) && !complete {
                     self.summary.evicted_sessions = self.summary.evicted_sessions.saturating_add(1);
                 }
                 return;
             }
 
             let mut limit_hits = 0;
-            let Some(live) = self.live_mut(key) else {
+            let keylog = &self.keylog;
+            let Some(Entry {
+                state: Tracked::Live(live),
+                ..
+            }) = self.entries.get_mut(key)
+            else {
                 return;
             };
             let before = live.buffered();
-            let verdict = live.feed(direction, payload, ceiling, &mut limit_hits);
+            let verdict = live.feed(direction, payload, ceiling, &mut limit_hits, keylog);
             let after = live.buffered();
             self.buffered_bytes = self
                 .buffered_bytes
@@ -393,6 +431,58 @@ impl Collector {
                 self.summary.buffer_limit_hits.saturating_add(limit_hits);
             if let Verdict::Finished { status, reason } = verdict {
                 self.retire(key, status, reason, record.number, events);
+            } else if self.buffered_bytes > self.limits.max_buffered_bytes {
+                while self.buffered_bytes > self.limits.max_buffered_bytes
+                    && self.evict_oldest(Some(key), REASON_AGGREGATE_LIMIT, events)
+                {
+                }
+                if self.buffered_bytes > self.limits.max_buffered_bytes {
+                    let complete = self
+                        .live_mut(key)
+                        .is_some_and(|live| live.has_both_hellos());
+                    let (status, reason) = if complete {
+                        (Status::Complete, None)
+                    } else {
+                        (Status::Gap, Some(REASON_AGGREGATE_LIMIT.to_owned()))
+                    };
+                    if self.retire(key, status, reason, record.number, events) && !complete {
+                        self.summary.evicted_sessions =
+                            self.summary.evicted_sessions.saturating_add(1);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn retry_crypto_activation(&mut self, number: u64, events: &mut Vec<SessionEvent>) {
+        let revision = self.keylog.revision();
+        if revision == self.keylog_revision {
+            return;
+        }
+        self.keylog_revision = revision;
+        let keys: Vec<_> = self.order.values().cloned().collect();
+        for key in keys {
+            let mut limit_hits = 0;
+            let keylog = &self.keylog;
+            let Some(Entry {
+                state: Tracked::Live(live),
+                ..
+            }) = self.entries.get_mut(&key)
+            else {
+                continue;
+            };
+            let before = live.buffered();
+            let verdict = live.retry_activate_crypto(keylog, MAX_DIRECTION_BUFFER, &mut limit_hits);
+            let after = live.buffered();
+            self.buffered_bytes = self
+                .buffered_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
+            self.summary.buffer_limit_hits =
+                self.summary.buffer_limit_hits.saturating_add(limit_hits);
+            if let Verdict::Finished { status, reason } = verdict {
+                self.retire(&key, status, reason, number, events);
             }
         }
     }
@@ -468,9 +558,14 @@ impl Collector {
         if let Tracked::Live(live) = entry.state {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(live.buffered());
             if live.is_session() {
-                self.summary.evicted_sessions = self.summary.evicted_sessions.saturating_add(1);
                 let number = live.last_frame();
-                self.emit(*live, Status::Gap, Some(reason.to_owned()), number, events);
+                let (status, emit_reason) = if live.has_both_hellos() {
+                    (Status::Complete, None)
+                } else {
+                    self.summary.evicted_sessions = self.summary.evicted_sessions.saturating_add(1);
+                    (Status::Gap, Some(reason.to_owned()))
+                };
+                self.emit(*live, status, emit_reason, number, events);
             }
         }
         true

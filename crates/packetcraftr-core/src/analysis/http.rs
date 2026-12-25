@@ -209,7 +209,11 @@ impl Collector {
         Ok(Self {
             limits,
             max_body_bytes,
-            tcp: TcpStreamFilter::new(ports, limits),
+            tcp: TcpStreamFilter::with_decrypted_tls(
+                ports,
+                limits,
+                application::DecryptedTlsPolicy::Http1,
+            ),
             directions: BTreeMap::new(),
             requests: BTreeMap::new(),
             upgraded: BTreeSet::new(),

@@ -102,6 +102,11 @@ pub struct Options<'a> {
     pub tcp_events: bool,
     /// Deterministic policy applied when IP fragments carry conflicting bytes.
     pub ip_overlap: OverlapPolicy,
+    /// Optional TLS keylog secrets used when `decrypt_tls` is enabled.
+    pub keylog: Option<crate::analysis::keylog::KeyLog>,
+    /// Decrypts TLS 1.2/1.3 TCP application data when matching secrets are
+    /// provided via `keylog` or embedded PCAPNG Decryption Secrets Blocks.
+    pub decrypt_tls: bool,
     pub limits: Limits,
 }
 

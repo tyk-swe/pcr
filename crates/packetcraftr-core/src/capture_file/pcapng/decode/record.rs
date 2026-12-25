@@ -17,8 +17,9 @@ use crate::capture_file::{
     limits::ReaderLimits,
     record::{CaptureRecord, MetadataBlockKind, PacketBlockKind, RecordKind},
     wire::{
-        PCAPNG_CUSTOM_BLOCK, PCAPNG_CUSTOM_BLOCK_NO_COPY, PCAPNG_INTERFACE_DESCRIPTION_BLOCK,
-        PCAPNG_INTERFACE_STATISTICS_BLOCK, PCAPNG_NAME_RESOLUTION_BLOCK, decode_u32,
+        PCAPNG_CUSTOM_BLOCK, PCAPNG_CUSTOM_BLOCK_NO_COPY, PCAPNG_DECRYPTION_SECRETS_BLOCK,
+        PCAPNG_INTERFACE_DESCRIPTION_BLOCK, PCAPNG_INTERFACE_STATISTICS_BLOCK,
+        PCAPNG_NAME_RESOLUTION_BLOCK, align_to_usize, decode_u32,
     },
 };
 
@@ -43,7 +44,14 @@ pub(super) fn decode(
                 limits,
                 read,
             ),
-            None => decode_metadata(block_type, &block.body, block.raw, state, all_interfaces),
+            None => decode_metadata(
+                block_type,
+                &block.body,
+                block.raw,
+                state,
+                all_interfaces,
+                limits,
+            ),
         },
     }
 }
@@ -127,6 +135,7 @@ fn decode_metadata(
     raw: Bytes,
     state: &PcapNgState,
     all_interfaces: &[Interface],
+    limits: &ReaderLimits,
 ) -> Result<CaptureRecord, Error> {
     let section = state.section_index;
     let kind = match block_type {
@@ -149,6 +158,43 @@ fn decode_metadata(
             MetadataBlockKind::InterfaceStatistics {
                 section,
                 interface_id,
+            }
+        }
+        PCAPNG_DECRYPTION_SECRETS_BLOCK => {
+            if body.len() < 8 {
+                return Err(Error::InvalidData {
+                    format: Format::PcapNg,
+                    reason: "decryption secrets block is shorter than eight bytes",
+                });
+            }
+            let secrets_type = decode_u32(state.endianness, &body[..4])?;
+            let secrets_length = decode_u32(state.endianness, &body[4..8])?;
+            let padded_length = align_to_usize(secrets_length as usize)?;
+            let options_offset = 8_usize
+                .checked_add(padded_length)
+                .ok_or(Error::InvalidData {
+                    format: Format::PcapNg,
+                    reason: "decryption secrets length overflow",
+                })?;
+            if options_offset > body.len() {
+                return Err(Error::InvalidData {
+                    format: Format::PcapNg,
+                    reason: "decryption secrets length exceeds block body",
+                });
+            }
+            if options_offset < body.len() {
+                crate::capture_file::pcapng::visit_options(
+                    &body[options_offset..],
+                    state.endianness,
+                    "decryption secrets options",
+                    limits.max_options_per_block,
+                    |_, _| Ok(()),
+                )?;
+            }
+            MetadataBlockKind::DecryptionSecrets {
+                section,
+                secrets_type,
+                secrets_length,
             }
         }
         PCAPNG_CUSTOM_BLOCK | PCAPNG_CUSTOM_BLOCK_NO_COPY => MetadataBlockKind::Custom {

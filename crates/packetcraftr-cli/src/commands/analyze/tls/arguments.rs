@@ -92,6 +92,9 @@ pub(crate) struct Args {
     /// Keep sessions with this status; repeatable, matching any listed status.
     #[arg(long = "status", value_enum, value_name = "STATUS", action = ArgAction::Append)]
     pub(crate) statuses: Vec<Status>,
+    /// NSS TLS key log for decrypting post-ServerHello extensions and alerts.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) keylog: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) decode: DecodeArgs,
     /// Maximum handshake bytes buffered across every tracked conversation.

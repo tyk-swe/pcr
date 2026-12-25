@@ -169,7 +169,11 @@ impl Collector {
                 budget: Budget::new(application),
                 body_sink: None,
             },
-            tcp: TcpStreamFilter::new(ports, application),
+            tcp: TcpStreamFilter::with_decrypted_tls(
+                ports,
+                application,
+                application::DecryptedTlsPolicy::Http2,
+            ),
             connections: BTreeMap::new(),
             flows: FlowRegistry::default(),
             failed: false,

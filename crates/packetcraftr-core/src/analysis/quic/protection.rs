@@ -1,7 +1,7 @@
 use super::crypto::{Keys, Opened, Suite};
-use super::keylog::Label;
 use super::state::State;
 use super::{Direction, KeyLog};
+use crate::analysis::keylog::Label;
 use crate::protocol::application::quic::{Error, Packet, PacketKind};
 
 impl State {

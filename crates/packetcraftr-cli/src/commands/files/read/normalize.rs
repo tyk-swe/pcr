@@ -10,9 +10,12 @@ use packetcraftr_core::frame::Frame;
 use crate::command_options::OfflineCaptureLimits;
 use crate::errors::CliError;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_selected(
     reader: &mut Reader<impl Read>,
     limits: OfflineCaptureLimits,
+    preserve_decryption_secrets: bool,
+    injected_secrets: Option<&[u8]>,
     format: capture::Format,
     destination: impl Write,
     keep: impl FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
@@ -21,8 +24,19 @@ pub(super) fn run_selected(
         max_size: limits.reader_bounds().max_frame_bytes,
         max_interfaces: limits.reader_bounds().max_interfaces,
         stream_limits: limits.stream_limits(),
+        preserve_decryption_secrets,
     };
-    let (_, report) = capture::normalize(reader, destination, format, options, keep)
-        .map_err(CliError::classified)?;
+    let inject =
+        injected_secrets.map(|payload| (capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, payload));
+    let (_, report) = capture::normalize_with_secrets(
+        reader,
+        destination,
+        format,
+        options,
+        inject,
+        |_, _| Ok(()),
+        keep,
+    )
+    .map_err(CliError::classified)?;
     Ok(report)
 }

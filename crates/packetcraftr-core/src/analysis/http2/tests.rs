@@ -2347,6 +2347,9 @@ fn trailing_eviction_avoids_transport_fault() {
             stream: 0,
             generation: 0,
             direction_generation: 0,
+            decrypted_tls: false,
+            tls_alpn: None,
+            delivery_frame: None,
             event: crate::analysis::reassembly::tcp::Event::Evicted {
                 flow: flow(),
                 pending_bytes: 3,

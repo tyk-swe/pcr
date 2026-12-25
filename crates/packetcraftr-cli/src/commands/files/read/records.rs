@@ -1,7 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use packetcraftr_core as core;
@@ -33,6 +33,71 @@ enum FrameSelection {
     Keep(Option<core::decode::DecodedPacket>),
 }
 
+struct SecretBuffer {
+    staged: Option<crate::staged_output::StagedFile>,
+    extracted: Vec<u8>,
+    max_bytes: usize,
+    overflow: bool,
+}
+
+impl SecretBuffer {
+    fn stage(
+        invocation: &crate::invocation::Invocation,
+        path: Option<&std::path::Path>,
+    ) -> Result<Self, CliError> {
+        let staged = path
+            .map(|output_path| crate::staged_output::StagedFile::stage(invocation, output_path))
+            .transpose()?;
+        Ok(Self {
+            staged,
+            extracted: Vec::new(),
+            max_bytes: packetcraftr_core::analysis::keylog::DEFAULT_KEYLOG_LIMIT_BYTES,
+            overflow: false,
+        })
+    }
+
+    fn observe(&mut self, secrets_type: u32, payload: &[u8]) {
+        if self.staged.is_none()
+            || secrets_type != capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG
+            || payload.is_empty()
+        {
+            return;
+        }
+        let needs_newline = !self.extracted.is_empty() && !self.extracted.ends_with(b"\n");
+        let extra = payload.len().saturating_add(usize::from(needs_newline));
+        if self.extracted.len().saturating_add(extra) > self.max_bytes {
+            self.overflow = true;
+        } else {
+            if needs_newline {
+                self.extracted.push(b'\n');
+            }
+            self.extracted.extend_from_slice(payload);
+        }
+    }
+
+    fn finish(mut self) -> Result<(), CliError> {
+        if self.overflow {
+            return Err(CliError::new(
+                packetcraftr_core::error::Kind::Policy,
+                format!(
+                    "extracted TLS key log secrets exceeded {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        if let Some(mut staged) = self.staged.take() {
+            staged
+                .as_file_mut()
+                .write_all(&self.extracted)
+                .map_err(|error| CliError::caused(packetcraftr_core::error::Kind::Io, &error))?;
+            staged.sync()?;
+            staged.persist()?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     invocation: &crate::invocation::Invocation,
     reader: &mut Reader<impl Read>,
@@ -41,7 +106,9 @@ pub(super) fn run(
     format: Format,
     stream: &StreamEncoder,
     mut tree: Option<&mut FieldTree>,
+    extract_secrets: Option<&std::path::Path>,
 ) -> Result<(), CliError> {
+    let mut secrets = SecretBuffer::stage(invocation, extract_secrets)?;
     let frame_decoding = match selection.decoding {
         Some(Decoding::Stream {
             filter,
@@ -59,6 +126,7 @@ pub(super) fn run(
                     publish_layers: *publish_layers,
                 },
                 tree,
+                secrets,
             );
         }
         Some(Decoding::Frames {
@@ -69,7 +137,13 @@ pub(super) fn run(
     };
     let mut budget = capture::Budget::new(limits.stream_limits()).map_err(CliError::classified)?;
     let mut frames_matched = 0;
-    while let Some(frame) = reader.next_frame().map_err(CliError::classified)? {
+    while let Some(frame) = reader
+        .next_frame_observing_secrets(|secrets_type, payload| {
+            secrets.observe(secrets_type, payload);
+            Ok(())
+        })
+        .map_err(CliError::classified)?
+    {
         let source_frame = account_frame(invocation, &mut budget, &frame)?;
         if !selection.keeps(source_frame, &frame) {
             continue;
@@ -82,6 +156,7 @@ pub(super) fn run(
         render_record(invocation, selected, format, stream, tree.as_deref_mut())?;
         frames_matched = increment_counter(frames_matched, "read matched-frame count")?;
     }
+    secrets.finish()?;
     if format == Format::Text && frames_matched == 0 {
         super::emit_empty_notice(budget.frames())?;
     }
@@ -103,6 +178,7 @@ fn run_stream(
     selection: Selection<'_>,
     decoding: StreamDecoding<'_>,
     mut tree: Option<&mut FieldTree>,
+    mut secrets: SecretBuffer,
 ) -> Result<(), CliError> {
     let format = invocation.format;
     let stream = &invocation.output;
@@ -113,6 +189,9 @@ fn run_stream(
         Arc::clone(decoding.registry),
         &options,
         |record| {
+            for payload in record.tls_secrets {
+                secrets.observe(capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, payload);
+            }
             if !selection.frames.keeps(record.number) {
                 return Ok(());
             }
@@ -136,6 +215,10 @@ fn run_stream(
         },
     )
     .map_err(CliError::classified)?;
+    for payload in &summary.trailing_tls_secrets {
+        secrets.observe(capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, payload);
+    }
+    secrets.finish()?;
     if format == Format::Text && frames_matched == 0 {
         super::emit_empty_notice(summary.frames_read)?;
     }

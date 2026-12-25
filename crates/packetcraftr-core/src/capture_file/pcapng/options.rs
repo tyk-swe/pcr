@@ -32,7 +32,7 @@ pub(super) fn parse_options(
     Ok(parsed)
 }
 
-pub(super) fn visit_options<'a>(
+pub(in crate::capture_file) fn visit_options<'a>(
     options: &'a [u8],
     endianness: Endianness,
     context: &'static str,

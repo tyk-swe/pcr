@@ -109,9 +109,17 @@ pub(super) fn run(
         })
         .transpose()?;
     let mut reader = prepared.open(invocation, &arguments.path)?;
+    let keylog =
+        crate::commands::offline_analysis::load_keylog(invocation, arguments.keylog.as_deref())?;
 
     // Indices stay capture-global, so the index stats reports is the index extracted here.
-    let session = prepared.session(invocation, Collector::new(selector), Some(selector));
+    let session = prepared.session_with_tls(
+        invocation,
+        Collector::new(selector),
+        Some(selector),
+        keylog,
+        true,
+    );
     let direction = arguments.direction;
     let mut state = State::new(prepared.capture_limits.retention_ceiling());
     let mut sink = |chunk: Chunk| -> Result<(), packetcraftr_core::error::BoundaryError> {

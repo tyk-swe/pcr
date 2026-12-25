@@ -19,6 +19,7 @@ pub mod http2;
 pub mod http3;
 mod http_headers;
 pub mod inventory;
+pub mod keylog;
 pub mod messages;
 mod pipeline;
 pub mod provenance;
@@ -30,6 +31,7 @@ mod session;
 pub mod stats;
 mod stream;
 pub mod tls;
+mod tls_decrypt;
 
 pub use error::{Constraint, Error};
 pub use pipeline::{

@@ -259,10 +259,39 @@ pub(crate) enum Event {
         generation: u64,
     },
 }
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const MAX_SNIFF_EVENTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecryptedTlsPolicy {
+    Ignore,
+    Http1,
+    Http2,
+}
+
+#[derive(Clone, Debug)]
+enum DecryptedDecision {
+    Admitted,
+    Rejected,
+    Undecided {
+        prefix: Vec<u8>,
+        buffered: Vec<TcpEventRecord>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct DecryptedStreamState {
+    generation: u64,
+    decision: DecryptedDecision,
+    closed_flow: Option<ScopedFlowKey>,
+}
+
 pub(crate) struct TcpStreamFilter {
     ports: Vec<u16>,
     limits: Limits,
+    decrypted_tls: DecryptedTlsPolicy,
     streams: HashSet<u64>,
+    decrypted_streams: HashMap<u64, DecryptedStreamState>,
     scopes: BTreeMap<u32, Definition>,
     span_counts: HashMap<ScopedFlowKey, usize>,
     source_span_count: usize,
@@ -270,10 +299,20 @@ pub(crate) struct TcpStreamFilter {
 
 impl TcpStreamFilter {
     pub(crate) fn new(ports: Vec<u16>, limits: Limits) -> Self {
+        Self::with_decrypted_tls(ports, limits, DecryptedTlsPolicy::Ignore)
+    }
+
+    pub(crate) fn with_decrypted_tls(
+        ports: Vec<u16>,
+        limits: Limits,
+        decrypted_tls: DecryptedTlsPolicy,
+    ) -> Self {
         Self {
             ports,
             limits,
+            decrypted_tls,
             streams: HashSet::new(),
+            decrypted_streams: HashMap::new(),
             scopes: BTreeMap::new(),
             span_counts: HashMap::new(),
             source_span_count: 0,
@@ -282,6 +321,11 @@ impl TcpStreamFilter {
 
     pub(crate) fn scopes(&self) -> impl Iterator<Item = &Definition> {
         self.scopes.values()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrypted_stream_entries(&self) -> usize {
+        self.decrypted_streams.len()
     }
 
     pub(crate) fn observe(&mut self, record: &FrameRecord<'_>) -> Result<Vec<Event>, Error> {
@@ -297,10 +341,34 @@ impl TcpStreamFilter {
             }
         }
         let output = self.project_many(record.tcp_events, record.number)?;
+        for event in record.tcp_events {
+            if event.decrypted_tls && self.is_decrypted_admitted(event.stream, event.generation) {
+                let flow = match &event.event {
+                    TcpEvent::Data { flow, .. }
+                    | TcpEvent::Retransmission { flow, .. }
+                    | TcpEvent::Gap { flow, .. }
+                    | TcpEvent::Closed { flow, .. }
+                    | TcpEvent::Evicted { flow, .. } => flow,
+                };
+                if let Some(scope) = record.scope_definition(flow.scope) {
+                    self.scopes
+                        .entry(scope.id.get())
+                        .or_insert_with(|| scope.clone());
+                }
+            }
+        }
         if let Some(view) = record.tcp
             && let Some(conversation) = view.conversation
-            && self.matches(conversation.flow)
+            && (self.matches(conversation.flow)
+                || view.generation.is_some_and(|generation| {
+                    self.is_decrypted_admitted(conversation.index, generation)
+                }))
         {
+            if let Some(scope) = record.scope_definition(conversation.flow.scope) {
+                self.scopes
+                    .entry(scope.id.get())
+                    .or_insert_with(|| scope.clone());
+            }
             self.track_source_spans(conversation.flow, view.pending_source_spans)?;
         }
         Ok(output)
@@ -332,16 +400,34 @@ impl TcpStreamFilter {
         number: u64,
         output: &mut Vec<Event>,
     ) -> Result<(), Error> {
-        let flow = match &record.event {
-            TcpEvent::Data { flow, .. }
-            | TcpEvent::Retransmission { flow, .. }
-            | TcpEvent::Gap { flow, .. }
-            | TcpEvent::Closed { flow, .. }
-            | TcpEvent::Evicted { flow, .. } => flow,
-        };
+        let flow = event_flow(&record.event);
+        let is_terminal = matches!(
+            record.event,
+            TcpEvent::Closed { .. } | TcpEvent::Evicted { .. }
+        );
+        if record.decrypted_tls {
+            let events_to_emit = self.resolve_decrypted(record.stream, record.generation, record);
+            if is_terminal {
+                self.retire_decrypted_direction(record.stream, record.generation, flow);
+            }
+            for item in events_to_emit {
+                self.emit_projected(&item, number, output)?;
+            }
+            return Ok(());
+        }
         if !self.matches(flow) {
             return Ok(());
         }
+        self.emit_projected(record, number, output)
+    }
+
+    fn emit_projected(
+        &mut self,
+        record: &TcpEventRecord,
+        number: u64,
+        output: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        let flow = event_flow(&record.event);
         if matches!(
             record.event,
             TcpEvent::Closed { .. } | TcpEvent::Evicted { .. }
@@ -394,6 +480,179 @@ impl TcpStreamFilter {
         Ok(())
     }
 
+    fn is_decrypted_admitted(&self, stream: u64, generation: u64) -> bool {
+        self.decrypted_streams.get(&stream).is_some_and(|state| {
+            state.generation == generation && matches!(state.decision, DecryptedDecision::Admitted)
+        })
+    }
+
+    fn retire_decrypted_direction(&mut self, stream: u64, generation: u64, flow: &ScopedFlowKey) {
+        let remove = match self.decrypted_streams.get_mut(&stream) {
+            Some(state) if state.generation == generation => match &state.closed_flow {
+                None => {
+                    state.closed_flow = Some(flow.clone());
+                    false
+                }
+                Some(first) => first != flow,
+            },
+            _ => false,
+        };
+        if remove {
+            self.decrypted_streams.remove(&stream);
+        }
+    }
+
+    fn resolve_decrypted(
+        &mut self,
+        stream: u64,
+        generation: u64,
+        record: &TcpEventRecord,
+    ) -> Vec<TcpEventRecord> {
+        if self.decrypted_tls == DecryptedTlsPolicy::Ignore {
+            return Vec::new();
+        }
+        let alpn_decision = match (self.decrypted_tls, record.tls_alpn.as_deref()) {
+            (DecryptedTlsPolicy::Http1, Some(b"http/1.1" | b"http/1.0"))
+            | (DecryptedTlsPolicy::Http2, Some(b"h2")) => Some(true),
+            (DecryptedTlsPolicy::Http1 | DecryptedTlsPolicy::Http2, Some(_)) => Some(false),
+            (_, None) | (DecryptedTlsPolicy::Ignore, _) => None,
+        };
+        if let Some(false) = alpn_decision {
+            if self
+                .decrypted_streams
+                .get(&stream)
+                .is_some_and(|state| state.generation == generation)
+            {
+                self.decrypted_streams.remove(&stream);
+            }
+            return Vec::new();
+        }
+        if let Some(true) = alpn_decision {
+            let mut flushed = self.take_undecided_buffer(stream, generation);
+            self.set_decrypted_decision(stream, generation, DecryptedDecision::Admitted);
+            flushed.push(record.clone());
+            return flushed;
+        }
+        if let Some(state) = self.decrypted_streams.get(&stream)
+            && state.generation == generation
+        {
+            match state.decision {
+                DecryptedDecision::Admitted => return vec![record.clone()],
+                DecryptedDecision::Rejected => return Vec::new(),
+                DecryptedDecision::Undecided { .. } => {}
+            }
+        }
+        // ALPN is unknown (e.g. app-only keylog or TLS 1.3 0-RTT before EncryptedExtensions):
+        // accumulate up to HTTP2_PREFACE bytes before routing to HTTP/1 or HTTP/2.
+        let (mut prefix, mut buffered) = self.take_undecided_state(stream, generation);
+        match &record.event {
+            TcpEvent::Data { bytes, .. } => {
+                let needed = HTTP2_PREFACE.len().saturating_sub(prefix.len());
+                let take = needed.min(bytes.len());
+                prefix.extend_from_slice(&bytes[..take]);
+                if prefix == HTTP2_PREFACE {
+                    return self.finalize_sniffed(stream, generation, true, buffered, record);
+                }
+                if !HTTP2_PREFACE.starts_with(&prefix) {
+                    return self.finalize_sniffed(stream, generation, false, buffered, record);
+                }
+                if buffered.len() >= MAX_SNIFF_EVENTS {
+                    return self.finalize_sniffed(stream, generation, false, buffered, record);
+                }
+                buffered.push(record.clone());
+                self.set_decrypted_decision(
+                    stream,
+                    generation,
+                    DecryptedDecision::Undecided { prefix, buffered },
+                );
+                Vec::new()
+            }
+            TcpEvent::Closed { .. } | TcpEvent::Evicted { .. } => {
+                if prefix.is_empty() {
+                    return Vec::new();
+                }
+                self.finalize_sniffed(stream, generation, false, buffered, record)
+            }
+            TcpEvent::Retransmission { .. } | TcpEvent::Gap { .. } => {
+                if buffered.len() < MAX_SNIFF_EVENTS {
+                    buffered.push(record.clone());
+                }
+                self.set_decrypted_decision(
+                    stream,
+                    generation,
+                    DecryptedDecision::Undecided { prefix, buffered },
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn finalize_sniffed(
+        &mut self,
+        stream: u64,
+        generation: u64,
+        is_http2: bool,
+        mut buffered: Vec<TcpEventRecord>,
+        record: &TcpEventRecord,
+    ) -> Vec<TcpEventRecord> {
+        let admitted = match self.decrypted_tls {
+            DecryptedTlsPolicy::Http1 => !is_http2,
+            DecryptedTlsPolicy::Http2 => is_http2,
+            DecryptedTlsPolicy::Ignore => false,
+        };
+        if admitted {
+            self.set_decrypted_decision(stream, generation, DecryptedDecision::Admitted);
+            buffered.push(record.clone());
+            buffered
+        } else {
+            self.set_decrypted_decision(stream, generation, DecryptedDecision::Rejected);
+            Vec::new()
+        }
+    }
+
+    fn take_undecided_buffer(&mut self, stream: u64, generation: u64) -> Vec<TcpEventRecord> {
+        self.take_undecided_state(stream, generation).1
+    }
+
+    fn take_undecided_state(
+        &mut self,
+        stream: u64,
+        generation: u64,
+    ) -> (Vec<u8>, Vec<TcpEventRecord>) {
+        if let Some(state) = self.decrypted_streams.get_mut(&stream)
+            && state.generation == generation
+            && let DecryptedDecision::Undecided { prefix, buffered } = &mut state.decision
+        {
+            return (std::mem::take(prefix), std::mem::take(buffered));
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    fn set_decrypted_decision(
+        &mut self,
+        stream: u64,
+        generation: u64,
+        decision: DecryptedDecision,
+    ) {
+        if let Some(state) = self.decrypted_streams.get_mut(&stream)
+            && state.generation == generation
+        {
+            state.decision = decision;
+            return;
+        }
+        let is_admitted = matches!(decision, DecryptedDecision::Admitted);
+        if is_admitted || self.decrypted_streams.len() < self.limits.max_streams {
+            self.decrypted_streams.insert(
+                stream,
+                DecryptedStreamState {
+                    generation,
+                    decision,
+                    closed_flow: None,
+                },
+            );
+        }
+    }
+
     fn matches(&self, flow: &ScopedFlowKey) -> bool {
         self.ports.contains(&flow.flow.source_port)
             || self.ports.contains(&flow.flow.destination_port)
@@ -421,5 +680,15 @@ impl TcpStreamFilter {
             self.streams.insert(stream);
         }
         Ok(())
+    }
+}
+
+fn event_flow(event: &TcpEvent) -> &ScopedFlowKey {
+    match event {
+        TcpEvent::Data { flow, .. }
+        | TcpEvent::Retransmission { flow, .. }
+        | TcpEvent::Gap { flow, .. }
+        | TcpEvent::Closed { flow, .. }
+        | TcpEvent::Evicted { flow, .. } => flow,
     }
 }

@@ -1,6 +1,5 @@
 mod crypto;
 mod handshake;
-mod keylog;
 mod model;
 mod protection;
 mod ranges;
@@ -8,12 +7,13 @@ mod reset;
 mod state;
 mod transport;
 
+use crate::analysis::keylog::Label;
+pub use crate::analysis::keylog::{Import, KeyLog};
 use crate::analysis::{FlowKey, FrameRecord, ScopedFlowKey, adapter, scope, session};
 use crate::error::BoundaryError;
 pub use crate::protocol::application::quic::Error;
 use crate::protocol::application::quic::{Packet, PacketKind, Version, parse_packet};
 use bytes::Bytes;
-pub use keylog::{Import, KeyLog};
 pub use model::{
     Connection, Diagnostic, Direction, EarlyData, Event, Limits, Metrics, Range, Stream, Summary,
     TransportParameter,
@@ -133,7 +133,7 @@ impl Collector {
         let keylog_limit = (limits.max_buffered_bytes / 4).min(16 * 1024 * 1024);
         Ok(Self {
             limits,
-            keylog: KeyLog::with_limit(keylog_limit),
+            keylog: KeyLog::with_limit_tls13_only(keylog_limit),
             refreshed_revision: 0,
             states: BTreeMap::new(),
             cids: BTreeMap::new(),
@@ -159,6 +159,9 @@ impl Collector {
         result
     }
     pub fn observe(&mut self, record: &FrameRecord<'_>) -> Result<Vec<Event>, Error> {
+        for secrets in record.tls_secrets {
+            self.append_keylog(secrets, true);
+        }
         if record.decoded.frame.is_truncated() {
             self.mark_capture_incomplete();
         }
@@ -455,7 +458,7 @@ impl Collector {
                     && item.keylog_revision != self.keylog.revision()
                     && state
                         .random
-                        .and_then(|r| self.keylog.get(&r, keylog::Label::Early))
+                        .and_then(|r| self.keylog.get(&r, Label::Early))
                         .is_some();
                 if epoch == item.attempted_epoch && !early_secret_changed {
                     item.keylog_revision = self.keylog.revision();

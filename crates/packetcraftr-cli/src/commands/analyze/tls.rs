@@ -98,7 +98,15 @@ pub(super) fn run(
         max_sessions: arguments.max_tls_sessions,
         max_buffered_bytes: arguments.max_tls_buffer_bytes,
     };
-    let collector = Collector::new(tls_limits).map_err(CliError::classified)?;
+    let mut collector = Collector::new(tls_limits).map_err(CliError::classified)?;
+    if let Some(keylog_path) = arguments.keylog.as_deref() {
+        let bytes = crate::commands::offline_analysis::read_keylog_bytes(
+            invocation,
+            keylog_path,
+            64 * 1024 * 1024,
+        )?;
+        collector.append_keylog(&bytes, true);
+    }
 
     let prepared = prepare(
         arguments.limits,

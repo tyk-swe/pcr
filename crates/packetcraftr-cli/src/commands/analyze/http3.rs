@@ -32,9 +32,9 @@ pub(crate) struct Args {
     #[arg(
         long,
         value_name = "PATH",
-        help = "NSS TLS key log for the captured QUIC connections"
+        help = "NSS TLS key log for the captured QUIC connections (optional when embedded PCAPNG Decryption Secrets Blocks are present)"
     )]
-    keylog: PathBuf,
+    keylog: Option<PathBuf>,
     #[arg(
         long,
         value_name = "EXPR",
@@ -124,7 +124,7 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
         ..quic::Limits::default()
     };
     let mut collector = quic::Collector::new(quic_limits).map_err(CliError::classified)?;
-    keylog::Input::open(&invocation.control, Some(&args.keylog))?.poll(
+    keylog::Input::open(&invocation.control, args.keylog.as_deref())?.poll(
         &mut collector,
         invocation,
         true,
@@ -150,6 +150,9 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
         Ok(())
     })
     .map_err(CliError::classified)?;
+    for trailing in &run.trailing_tls_secrets {
+        collector.append_keylog(trailing, true);
+    }
     let transport = collector
         .finish(&deadline, |event| state.observe(event))
         .map_err(CliError::classified)?;

@@ -39,10 +39,15 @@ pub use merge::{
     MAX_MERGE_SOURCES, MAX_REORDER_FRAMES, MergeLimits, MergeOrder, MergeReport, MergeSource,
     MergedInterface, merge,
 };
-pub use normalize::{NormalizeOptions, NormalizeReport, normalize};
+pub use normalize::{NormalizeOptions, NormalizeReport, normalize, normalize_with_secrets};
 pub use reader::{Reader, TruncationNotice};
-pub use record::{CaptureRecord, MetadataBlockKind, PacketBlockKind, RecordKind, SourceTimestamp};
-pub use rewrite::{RewriteReport, SelectionReport, rewrite, select};
+pub use record::{
+    CaptureRecord, MetadataBlockKind, PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, PacketBlockKind, RecordKind,
+    SourceTimestamp,
+};
+pub use rewrite::{
+    RewriteReport, SelectionReport, rewrite, rewrite_with_secrets, select, select_with_secrets,
+};
 pub(crate) use rewrite::{write_copied_header, write_copied_record};
 pub use split::{MAX_SPLIT_FILES, SplitChunk, SplitOptions, SplitReport, split};
 pub use writer::Writer;

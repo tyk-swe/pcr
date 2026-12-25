@@ -17,10 +17,11 @@ use super::limits::{
     DEFAULT_MAX_TOTAL_INTERFACES, Limits, MetadataRun, ReaderLimits,
 };
 use super::pcapng::{
-    interface_description_base_length, next_interface_id, select_interface,
-    simple_packet_captured_length, validate_new_interface, write_enhanced_packet,
-    write_interface_description, write_mapped_interface, write_mapped_packet,
-    write_rewritten_section, write_section_header, write_simple_packet,
+    decryption_secrets_block_length, interface_description_base_length, next_interface_id,
+    select_interface, simple_packet_captured_length, validate_new_interface,
+    write_decryption_secrets_block, write_enhanced_packet, write_interface_description,
+    write_mapped_interface, write_mapped_packet, write_rewritten_section, write_section_header,
+    write_simple_packet,
 };
 use super::wire::{
     DEFAULT_TIMESTAMP_RESOLUTION, PCAP_RECORD_HEADER_LEN, PCAPNG_OPTION_END,
@@ -413,6 +414,26 @@ impl<W: Write> Writer<W> {
         check_block_size(raw.len(), self.max_size, "pcapng metadata block")?;
         let metadata = self.metadata.after(raw.len(), ReaderLimits::default())?;
         self.write_output(|inner| inner.write_all(raw).map_err(Error::from))?;
+        self.metadata = metadata;
+        Ok(())
+    }
+
+    /// Writes a PCAPNG Decryption Secrets Block (`0x0000_000A`) into the active section.
+    pub fn write_decryption_secrets(
+        &mut self,
+        secrets_type: u32,
+        secrets: &[u8],
+    ) -> Result<(), Error> {
+        self.ensure_output_available()?;
+        let _ = self.pcapng_section()?;
+        let block_length = decryption_secrets_block_length(secrets.len())?;
+        let block_size = block_length as usize;
+        check_block_size(block_size, self.max_size, "pcapng decryption secrets block")?;
+        let metadata = self.metadata.after(block_size, ReaderLimits::default())?;
+        let endianness = self.endianness();
+        self.write_output(|inner| {
+            write_decryption_secrets_block(inner, endianness, secrets_type, secrets, block_length)
+        })?;
         self.metadata = metadata;
         Ok(())
     }

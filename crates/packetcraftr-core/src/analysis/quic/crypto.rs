@@ -1,4 +1,4 @@
-use super::keylog::Secret;
+use crate::analysis::keylog::Secret;
 use crate::protocol::application::quic::{Error, Packet, Version};
 use ring::{aead, hkdf};
 use std::sync::Arc;

@@ -70,6 +70,15 @@ pub(crate) struct Args {
     /// Export a new PCAPNG or single-interface PCAP from physical frames, discarding source-only metadata.
     #[arg(long)]
     pub(crate) normalize: bool,
+    /// Preserve PCAPNG Decryption Secrets Blocks when writing normalized PCAPNG output.
+    #[arg(long, conflicts_with = "fields")]
+    pub(crate) preserve_secrets: bool,
+    /// Embed an NSS TLS key log file as a PCAPNG Decryption Secrets Block in PCAPNG output.
+    #[arg(long, value_name = "PATH", conflicts_with = "fields")]
+    pub(crate) inject_secrets: Option<PathBuf>,
+    /// Extract embedded PCAPNG TLS key log Decryption Secrets Blocks to a file.
+    #[arg(long, value_name = "PATH", conflicts_with = "fields")]
+    pub(crate) extract_secrets: Option<PathBuf>,
     /// Include each frame's dissected layer stack in the output.
     #[arg(long, conflicts_with = "no_dissect")]
     pub(crate) dissect: bool,

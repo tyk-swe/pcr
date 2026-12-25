@@ -133,6 +133,8 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
             application,
             selector,
             filter: args.filter.as_deref(),
+            keylog: None,
+            decrypt_tls: false,
         },
         collector,
         |output, event| match event {

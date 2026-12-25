@@ -431,18 +431,49 @@ impl<R: Read> Reader<R> {
     /// Floors PCAPNG timestamps to whole nanoseconds before converting to the platform's
     /// `SystemTime` precision.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, Error> {
-        self.next_frame_with(Subnanosecond::Floor)
+        self.next_frame_with(Subnanosecond::Floor, |_, _| Ok(()))
     }
 
     /// Rejects PCAPNG timestamps that fall between whole nanoseconds.
     pub fn next_exact_frame(&mut self) -> Result<Option<Frame>, Error> {
-        self.next_frame_with(Subnanosecond::Reject)
+        self.next_frame_with(Subnanosecond::Reject, |_, _| Ok(()))
     }
 
-    fn next_frame_with(&mut self, subnanosecond: Subnanosecond) -> Result<Option<Frame>, Error> {
+    /// Floors PCAPNG timestamps like [`Self::next_frame`], invoking `on_secret`
+    /// for each PCAPNG Decryption Secrets Block encountered before the frame or EOF.
+    pub fn next_frame_observing_secrets<F>(&mut self, on_secret: F) -> Result<Option<Frame>, Error>
+    where
+        F: FnMut(u32, &[u8]) -> Result<(), Error>,
+    {
+        self.next_frame_with(Subnanosecond::Floor, on_secret)
+    }
+
+    /// Rejects sub-nanosecond timestamps like [`Self::next_exact_frame`], invoking
+    /// `on_secret` for each PCAPNG Decryption Secrets Block encountered before the frame or EOF.
+    pub fn next_exact_frame_observing_secrets<F>(
+        &mut self,
+        on_secret: F,
+    ) -> Result<Option<Frame>, Error>
+    where
+        F: FnMut(u32, &[u8]) -> Result<(), Error>,
+    {
+        self.next_frame_with(Subnanosecond::Reject, on_secret)
+    }
+
+    fn next_frame_with<F>(
+        &mut self,
+        subnanosecond: Subnanosecond,
+        mut on_secret: F,
+    ) -> Result<Option<Frame>, Error>
+    where
+        F: FnMut(u32, &[u8]) -> Result<(), Error>,
+    {
         while let Some(record) =
             self.next_record_with(super::pcapng::PacketRead::Frame(subnanosecond))?
         {
+            if let Some((secrets_type, data)) = record.decryption_secrets() {
+                on_secret(secrets_type, data)?;
+            }
             if let Some(frame) = record.frame {
                 return Ok(Some(frame));
             }

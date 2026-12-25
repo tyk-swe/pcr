@@ -4,6 +4,7 @@
 //! The bounded read → dissect → IP reassemble → index → filter → TCP dispatch
 //! loop shared by the offline analysis commands.
 
+use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -43,7 +44,7 @@ use clock::CaptureClock;
 use dispatch::ReassemblyDispatch;
 use ip::IpDispatch;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Summary {
     pub incomplete_sources: Vec<crate::analysis::provenance::IncompleteSources>,
     pub source_outcomes_omitted: u64,
@@ -54,9 +55,33 @@ pub struct Summary {
     pub truncated_frames: u64,
     pub capture_truncation: Option<crate::capture_file::TruncationNotice>,
     pub trailing_tcp_events: Vec<TcpEventRecord>,
+    pub trailing_tls_secrets: Vec<bytes::Bytes>,
     pub ip_reassembly: IpReassemblyReport,
     pub interfaces: Vec<crate::capture_file::Interface>,
     pub scopes: Vec<crate::analysis::scope::Definition>,
+}
+
+impl fmt::Debug for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Summary")
+            .field("incomplete_sources", &self.incomplete_sources)
+            .field("source_outcomes_omitted", &self.source_outcomes_omitted)
+            .field("clock", &self.clock)
+            .field("frames_read", &self.frames_read)
+            .field("bytes_read", &self.bytes_read)
+            .field("frames_matched", &self.frames_matched)
+            .field("truncated_frames", &self.truncated_frames)
+            .field("capture_truncation", &self.capture_truncation)
+            .field("trailing_tcp_events", &self.trailing_tcp_events)
+            .field(
+                "trailing_tls_secrets",
+                &format_args!("[redacted; {} block(s)]", self.trailing_tls_secrets.len()),
+            )
+            .field("ip_reassembly", &self.ip_reassembly)
+            .field("interfaces", &self.interfaces)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl Summary {
@@ -122,7 +147,12 @@ where
         ip_sink,
         sink,
         require_timestamp,
-        Reader::next_frame,
+        |reader, on_secret| {
+            reader.next_frame_observing_secrets(|ty, payload| {
+                on_secret(ty, payload);
+                Ok(())
+            })
+        },
     )
 }
 
@@ -144,7 +174,12 @@ where
         |_| Ok(()),
         |record, _| sink(record),
         |timestamp, _| Ok(timestamp),
-        Reader::next_frame,
+        |reader, on_secret| {
+            reader.next_frame_observing_secrets(|ty, payload| {
+                on_secret(ty, payload);
+                Ok(())
+            })
+        },
     )
     .map(|(summary, _)| summary)
 }
@@ -158,7 +193,7 @@ pub(super) fn run_with_frames<R, F>(
     registry: Arc<Registry>,
     options: &Options<'_>,
     mut sink: F,
-    next_frame: impl FnMut(&mut Reader<R>) -> Result<Option<Frame>, crate::capture_file::Error>,
+    mut next_frame: impl FnMut(&mut Reader<R>) -> Result<Option<Frame>, crate::capture_file::Error>,
 ) -> Result<Summary, Error>
 where
     R: Read,
@@ -171,7 +206,7 @@ where
         |_| Ok(()),
         |record, _| sink(record),
         require_timestamp,
-        next_frame,
+        |reader, _| next_frame(reader),
     )
     .map(|(summary, _)| summary)
 }
@@ -183,7 +218,10 @@ fn run_with_timestamp<R, I, F, T>(
     mut ip_sink: I,
     mut sink: F,
     record_timestamp: impl Fn(Option<SystemTime>, u64) -> Result<T, Error>,
-    mut next_frame: impl FnMut(&mut Reader<R>) -> Result<Option<Frame>, crate::capture_file::Error>,
+    mut next_frame: impl FnMut(
+        &mut Reader<R>,
+        &mut dyn FnMut(u32, &[u8]),
+    ) -> Result<Option<Frame>, crate::capture_file::Error>,
 ) -> Result<(Summary, Arc<Deadline>), Error>
 where
     R: Read,
@@ -212,11 +250,24 @@ where
     loop {
         enforce_deadline(&deadline)?;
         let number = processor.input.frames().saturating_add(1);
-        let Some(frame) =
-            next_frame(scope.reader).map_err(|source| Error::Capture { number, source })?
+        let mut frame_secrets = Vec::new();
+        let Some(frame) = next_frame(scope.reader, &mut |secrets_type, payload| {
+            if secrets_type == crate::capture_file::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG
+                && !payload.is_empty()
+            {
+                frame_secrets.push(bytes::Bytes::copy_from_slice(payload));
+            }
+        })
+        .map_err(|source| Error::Capture { number, source })?
         else {
+            for secrets in frame_secrets {
+                processor.append_tls_secrets(secrets);
+            }
             break;
         };
+        for secrets in frame_secrets {
+            processor.append_tls_secrets(secrets);
+        }
         processor.push_with_timestamp(
             number,
             frame,
@@ -256,6 +307,10 @@ pub struct FramePipeline {
     reassembly_dispatch: ReassemblyDispatch,
     ip_dispatch: IpDispatch,
     provenance: Option<crate::analysis::provenance::Tracker>,
+    keylog: crate::analysis::keylog::KeyLog,
+    tls_decryptor: Option<crate::analysis::tls_decrypt::TcpTlsDecryptor>,
+    pending_tls_secrets: Vec<bytes::Bytes>,
+    tls_secrets_budget: usize,
     input: crate::capture_file::Budget,
     frames_matched: u64,
     truncated_frames: u64,
@@ -305,6 +360,13 @@ impl FramePipeline {
             })
             .transpose()?;
         let input = limits.capture_budget()?;
+        let keylog = options.keylog.clone().unwrap_or_default();
+        let tls_decryptor = (options.decrypt_tls && options.tcp_events).then(|| {
+            crate::analysis::tls_decrypt::TcpTlsDecryptor::with_budget(
+                limits.max_flows,
+                limits.tcp.max_aggregate_bytes,
+            )
+        });
         Ok(Self {
             options,
             filter,
@@ -318,10 +380,29 @@ impl FramePipeline {
             reassembly_dispatch,
             ip_dispatch,
             provenance,
+            keylog,
+            tls_decryptor,
+            pending_tls_secrets: Vec::new(),
+            tls_secrets_budget: crate::analysis::keylog::DEFAULT_KEYLOG_LIMIT_BYTES,
             input,
             frames_matched: 0,
             truncated_frames: 0,
         })
+    }
+
+    pub(crate) fn append_tls_secrets(&mut self, bytes: bytes::Bytes) {
+        const TLS_SECRET_ENTRY_OVERHEAD: usize = 64;
+        if bytes.is_empty() {
+            return;
+        }
+        if self.options.decrypt_tls {
+            self.keylog.append(&bytes, true);
+        }
+        let charge = bytes.len().saturating_add(TLS_SECRET_ENTRY_OVERHEAD);
+        if charge <= self.tls_secrets_budget {
+            self.tls_secrets_budget -= charge;
+            self.pending_tls_secrets.push(bytes);
+        }
     }
 
     /// Processes a frame at its one-based source position before filtering.
@@ -364,6 +445,10 @@ impl FramePipeline {
             reassembly_dispatch,
             ip_dispatch,
             provenance,
+            keylog,
+            tls_decryptor,
+            pending_tls_secrets,
+            tls_secrets_budget: _,
             input,
             frames_matched,
             truncated_frames,
@@ -495,6 +580,7 @@ impl FramePipeline {
             tcp: tcp_view,
             udp: udp_view,
             tcp_events: &[],
+            tls_secrets: &[],
             clock_regression,
         };
         if let Some(bounds) = options.time_bounds
@@ -520,7 +606,7 @@ impl FramePipeline {
         }
         *frames_matched = frames_matched.saturating_add(1);
 
-        let tcp_events = if let Some(timestamp) = timestamp {
+        let mut tcp_events = if let Some(timestamp) = timestamp {
             reassembly_dispatch.dispatch(
                 record.tcp.map(|view| view.header),
                 segment.as_ref(),
@@ -533,9 +619,14 @@ impl FramePipeline {
         } else {
             Vec::new()
         };
+        if let Some(decryptor) = tls_decryptor.as_mut() {
+            tcp_events = decryptor.transform(tcp_events, number, keylog)?;
+        }
+        let frame_tls_secrets = std::mem::take(pending_tls_secrets);
 
         enforce_deadline(deadline)?;
         record.tcp_events = &tcp_events;
+        record.tls_secrets = &frame_tls_secrets;
         if let (Some(view), Some(segment)) = (&mut record.tcp, segment.as_ref()) {
             view.generation = reassembly_dispatch.generation(&segment.flow);
             view.pending_source_spans = reassembly_dispatch.pending_source_spans(&segment.flow);
@@ -572,6 +663,11 @@ impl FramePipeline {
             .map(crate::analysis::provenance::Tracker::finish)
             .transpose()?
             .unwrap_or_default();
+        let mut trailing_tcp_events = self.reassembly_dispatch.flush();
+        if let Some(decryptor) = self.tls_decryptor.as_mut() {
+            trailing_tcp_events =
+                decryptor.flush(trailing_tcp_events, frames_read, &self.keylog)?;
+        }
         Ok(Summary {
             incomplete_sources,
             source_outcomes_omitted,
@@ -581,7 +677,8 @@ impl FramePipeline {
             truncated_frames: self.truncated_frames,
             capture_truncation: None,
             clock: self.clock.report().clone(),
-            trailing_tcp_events: self.reassembly_dispatch.flush(),
+            trailing_tcp_events,
+            trailing_tls_secrets: self.pending_tls_secrets,
             ip_reassembly: self.ip_dispatch.report().clone(),
             interfaces,
             scopes: self.scopes.definitions().to_vec(),

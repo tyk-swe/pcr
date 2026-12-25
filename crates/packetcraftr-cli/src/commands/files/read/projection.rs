@@ -35,7 +35,7 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         .transpose()?;
     let mut reader =
         crate::input::open_capture(&invocation.control, &invocation.output, &args.path, limits)?;
-    let batch = format == Format::Text && invocation.output.batches_records();
+    let batch = matches!(format, Format::Text | Format::Csv) && invocation.output.batches_records();
     let run = |invocation: &crate::invocation::Invocation| {
         let mut frames = 0u64;
         let mut bytes = 0u64;

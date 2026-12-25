@@ -10,6 +10,12 @@ use super::{
 };
 use crate::{field, registry::Registry};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellMeter {
+    Json,
+    Csv,
+}
+
 #[derive(Clone, Debug)]
 pub struct Projection {
     columns: Vec<String>,
@@ -123,8 +129,17 @@ impl Projection {
         context: &Context<'_>,
         max_bytes: usize,
     ) -> Result<Vec<Option<field::Value>>, Error> {
+        self.values_metered(context, max_bytes, CellMeter::Json)
+    }
+
+    pub fn values_metered(
+        &self,
+        context: &Context<'_>,
+        max_bytes: usize,
+        meter: CellMeter,
+    ) -> Result<Vec<Option<field::Value>>, Error> {
         let mut remaining = max_bytes;
-        self.values_with_budget(context, &mut remaining)
+        self.evaluate(&Evaluation::from(context), &mut remaining, meter)
     }
 
     pub(crate) fn values_with_budget(
@@ -132,13 +147,14 @@ impl Projection {
         context: &Context<'_>,
         remaining: &mut usize,
     ) -> Result<Vec<Option<field::Value>>, Error> {
-        self.evaluate(&Evaluation::from(context), remaining)
+        self.evaluate(&Evaluation::from(context), remaining, CellMeter::Json)
     }
 
     pub(super) fn evaluate(
         &self,
         context: &Evaluation<'_>,
         remaining: &mut usize,
+        meter: CellMeter,
     ) -> Result<Vec<Option<field::Value>>, Error> {
         let max_bytes = *remaining;
         let limit = || Error::ProjectionLimit {
@@ -150,7 +166,13 @@ impl Projection {
             let mut values = Vec::new();
             let mut exceeded = false;
             eval::each_value(context, field, |value| {
-                let Some(bytes) = measure(&value, *remaining, 0) else {
+                let bytes = match meter {
+                    CellMeter::Csv if values.is_empty() && !field.selects_all() => {
+                        measure_csv(&value, *remaining)
+                    }
+                    CellMeter::Csv | CellMeter::Json => measure(&value, *remaining, 0),
+                };
+                let Some(bytes) = bytes else {
                     exceeded = true;
                     return true;
                 };
@@ -172,7 +194,11 @@ impl Projection {
                         *remaining = remaining.checked_sub(2).ok_or_else(limit)?;
                         Some(field::Value::List(values))
                     } else {
-                        *remaining = remaining.checked_sub(4).ok_or_else(limit)?;
+                        let missing_bytes = match meter {
+                            CellMeter::Json => 4,
+                            CellMeter::Csv => 0,
+                        };
+                        *remaining = remaining.checked_sub(missing_bytes).ok_or_else(limit)?;
                         None
                     }
                 }
@@ -228,6 +254,47 @@ fn display_len(value: impl std::fmt::Display) -> usize {
     // A byte-counting sink cannot fail.
     let _ = write!(counter, "{value}");
     counter.0
+}
+
+fn csv_text_size(value: &str) -> Option<usize> {
+    let mut needs_quotes = false;
+    let mut quotes = 0usize;
+    for byte in value.bytes() {
+        match byte {
+            b'"' => {
+                needs_quotes = true;
+                quotes += 1;
+            }
+            b',' | b'\r' | b'\n' => needs_quotes = true,
+            _ => {}
+        }
+    }
+    if needs_quotes {
+        value.len().checked_add(2)?.checked_add(quotes)
+    } else {
+        Some(value.len())
+    }
+}
+
+fn measure_csv(value: &field::Value, maximum: usize) -> Option<usize> {
+    let bytes = match value {
+        field::Value::Bool(value) => {
+            if *value {
+                4
+            } else {
+                5
+            }
+        }
+        field::Value::Unsigned(value) => unsigned_len(*value),
+        field::Value::Signed(value) => {
+            unsigned_len(value.unsigned_abs()) + usize::from(value.is_negative())
+        }
+        field::Value::Ipv4(_) | field::Value::Ipv6(_) | field::Value::Mac(_) => display_len(value),
+        field::Value::Text(value) => csv_text_size(value)?,
+        field::Value::Bytes(value) => value.len().checked_mul(2)?,
+        field::Value::List(_) | field::Value::Object(_) => return measure(value, maximum, 0),
+    };
+    (bytes <= maximum).then_some(bytes)
 }
 
 fn measure(value: &field::Value, maximum: usize, depth: usize) -> Option<usize> {

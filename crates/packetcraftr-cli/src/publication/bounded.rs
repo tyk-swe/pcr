@@ -66,6 +66,10 @@ impl Limited<Vec<u8>> {
         Ok(serde_json::to_writer(self, value)?)
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
     /// The buffered bytes and what is left of the limit.
     pub(crate) fn finish(self) -> (Vec<u8>, usize) {
         (self.sink, self.remaining)

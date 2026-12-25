@@ -19,11 +19,14 @@ Repeat --interface to capture multiple sources under shared queue/operation
 bounds; frame.interface is the zero-based selected-interface ID. --write saves
 PCAPNG (required for --output json) with optional --rotate-bytes,
 --rotate-interval-ms, --rotate-files (1..=64), and --retention stop|ring.
---dissect, --tree, and --field decode matched frames on emission.
+--dissect and --tree decode matched frames for text or NDJSON output; --field
+projects selected fields for text, CSV, or NDJSON output. CSV requires at least
+one --field and streams RFC 4180 rows with a header.
 
 Examples:
   packetcraftr network capture --interface 1 --timeout-ms 1000
   packetcraftr --output ndjson network capture --interface 1 --interface 2
+  packetcraftr --output csv network capture --interface 1 --field frame.number --field ip.src
   packetcraftr --output json network capture --interface 1 --write trace.pcapng.gz \
     --compression gzip --rotate-bytes 1048576 --rotate-files 4
   packetcraftr network capture --interface 1 --write ring.pcapng \

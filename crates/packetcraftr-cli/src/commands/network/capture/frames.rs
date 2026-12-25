@@ -221,10 +221,12 @@ fn emit_frame<W: io::Write>(
                             .map_err(Into::into)
                     })
             }
-            Format::Json | Format::Hex | Format::Pcap | Format::PcapNg => Err(CliError::new(
-                packetcraftr_core::error::Kind::Internal,
-                "decoded output requires text or NDJSON",
-            )),
+            Format::Json | Format::Csv | Format::Hex | Format::Pcap | Format::PcapNg => {
+                Err(CliError::new(
+                    packetcraftr_core::error::Kind::Internal,
+                    "decoded output requires text or NDJSON",
+                ))
+            }
             other => other.unreachable(),
         };
     }

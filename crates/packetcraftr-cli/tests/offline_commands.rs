@@ -803,6 +803,198 @@ fn capture_field_projection_preserves_rows_across_output_formats() {
         )
         .collect::<String>();
     assert_eq!(text, expected);
+
+    args[1] = "csv";
+    let output = run(&args);
+    let csv = assert_success(&output, &args);
+    let expected_csv = std::iter::once("frame.number,frame.len\r\n".to_owned())
+        .chain(
+            frames
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| format!("{},{}\r\n", index + 1, bytes.len())),
+        )
+        .collect::<String>();
+    assert_eq!(csv, expected_csv);
+}
+
+#[test]
+fn csv_field_projection_handles_missing_fields_zero_matches_budgets_and_gating() {
+    let capture = capture_path("dns-response.pcap");
+    let capture_str = capture.to_str().unwrap();
+
+    // Missing fields render as empty cells and bytes render as compact hex.
+    let missing_args = [
+        "--output",
+        "csv",
+        "files",
+        "read",
+        capture_str,
+        "--frames",
+        "1",
+        "--field",
+        "frame.number",
+        "--field",
+        "tcp.dstport",
+        "--field",
+        "udp.dstport",
+    ];
+    let missing_csv = assert_success(&run(&missing_args), &missing_args);
+    let mut lines = missing_csv.split("\r\n");
+    assert_eq!(lines.next(), Some("frame.number,tcp.dstport,udp.dstport"));
+    let row = lines.next().expect("data row");
+    assert!(
+        row.starts_with("1,,"),
+        "expected empty tcp.dstport cell: {row}"
+    );
+    assert_eq!(lines.next(), Some(""));
+    assert_eq!(lines.next(), None);
+
+    // Zero-match filters emit only the CSV header row on files read.
+    let zero_read = [
+        "--output",
+        "csv",
+        "files",
+        "read",
+        capture_str,
+        "--filter",
+        "frame.number == 0",
+        "--field",
+        "frame.number",
+        "--field",
+        "ip.src",
+        "--max-projection-bytes",
+        "1",
+    ];
+    assert_eq!(
+        assert_success(&run(&zero_read), &zero_read),
+        "frame.number,ip.src\r\n"
+    );
+
+    // Byte budget charges encoded CSV data rows (including CRLF) without the header.
+    let exact_budget = [
+        "--output",
+        "csv",
+        "files",
+        "read",
+        capture_str,
+        "--frames",
+        "1",
+        "--field",
+        "frame.number",
+        "--max-projection-bytes",
+        "3",
+    ];
+    assert_eq!(
+        assert_success(&run(&exact_budget), &exact_budget),
+        "frame.number\r\n1\r\n"
+    );
+    let tight_budget = [
+        "--output",
+        "csv",
+        "files",
+        "read",
+        capture_str,
+        "--frames",
+        "1",
+        "--field",
+        "frame.number",
+        "--max-projection-bytes",
+        "2",
+    ];
+    let limited = run(&tight_budget);
+    assert_eq!(limited.status.code(), Some(6));
+
+    // packet dissect emits header + row on match and header only on filter miss.
+    let dissect_match = [
+        "--output",
+        "csv",
+        "packet",
+        "dissect",
+        "--link-type",
+        "ipv4",
+        "--hex",
+        "4500001c0000000040018eaac0000201c63364020800f7ff00000000",
+        "--field",
+        "frame.number",
+        "--field",
+        "ip.src",
+        "--field",
+        "tcp.dstport",
+    ];
+    assert_eq!(
+        assert_success(&run(&dissect_match), &dissect_match),
+        "frame.number,ip.src,tcp.dstport\r\n1,192.0.2.1,\r\n"
+    );
+    let dissect_miss = [
+        "--output",
+        "csv",
+        "packet",
+        "dissect",
+        "--link-type",
+        "ipv4",
+        "--hex",
+        "4500001c0000000040018eaac0000201c63364020800f7ff00000000",
+        "--filter",
+        "tcp",
+        "--field",
+        "frame.number",
+        "--field",
+        "ip.src",
+    ];
+    assert_eq!(
+        assert_success(&run(&dissect_miss), &dissect_miss),
+        "frame.number,ip.src\r\n"
+    );
+
+    // All three commands reject --output csv without --field before reading any input.
+    for args in [
+        [
+            "--output",
+            "csv",
+            "files",
+            "read",
+            "/nonexistent/capture.pcapng",
+        ]
+        .as_slice(),
+        [
+            "--output",
+            "csv",
+            "packet",
+            "dissect",
+            "--file",
+            "/nonexistent/frame.bin",
+        ]
+        .as_slice(),
+        [
+            "--output",
+            "csv",
+            "network",
+            "capture",
+            "--interface",
+            "nonexistent0",
+        ]
+        .as_slice(),
+        [
+            "--output",
+            "csv",
+            "network",
+            "capture",
+            "--interface",
+            "nonexistent0",
+            "--dissect",
+        ]
+        .as_slice(),
+    ] {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+    }
 }
 
 #[test]
@@ -2857,6 +3049,7 @@ mod stalled_inputs {
             ("ndjson", [].as_slice()),
             ("text", [].as_slice()),
             ("text", ["--field", "frame.len"].as_slice()),
+            ("csv", ["--field", "frame.len"].as_slice()),
         ] {
             let mut args = vec!["--output", format, "files", "read", "-"];
             args.extend_from_slice(options);
@@ -2864,12 +3057,17 @@ mod stalled_inputs {
             let stdout = child.stdout.take().expect("piped stdout");
             let (lines, first) = std::sync::mpsc::channel();
             let projected = !options.is_empty();
+            let expected_header = if format == "csv" {
+                "frame.len\r\n"
+            } else {
+                "frame.len\n"
+            };
             let reader = std::thread::spawn(move || {
                 let mut stdout = BufReader::new(stdout);
                 let mut line = String::new();
                 if projected {
                     stdout.read_line(&mut line).expect("read projection header");
-                    assert_eq!(line, "frame.len\n");
+                    assert_eq!(line, expected_header);
                     line.clear();
                 }
                 stdout.read_line(&mut line).expect("read first record");
@@ -2968,6 +3166,10 @@ mod stalled_inputs {
                 "text",
                 ["--field", "frame.number", "--field", "frame.len"].as_slice(),
             ),
+            (
+                "csv",
+                ["--field", "frame.number", "--field", "frame.len"].as_slice(),
+            ),
         ] {
             let mut args = vec!["--output", format, "files", "read", path.as_ref()];
             args.extend_from_slice(options);
@@ -3003,6 +3205,10 @@ mod stalled_inputs {
                 ("ndjson", [].as_slice()),
                 (
                     "text",
+                    ["--field", "frame.number", "--field", "frame.len"].as_slice(),
+                ),
+                (
+                    "csv",
                     ["--field", "frame.number", "--field", "frame.len"].as_slice(),
                 ),
             ] {

@@ -250,6 +250,55 @@ fn an_empty_selected_list_projects_as_an_empty_list_and_a_missing_one_as_absent(
 }
 
 #[test]
+fn csv_cell_metering_counts_absent_and_unquoted_scalars_without_json_overhead() {
+    let registry = builtin::registry();
+    let decoded = decoded(&registry);
+    let context = Context::frame(&decoded, 1);
+    let decoder = FrameDecoder::new(registry.clone(), None, decoded.frame.bytes().len()).unwrap();
+    let original = decoder.evaluate(1, &decoded.frame);
+
+    let missing = Projection::compile(["udp.destination_port"], &registry).unwrap();
+    assert_eq!(
+        missing
+            .values_metered(&context, 0, super::CellMeter::Csv)
+            .unwrap(),
+        vec![None]
+    );
+    assert_eq!(
+        original
+            .values_metered(&missing, 0, super::CellMeter::Csv)
+            .unwrap(),
+        vec![None]
+    );
+    assert!(matches!(
+        missing.values_metered(&context, 3, super::CellMeter::Json),
+        Err(Error::ProjectionLimit { .. })
+    ));
+
+    let scalars = Projection::compile(
+        ["ethernet.source", "ipv4.source", "ethernet.source[0:2]"],
+        &registry,
+    )
+    .unwrap();
+    let exact_csv = "00:1b:21:aa:bb:cc".len() + "0.0.0.0".len() + "001b".len();
+    assert_eq!(
+        scalars
+            .values_metered(&context, exact_csv, super::CellMeter::Csv)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(matches!(
+        scalars.values_metered(&context, exact_csv - 1, super::CellMeter::Csv),
+        Err(Error::ProjectionLimit { .. })
+    ));
+    assert!(matches!(
+        scalars.values_metered(&context, exact_csv, super::CellMeter::Json),
+        Err(Error::ProjectionLimit { .. })
+    ));
+}
+
+#[test]
 fn unknown_protocol_field_errors_suggest_close_matches_and_protocol_reference() {
     let registry = builtin::registry();
 

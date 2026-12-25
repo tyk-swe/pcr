@@ -10,27 +10,9 @@ fn duration(value: Duration) -> String {
     format!("{}.{:09}", value.as_secs(), value.subsec_nanos())
 }
 
-fn record(fields: &[String]) -> String {
-    let mut record = String::new();
-    for (index, field) in fields.iter().enumerate() {
-        if index != 0 {
-            record.push(',');
-        }
-        if field.contains([',', '"', '\r', '\n']) {
-            record.push('"');
-            record.push_str(&field.replace('"', "\"\""));
-            record.push('"');
-        } else {
-            record.push_str(field);
-        }
-    }
-    record.push_str("\r\n");
-    record
-}
-
 fn write(invocation: &crate::invocation::Invocation, fields: &[String]) -> Result<(), CliError> {
     invocation.check()?;
-    crate::publication::write_raw(record(fields).as_bytes())
+    crate::publication::write_raw(&crate::publication::csv::record(fields))
 }
 
 fn header(invocation: &crate::invocation::Invocation, fields: &[&str]) -> Result<(), CliError> {

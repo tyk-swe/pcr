@@ -1,6 +1,8 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::io::Write as _;
+
 use crate::output::envelope::Published;
 use crate::output::{
     self,
@@ -14,7 +16,7 @@ use crate::{
 };
 use packetcraftr_core::{
     self as core,
-    filter::{Context, FrameEvaluation, Projection, Requirements},
+    filter::{CellMeter, Context, FrameEvaluation, Projection, Requirements},
 };
 
 pub(crate) const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -31,8 +33,18 @@ pub(crate) struct Projector {
 
 enum Sink {
     Text { header_written: bool },
+    Csv { header_written: bool },
     Json { rows: Vec<Row> },
     Ndjson,
+}
+
+impl Sink {
+    fn meter(&self) -> CellMeter {
+        match self {
+            Self::Csv { .. } => CellMeter::Csv,
+            Self::Text { .. } | Self::Json { .. } | Self::Ndjson => CellMeter::Json,
+        }
+    }
 }
 
 struct Budget {
@@ -69,6 +81,57 @@ impl Budget {
         self.remaining = remaining;
         crate::terminal::write_raw_line(invocation, &bytes)
     }
+
+    fn write_csv_row(&mut self, invocation: &Invocation, row: &Row) -> Result<(), CliError> {
+        let mut line = Limited::buffer(self.remaining);
+        row.values
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, value)| {
+                if index != 0 {
+                    line.push(b",")?;
+                }
+                write_csv_cell(&mut line, value.as_ref())
+            })
+            .and_then(|()| line.push(b"\r\n"))
+            .map_err(|error| self.error(error))?;
+        let (bytes, remaining) = line.finish();
+        self.remaining = remaining;
+        crate::terminal::write_raw_line(invocation, &bytes)
+    }
+}
+
+fn write_csv_cell(
+    line: &mut Limited<Vec<u8>>,
+    value: Option<&core::field::Value>,
+) -> Result<(), BoundedJsonError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    match value {
+        core::field::Value::Bool(_)
+        | core::field::Value::Unsigned(_)
+        | core::field::Value::Signed(_)
+        | core::field::Value::Bytes(_)
+        | core::field::Value::Ipv4(_)
+        | core::field::Value::Ipv6(_)
+        | core::field::Value::Mac(_) => {
+            write!(line, "{value}").map_err(|_| BoundedJsonError::Limit)
+        }
+        core::field::Value::Text(text) => {
+            crate::publication::csv::write_field(line, text).map_err(|_| BoundedJsonError::Limit)
+        }
+        core::field::Value::List(_) | core::field::Value::Object(_) => {
+            let mut json = Limited::buffer(line.remaining());
+            json.push_json(&Cell(value))?;
+            let (bytes, _) = json.finish();
+            let text = std::str::from_utf8(&bytes).expect("serde_json emits UTF-8");
+            crate::publication::csv::write_field(line, text).map_err(|_| BoundedJsonError::Limit)
+        }
+        _ => Err(BoundedJsonError::Serialize(serde::ser::Error::custom(
+            "unsupported projected value type",
+        ))),
+    }
 }
 
 fn write_header(
@@ -79,6 +142,19 @@ fn write_header(
     if !*header_written {
         let line = format!("{}\n", projection.columns().join("\t"));
         crate::terminal::write_raw_line(invocation, line.as_bytes())?;
+        *header_written = true;
+    }
+    Ok(())
+}
+
+fn write_csv_header(
+    invocation: &Invocation,
+    header_written: &mut bool,
+    projection: &Projection,
+) -> Result<(), CliError> {
+    if !*header_written {
+        let line = crate::publication::csv::record(projection.columns());
+        crate::terminal::write_raw_line(invocation, &line)?;
         *header_written = true;
     }
     Ok(())
@@ -99,12 +175,15 @@ impl Projector {
             Format::Text => Sink::Text {
                 header_written: false,
             },
+            Format::Csv => Sink::Csv {
+                header_written: false,
+            },
             Format::Json => Sink::Json { rows: Vec::new() },
             Format::Ndjson => Sink::Ndjson,
-            Format::Csv | Format::Hex | Format::Raw | Format::Pcap | Format::PcapNg => {
+            Format::Hex | Format::Raw | Format::Pcap | Format::PcapNg => {
                 return Err(CliError::new(
                     core::error::Kind::Usage,
-                    "--field requires text, JSON, or NDJSON output",
+                    "--field requires text, JSON, CSV, or NDJSON output",
                 ));
             }
         };
@@ -138,7 +217,7 @@ impl Projector {
     ) -> Result<(), CliError> {
         let values = self
             .projection
-            .values(context, self.budget.remaining)
+            .values_metered(context, self.budget.remaining, self.sink.meter())
             .map_err(CliError::classified)?;
         self.emit_values(source_frame, values, invocation)
     }
@@ -150,7 +229,7 @@ impl Projector {
         invocation: &Invocation,
     ) -> Result<(), CliError> {
         let values = evaluation
-            .values(&self.projection, self.budget.remaining)
+            .values_metered(&self.projection, self.budget.remaining, self.sink.meter())
             .map_err(|error| crate::filtering::frame_error(source_frame, error))?;
         self.emit_values(source_frame, values, invocation)
     }
@@ -166,6 +245,10 @@ impl Projector {
             Sink::Text { header_written } => {
                 write_header(invocation, header_written, &self.projection)?;
                 self.budget.write_text_row(invocation, &row)?;
+            }
+            Sink::Csv { header_written } => {
+                write_csv_header(invocation, header_written, &self.projection)?;
+                self.budget.write_csv_row(invocation, &row)?;
             }
             Sink::Json { rows } => {
                 let bytes = bounded_json_len(
@@ -223,6 +306,9 @@ impl Projector {
             Sink::Text { mut header_written } => {
                 write_header(invocation, &mut header_written, &self.projection)
             }
+            Sink::Csv { mut header_written } => {
+                write_csv_header(invocation, &mut header_written, &self.projection)
+            }
             Sink::Json { rows } => emit_published(
                 invocation,
                 self.command,
@@ -259,19 +345,178 @@ mod tests {
             Projector::prepare(columns, 1024, &registry, Command::Dissect, format)
         };
         let columns = ["raw.bytes".to_owned()];
-        for format in [Format::Text, Format::Json, Format::Ndjson] {
+        for format in [Format::Text, Format::Json, Format::Csv, Format::Ndjson] {
             assert!(prepare(&columns, format).unwrap().is_some());
         }
-        for format in [
-            Format::Csv,
-            Format::Hex,
-            Format::Raw,
-            Format::Pcap,
-            Format::PcapNg,
-        ] {
+        for format in [Format::Hex, Format::Raw, Format::Pcap, Format::PcapNg] {
             let error = prepare(&columns, format).err().unwrap();
             assert_eq!(error.classification.kind, core::error::Kind::Usage);
             assert!(prepare(&[], format).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn csv_row_encoding_handles_missing_scalar_escaped_and_composite_values() {
+        use std::collections::BTreeMap;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let mut object = BTreeMap::new();
+        object.insert("k".to_owned(), core::field::Value::from("v\"1"));
+        object.insert("n".to_owned(), core::field::Value::Unsigned(2));
+        let row = Row::try_from((
+            1,
+            vec![
+                None,
+                Some(core::field::Value::Bool(true)),
+                Some(core::field::Value::Unsigned(42)),
+                Some(core::field::Value::Signed(-7)),
+                Some(core::field::Value::from("plain")),
+                Some(core::field::Value::from("a,b\"c\r\nd")),
+                Some(core::field::Value::from(vec![0xde, 0xad, 0x0b, 0xef])),
+                Some(core::field::Value::Ipv4(Ipv4Addr::new(192, 0, 2, 1))),
+                Some(core::field::Value::Ipv6(Ipv6Addr::new(
+                    0x2001, 0x0db8, 0, 0, 0, 0, 0, 1,
+                ))),
+                Some(core::field::Value::Mac([
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+                ])),
+                Some(core::field::Value::List(vec![
+                    core::field::Value::from("a,b"),
+                    core::field::Value::Unsigned(1),
+                    core::field::Value::from(vec![0xab]),
+                ])),
+                Some(core::field::Value::Object(object)),
+            ],
+        ))
+        .unwrap();
+
+        let invocation = Invocation::new(
+            Format::Csv,
+            StreamEncoder::new(Command::Read, io::sink()),
+            None,
+            Default::default(),
+            None,
+        )
+        .with_stdout_batch();
+        let mut budget = Budget {
+            remaining: 4096,
+            maximum: 4096,
+        };
+        budget.write_csv_row(&invocation, &row).unwrap();
+        let bytes = invocation.stdout_batch().unwrap().clone();
+        assert_eq!(4096 - budget.remaining, bytes.len());
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            concat!(
+                ",true,42,-7,plain,\"a,b\"\"c\r\nd\",dead0bef,192.0.2.1,2001:db8::1,",
+                r#"00:11:22:33:44:55,"[""a,b"",1,""ab""]","{""k"":""v\""1"",""n"":2}""#,
+                "\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn csv_budget_enforces_exact_encoded_byte_limit_including_quoting() {
+        let row = Row::try_from((
+            1,
+            vec![
+                Some(core::field::Value::from("a,b")),
+                Some(core::field::Value::List(vec![
+                    core::field::Value::from("x"),
+                    core::field::Value::Unsigned(1),
+                ])),
+            ],
+        ))
+        .unwrap();
+        let expected = b"\"a,b\",\"[\"\"x\"\",1]\"\r\n";
+        let exact = expected.len();
+
+        let invocation = Invocation::new(
+            Format::Csv,
+            StreamEncoder::new(Command::Read, io::sink()),
+            None,
+            Default::default(),
+            None,
+        )
+        .with_stdout_batch();
+        let mut budget = Budget {
+            remaining: exact,
+            maximum: exact,
+        };
+        budget.write_csv_row(&invocation, &row).unwrap();
+        assert_eq!(budget.remaining, 0);
+        assert_eq!(invocation.stdout_batch().unwrap().as_slice(), expected);
+
+        let mut tight = Budget {
+            remaining: exact - 1,
+            maximum: exact - 1,
+        };
+        let error = tight.write_csv_row(&invocation, &row).unwrap_err();
+        assert_eq!(
+            error.classification.code,
+            core::error::Code::PolicyProjectionLimit
+        );
+    }
+
+    #[test]
+    fn csv_projector_emit_allows_missing_and_unquoted_columns_at_exact_encoded_budget() {
+        let registry = core::protocol::builtin::registry();
+        let frame = core::frame::Frame::new(
+            None,
+            core::frame::LinkType::IPV4,
+            vec![
+                0x45, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x8e, 0xaa, 0xc0, 0x00,
+                0x02, 0x01, 0xc6, 0x33, 0x64, 0x02, 0x08, 0x00, 0xf7, 0xff, 0x00, 0x00, 0x00, 0x00,
+            ],
+        )
+        .unwrap();
+        let decoder = core::filter::FrameDecoder::new(registry.clone(), None, 4096).unwrap();
+        let decoded = decoder.decode(&frame).unwrap();
+        let context = Context::frame(&decoded, 1);
+
+        let run = |columns: &[String], maximum: usize, via_frame: bool| {
+            let mut projector =
+                Projector::prepare(columns, maximum, &registry, Command::Read, Format::Csv)
+                    .unwrap()
+                    .unwrap();
+            let invocation = Invocation::new(
+                Format::Csv,
+                StreamEncoder::new(Command::Read, io::sink()),
+                None,
+                Default::default(),
+                None,
+            )
+            .with_stdout_batch();
+            let result = if via_frame {
+                let evaluation = decoder.evaluate(1, &frame);
+                projector.emit_frame(1, &evaluation, &invocation)
+            } else {
+                projector.emit(1, &context, &invocation)
+            };
+            result.map(|()| invocation.stdout_batch().unwrap().clone())
+        };
+
+        let missing = ["tcp.dstport".to_owned()];
+        for via_frame in [false, true] {
+            let output = run(&missing, 2, via_frame).unwrap();
+            assert_eq!(output, b"tcp.dstport\r\n\r\n");
+            let error = run(&missing, 1, via_frame).unwrap_err();
+            assert_eq!(
+                error.classification.code,
+                core::error::Code::PolicyProjectionLimit
+            );
+        }
+
+        let ips = ["ip.src".to_owned(), "ip.dst".to_owned()];
+        let expected_row = b"192.0.2.1,198.51.100.2\r\n";
+        for via_frame in [false, true] {
+            let output = run(&ips, expected_row.len(), via_frame).unwrap();
+            assert_eq!(output, b"ip.src,ip.dst\r\n192.0.2.1,198.51.100.2\r\n");
+            let error = run(&ips, expected_row.len() - 1, via_frame).unwrap_err();
+            assert_eq!(
+                error.classification.code,
+                core::error::Code::PolicyProjectionLimit
+            );
         }
     }
 

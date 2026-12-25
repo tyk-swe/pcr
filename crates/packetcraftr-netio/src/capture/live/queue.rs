@@ -3,13 +3,13 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
 use crate::{
     Error,
-    capture::{Captured, Limits, OverflowPolicy, Stats},
+    capture::{Captured, Limits, OverflowPolicy, Stats, WakeupSignal},
 };
 
 use super::NativeCaptureStats;
@@ -17,6 +17,7 @@ use super::NativeCaptureStats;
 pub(super) struct CaptureQueue {
     state: Mutex<CaptureState>,
     changed: Condvar,
+    group_wakeup: OnceLock<Arc<WakeupSignal>>,
     limits: Limits,
 }
 
@@ -25,7 +26,24 @@ impl CaptureQueue {
         Self {
             state: Mutex::new(CaptureState::default()),
             changed: Condvar::new(),
+            group_wakeup: OnceLock::new(),
             limits,
+        }
+    }
+
+    pub(super) fn attach_group_wakeup(&self, signal: Arc<WakeupSignal>) -> bool {
+        match self.group_wakeup.set(Arc::clone(&signal)) {
+            Ok(()) => true,
+            Err(_) => self
+                .group_wakeup
+                .get()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &signal)),
+        }
+    }
+
+    fn notify_group(&self) {
+        if let Some(signal) = self.group_wakeup.get() {
+            signal.notify();
         }
     }
 
@@ -61,6 +79,7 @@ impl CaptureQueue {
         state.closed = true;
         drop(state);
         self.changed.notify_all();
+        self.notify_group();
     }
 
     pub(super) fn close(&self) {
@@ -68,6 +87,7 @@ impl CaptureQueue {
         state.closed = true;
         drop(state);
         self.changed.notify_all();
+        self.notify_group();
     }
 
     pub(super) fn mark_final_statistics(&self) {
@@ -124,6 +144,7 @@ impl CaptureQueue {
         state.queue.push_back(captured);
         drop(state);
         self.changed.notify_one();
+        self.notify_group();
         Ok(())
     }
 

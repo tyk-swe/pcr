@@ -15,6 +15,7 @@ mod settings;
 mod system;
 
 use packetcraftr_core::clock::{Clock, SystemClock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::Error;
@@ -22,6 +23,8 @@ use super::interface::Id as InterfaceId;
 use packetcraftr_core::budget::{Deadline, Interrupted};
 use packetcraftr_core::frame::LinkType;
 
+#[doc(hidden)]
+pub use group::WakeupSignal;
 pub use group::{Group, GroupRequest, MAX_SOURCES, Phase, Source};
 pub use limits::{
     Limits, MAX_CAPTURE_QUEUE_BYTES, MAX_CAPTURE_QUEUE_FRAMES, MAX_SNAP_LENGTH, OverflowPolicy,
@@ -88,6 +91,10 @@ pub trait Session: Send {
     /// does not opt a provider into reporting loss, or prove network visibility.
     fn observation_quality(&self) -> ObservationQuality {
         ObservationQuality::Unknown.with_statistics(self.stats())
+    }
+    #[doc(hidden)]
+    fn attach_group_wakeup(&mut self, _signal: Arc<WakeupSignal>) -> bool {
+        false
     }
 }
 
@@ -169,6 +176,10 @@ impl<T: Session + ?Sized> Session for Box<T> {
 
     fn observation_quality(&self) -> ObservationQuality {
         (**self).observation_quality()
+    }
+
+    fn attach_group_wakeup(&mut self, signal: Arc<WakeupSignal>) -> bool {
+        (**self).attach_group_wakeup(signal)
     }
 }
 

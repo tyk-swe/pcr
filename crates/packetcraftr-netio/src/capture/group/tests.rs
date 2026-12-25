@@ -444,3 +444,226 @@ fn shared_queues_must_hold_one_full_snapshot_per_interface() {
         ));
     }
 }
+
+struct SignalingQueue {
+    frames: Mutex<std::collections::VecDeque<Captured>>,
+    wakeup: Mutex<Option<Arc<WakeupSignal>>>,
+}
+
+impl SignalingQueue {
+    fn new() -> Self {
+        Self {
+            frames: Mutex::new(std::collections::VecDeque::new()),
+            wakeup: Mutex::new(None),
+        }
+    }
+
+    fn push(&self, payload: u8) {
+        let frame = Frame::new(None, LinkType(1), vec![payload]).unwrap();
+        self.frames
+            .lock()
+            .unwrap()
+            .push_back(Captured::new(frame, Some(Instant::now())));
+        if let Some(signal) = self.wakeup.lock().unwrap().as_ref() {
+            signal.notify();
+        }
+    }
+}
+
+struct SignalingSession {
+    metadata: Metadata,
+    queue: Arc<SignalingQueue>,
+    support_wakeup: bool,
+    blocking_polls: Arc<AtomicUsize>,
+}
+
+impl Session for SignalingSession {
+    fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    fn wait_ready(&mut self, _: &Deadline) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn next_captured_frame(&mut self, deadline: &Deadline) -> Result<Option<Captured>, Error> {
+        if let Some(captured) = self.queue.frames.lock().unwrap().pop_front() {
+            return Ok(Some(captured));
+        }
+        if !deadline.limit().is_zero() {
+            self.blocking_polls.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(None)
+    }
+
+    fn shutdown(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn stats(&self) -> Stats {
+        Stats::default()
+    }
+
+    fn attach_group_wakeup(&mut self, signal: Arc<WakeupSignal>) -> bool {
+        if !self.support_wakeup {
+            return false;
+        }
+        *self.queue.wakeup.lock().unwrap() = Some(signal);
+        true
+    }
+}
+
+struct SignalingProvider {
+    queues: Vec<(Arc<SignalingQueue>, bool)>,
+    blocking_polls: Arc<AtomicUsize>,
+}
+
+impl Provider for SignalingProvider {
+    type Capture = SignalingSession;
+
+    fn arm_capture(&self, request: &Request, _: &Deadline) -> Result<Self::Capture, Error> {
+        let (queue, support_wakeup) = &self.queues[(request.interface.index - 1) as usize];
+        Ok(SignalingSession {
+            metadata: Metadata {
+                interface: request.interface.clone(),
+                link_type: LinkType(1),
+                snap_length: request.settings.limits.snap_length,
+                native: RealizedSettings::default(),
+            },
+            queue: Arc::clone(queue),
+            support_wakeup: *support_wakeup,
+            blocking_polls: Arc::clone(&self.blocking_polls),
+        })
+    }
+}
+
+#[test]
+fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
+    let q0 = Arc::new(SignalingQueue::new());
+    let q1 = Arc::new(SignalingQueue::new());
+    let blocking_polls = Arc::new(AtomicUsize::new(0));
+    let mut group = Group::new(&GroupRequest::new(
+        vec![
+            Id {
+                index: 1,
+                name: "idle0".into(),
+            },
+            Id {
+                index: 2,
+                name: "active1".into(),
+            },
+        ],
+        Limits {
+            snap_length: 64,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let deadline = Deadline::new(Duration::from_secs(5));
+    group
+        .arm(
+            &SignalingProvider {
+                queues: vec![(Arc::clone(&q0), true), (Arc::clone(&q1), true)],
+                blocking_polls: Arc::clone(&blocking_polls),
+            },
+            &deadline,
+        )
+        .unwrap();
+    group.wait_ready(&deadline).unwrap();
+
+    // Round-robin fairness when both sources have frames queued.
+    q0.push(10);
+    q0.push(11);
+    q1.push(20);
+    q1.push(21);
+    let delivered: Vec<(usize, u8)> = (0..4)
+        .map(|_| {
+            let captured = group.next_captured_frame(&deadline).unwrap().unwrap();
+            (captured.source, captured.frame.bytes()[0])
+        })
+        .collect();
+    assert_eq!(delivered, [(0, 10), (1, 20), (0, 11), (1, 21)]);
+
+    // When idle, source 1 wakes the blocked receiver without ever issuing a
+    // blocking poll against idle source 0.
+    let producer_q1 = Arc::clone(&q1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        let captured = group
+            .next_captured_frame(&Deadline::new(Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+        done_tx
+            .send((captured.source, captured.frame.bytes()[0]))
+            .unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let sent_at = Instant::now();
+    producer_q1.push(99);
+    let (source, byte) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let wakeup_latency = sent_at.elapsed();
+    waiter.join().unwrap();
+
+    assert_eq!((source, byte), (1, 99));
+    assert_eq!(blocking_polls.load(Ordering::SeqCst), 0);
+    assert!(
+        wakeup_latency < POLL_SLICE,
+        "shared wakeup took {wakeup_latency:?}, expected well below POLL_SLICE ({POLL_SLICE:?})"
+    );
+}
+
+#[test]
+fn mixed_group_falls_back_to_poll_slice_when_any_source_declines_shared_wakeup() {
+    let q0 = Arc::new(SignalingQueue::new());
+    let q1 = Arc::new(SignalingQueue::new());
+    let blocking_polls = Arc::new(AtomicUsize::new(0));
+    let mut group = Group::new(&GroupRequest::new(
+        vec![
+            Id {
+                index: 1,
+                name: "signaling0".into(),
+            },
+            Id {
+                index: 2,
+                name: "legacy1".into(),
+            },
+        ],
+        Limits {
+            snap_length: 64,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let deadline = Deadline::new(Duration::from_secs(5));
+    group
+        .arm(
+            &SignalingProvider {
+                queues: vec![(Arc::clone(&q0), true), (Arc::clone(&q1), false)],
+                blocking_polls: Arc::clone(&blocking_polls),
+            },
+            &deadline,
+        )
+        .unwrap();
+    group.wait_ready(&deadline).unwrap();
+
+    let producer_q1 = Arc::clone(&q1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        group
+            .next_captured_frame(&Deadline::new(Duration::from_secs(5)))
+            .unwrap()
+            .unwrap()
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    producer_q1.push(42);
+    let captured = waiter.join().unwrap();
+
+    assert_eq!(captured.source, 1);
+    assert_eq!(captured.frame.bytes().as_ref(), &[42]);
+    assert!(blocking_polls.load(Ordering::SeqCst) > 0);
+}

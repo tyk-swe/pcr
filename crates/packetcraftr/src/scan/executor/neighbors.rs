@@ -45,6 +45,18 @@ impl NeighborInterfaceBatch {
         self.entries[0].members[0].target.address
     }
 
+    fn error_address(&self, error: &crate::neighbor::Error) -> IpAddr {
+        error
+            .target()
+            .and_then(|target| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.request.target == target)
+                    .map(|entry| entry.members[0].target.address)
+            })
+            .unwrap_or_else(|| self.anchor_address())
+    }
+
     pub(crate) fn start_hosts(&mut self, mut start: impl FnMut(usize) -> Option<Instant>) {
         for entry in &mut self.entries {
             for member in &mut entry.members {
@@ -254,7 +266,12 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
         let resolution = state
             .over_with_clock(providers.transmit(), providers.capture(), &services.clock)
             .resolve_batch(&items, options, deadline)
-            .map_err(|error| (anchor_address, BoundaryError::from_error(error)))?;
+            .map_err(|error| {
+                (
+                    batch.error_address(&error),
+                    BoundaryError::from_error(error),
+                )
+            })?;
 
         self.operation.spend.record_neighbors(&resolution.stats);
 
@@ -472,7 +489,12 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
         let resolution = state
             .over_with_clock(providers.transmit(), providers.capture(), &services.clock)
             .resolve_batch(&items, options, deadline)
-            .map_err(|error| (anchor_address, BoundaryError::from_error(error)))?;
+            .map_err(|error| {
+                (
+                    batch.error_address(&error),
+                    BoundaryError::from_error(error),
+                )
+            })?;
 
         self.operation.spend.record_neighbors(&resolution.stats);
 

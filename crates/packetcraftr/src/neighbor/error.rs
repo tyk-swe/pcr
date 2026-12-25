@@ -88,6 +88,19 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn target(&self) -> Option<IpAddr> {
+        match self {
+            Self::OperationAndCleanup {
+                operation, target, ..
+            } => operation.target().or(Some(*target)),
+            Self::Resolution { target, .. }
+            | Self::NotFound { target, .. }
+            | Self::Io { target, .. }
+            | Self::Cleanup { target, .. } => Some(*target),
+            Self::InvalidRequest { .. } | Self::InvalidOptions { .. } | Self::State { .. } => None,
+        }
+    }
+
     pub(crate) fn exchange_stats(&self, elapsed: std::time::Duration) -> Option<crate::Stats> {
         match self {
             Self::NotFound {

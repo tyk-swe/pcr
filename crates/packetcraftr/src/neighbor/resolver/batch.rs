@@ -235,7 +235,7 @@ where
             (Err(operation), Err(cleanup)) => {
                 return Err(Error::OperationAndCleanup {
                     interface: anchor.interface.name.clone(),
-                    target: anchor.target,
+                    target: operation.target().unwrap_or(anchor.target),
                     operation: Box::new(operation),
                     cleanup,
                 });
@@ -330,7 +330,10 @@ where
         let mut last_sent_at: Option<Instant> = None;
         let mut next_send_at: Option<Instant> = None;
         let mut deadline_exhausted = false;
-        let burst_limit = BURST_POLL_INTERVAL.min(self.state.options.max_capture_queue_frames);
+        let max_in_flight = options
+            .max_in_flight
+            .min(self.state.options.max_capture_queue_frames);
+        let burst_limit = BURST_POLL_INTERVAL.min(max_in_flight);
 
         for _round in 1..=options.max_attempts {
             if deadline_exhausted || deadline.live_remaining().is_err() {
@@ -381,7 +384,7 @@ where
                 );
 
                 let mut burst_sent = 0_usize;
-                while in_flight.len() < options.max_in_flight && !to_send.is_empty() {
+                while in_flight.len() < max_in_flight && !to_send.is_empty() {
                     let now = self.clock.now();
                     if next_send_at.is_some_and(|next| now < next) {
                         break;
@@ -475,30 +478,25 @@ where
 
                 let now = self.clock.now();
                 let can_send_now = !to_send.is_empty()
-                    && in_flight.len() < options.max_in_flight
+                    && in_flight.len() < max_in_flight
                     && next_send_at.is_none_or(|next| now >= next);
                 if can_send_now {
-                    let queued = Deadline::immediate(cancellation.clone());
-                    for _ in 0..self.state.options.max_capture_queue_frames {
-                        if !self.poll_once(
-                            anchor,
-                            slots,
-                            &mut in_flight,
-                            &mut in_flight_deadlines,
-                            &mut active_index,
-                            capture,
-                            &mut evidence,
-                            &queued,
-                            total_sent,
-                        )? {
-                            break;
-                        }
-                    }
+                    self.drain_queued(
+                        anchor,
+                        slots,
+                        &mut in_flight,
+                        &mut in_flight_deadlines,
+                        &mut active_index,
+                        capture,
+                        &mut evidence,
+                        &cancellation,
+                        total_sent,
+                    )?;
                     continue;
                 }
 
                 let earliest_expiry = in_flight_deadlines.first().map(|(d, _)| *d);
-                let send_wait = if !to_send.is_empty() && in_flight.len() < options.max_in_flight {
+                let send_wait = if !to_send.is_empty() && in_flight.len() < max_in_flight {
                     next_send_at
                 } else {
                     None
@@ -541,7 +539,21 @@ where
                     )?
                 };
 
-                if !got_frame {
+                if got_frame {
+                    if !to_send.is_empty() || !in_flight.is_empty() {
+                        self.drain_queued(
+                            anchor,
+                            slots,
+                            &mut in_flight,
+                            &mut in_flight_deadlines,
+                            &mut active_index,
+                            capture,
+                            &mut evidence,
+                            &cancellation,
+                            total_sent,
+                        )?;
+                    }
+                } else {
                     if let Err(cancelled) = deadline.check_cancelled() {
                         return Err(spent_io_error(
                             anchor,
@@ -614,6 +626,41 @@ where
             captured,
             evidence_truncated,
         })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal batch coordinator poll state"
+    )]
+    fn drain_queued<S: Session>(
+        &self,
+        anchor: &Request,
+        slots: &mut [PendingSlot],
+        in_flight: &mut HashMap<usize, InFlight>,
+        in_flight_deadlines: &mut BTreeSet<(Instant, usize)>,
+        active_index: &mut HashMap<ReplyIndexKey, Vec<usize>>,
+        capture: &mut S,
+        evidence: &mut EvidenceBuffer,
+        cancellation: &Option<packetcraftr_core::budget::Cancellation>,
+        total_sent: u64,
+    ) -> Result<(), Error> {
+        let queued = Deadline::immediate(cancellation.clone());
+        for _ in 0..self.state.options.max_capture_queue_frames {
+            if !self.poll_once(
+                anchor,
+                slots,
+                in_flight,
+                in_flight_deadlines,
+                active_index,
+                capture,
+                evidence,
+                &queued,
+                total_sent,
+            )? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     #[allow(

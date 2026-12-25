@@ -215,7 +215,7 @@ pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>
         }
         return Ok(None);
     }
-    let block_type = crate::capture_file::wire::decode_u32(state.endianness, &raw_header[..4])?;
+    let (block_type, _) = framing::validate_header(raw_header, state, limits)?;
     if framing::packet_block_kind(block_type).is_some() {
         return Ok(None);
     }

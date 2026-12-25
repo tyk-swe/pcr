@@ -1093,6 +1093,18 @@ fn next_initial_metadata_record_rejects_section_header_before_finite_boundary() 
         reader.next_initial_metadata_record(),
         Err(Error::SectionHeaderBeforeBoundary { remaining: 64 })
     ));
+
+    let mut packet_crossing = shb(32);
+    packet_crossing.extend_from_slice(&0x0000_0006_u32.to_le_bytes());
+    packet_crossing.extend_from_slice(&64_u32.to_le_bytes());
+    let mut reader = Reader::with_limits(Cursor::new(packet_crossing), Default::default()).unwrap();
+    assert!(matches!(
+        reader.next_initial_metadata_record(),
+        Err(Error::BlockCrossesSectionBoundary {
+            block_length: 64,
+            remaining: 32,
+        })
+    ));
 }
 
 #[test]

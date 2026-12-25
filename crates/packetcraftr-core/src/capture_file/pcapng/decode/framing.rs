@@ -34,12 +34,11 @@ pub(super) const fn packet_block_kind(block_type: u32) -> Option<PacketBlockKind
     }
 }
 
-pub(super) fn read<R: Read>(
-    reader: &mut R,
+pub(super) fn validate_header(
     raw_header: [u8; 8],
-    state: &mut PcapNgState,
+    state: &PcapNgState,
     limits: &ReaderLimits,
-) -> Result<FramedBlock, RecordError> {
+) -> Result<(u32, u32), Error> {
     let block_type = decode_u32(state.endianness, &raw_header[..4])?;
     let block_length = decode_u32(state.endianness, &raw_header[4..8])?;
     validate_pcapng_block_length(block_length, limits.max_size)?;
@@ -49,9 +48,18 @@ pub(super) fn read<R: Read>(
         return Err(Error::BlockCrossesSectionBoundary {
             block_length,
             remaining,
-        }
-        .into());
+        });
     }
+    Ok((block_type, block_length))
+}
+
+pub(super) fn read<R: Read>(
+    reader: &mut R,
+    raw_header: [u8; 8],
+    state: &mut PcapNgState,
+    limits: &ReaderLimits,
+) -> Result<FramedBlock, RecordError> {
+    let (block_type, block_length) = validate_header(raw_header, state, limits)?;
     let block_length_usize =
         usize::try_from(block_length).map_err(|_| Error::InvalidBlockLength {
             length: block_length,

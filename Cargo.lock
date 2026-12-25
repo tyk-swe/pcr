@@ -665,6 +665,8 @@ dependencies = [
  "md-5",
  "memchr",
  "noyalib",
+ "regex-automata",
+ "regex-syntax",
  "ring",
  "serde",
  "serde_json",

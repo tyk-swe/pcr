@@ -1,6 +1,8 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use super::comparison::{Needle, TextMode};
 use super::lexer::CompareOperator;
 use super::literal::Literal;
@@ -45,6 +47,11 @@ pub(super) enum Predicate {
         field: FieldRef,
         needle: Needle,
         mode: TextMode,
+    },
+    /// `matches` / `~`, backed by a bounded linear-time byte regex.
+    Regex {
+        field: FieldRef,
+        pattern: Arc<regex_automata::meta::Regex>,
     },
     /// `len(field)` or `count(field)` compared to an unsigned `value`.
     Measure {

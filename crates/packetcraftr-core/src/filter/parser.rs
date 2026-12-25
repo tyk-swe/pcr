@@ -54,6 +54,7 @@ struct Compiler<'a> {
     expect_operand: bool,
     depth: usize,
     terms: usize,
+    regex_bytes_left: usize,
     index: usize,
 }
 
@@ -93,6 +94,7 @@ impl<'a> Compiler<'a> {
             expect_operand: true,
             depth: 0,
             terms: 0,
+            regex_bytes_left: limits.max_regex_size,
             index: 0,
         }
     }
@@ -139,6 +141,7 @@ impl<'a> Compiler<'a> {
                     self.registry,
                     self.limits,
                     &mut self.requirements,
+                    &mut self.regex_bytes_left,
                 )?;
                 self.program.push(Op::Leaf(Box::new(predicate)));
                 self.index = next;
@@ -248,6 +251,7 @@ fn describe(token: &Token) -> String {
         Token::Not => "`!`".to_owned(),
         Token::In => "`in`".to_owned(),
         Token::Contains => "`contains`".to_owned(),
+        Token::Matches => "`matches`".to_owned(),
         Token::TextMatch(_) => "a text operator".to_owned(),
         Token::Ampersand => "`&`".to_owned(),
         Token::Compare(_) => "a comparison operator".to_owned(),

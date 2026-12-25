@@ -1,13 +1,18 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
+use regex_automata::meta;
+use regex_automata::util::syntax;
+
 use crate::field;
 use crate::filter::ast::Predicate;
 use crate::filter::comparison::Needle;
 use crate::filter::error::Error;
 use crate::filter::lexer::{CompareOperator, Spanned, Token};
 use crate::filter::limits::Limits;
-use crate::filter::literal;
+use crate::filter::literal::{self, Literal};
 use crate::filter::membership::MemberSet;
 use crate::filter::path::{self, FieldRef, FieldSource, FrameField, Resolved};
 use crate::filter::requirements::Requirements;
@@ -24,6 +29,7 @@ pub(super) fn parse(
     registry: &Registry,
     limits: &Limits,
     requirements: &mut Requirements,
+    regex_bytes_left: &mut usize,
 ) -> Result<(Predicate, usize), Error> {
     if let Some(measure) = measure::measure_call(tokens, start) {
         return measure::parse_measure(tokens, start, measure, registry, requirements);
@@ -44,7 +50,7 @@ pub(super) fn parse(
         index = index.saturating_add(1);
     }
     record_requirements(&field, requirements);
-    parse_field_predicate(tokens, index, field, limits)
+    parse_field_predicate(tokens, index, field, limits, regex_bytes_left)
 }
 
 enum Subject {
@@ -116,6 +122,7 @@ fn parse_subject(tokens: &[Spanned], start: usize, registry: &Registry) -> Resul
                     Token::Compare(_)
                     | Token::In
                     | Token::Contains
+                    | Token::Matches
                     | Token::TextMatch(_)
                     | Token::Ampersand,
                 offset: operator_offset,
@@ -161,6 +168,7 @@ fn parse_field_predicate(
     index: usize,
     field: FieldRef,
     limits: &Limits,
+    regex_bytes_left: &mut usize,
 ) -> Result<(Predicate, usize), Error> {
     match tokens.get(index) {
         Some(Spanned {
@@ -209,6 +217,17 @@ fn parse_field_predicate(
             Ok((Predicate::Contains { field, needle }, next))
         }
         Some(Spanned {
+            token: Token::Matches,
+            offset: operator_offset,
+        }) => parse_regex(
+            tokens,
+            index.saturating_add(1),
+            field,
+            limits,
+            regex_bytes_left,
+            *operator_offset,
+        ),
+        Some(Spanned {
             token: Token::TextMatch(mode),
             offset: operator_offset,
         }) => {
@@ -245,6 +264,107 @@ fn parse_field_predicate(
             let flag = field.is_flag();
             Ok((Predicate::Bare { field, flag }, index))
         }
+    }
+}
+
+fn parse_regex(
+    tokens: &[Spanned],
+    start: usize,
+    field: FieldRef,
+    limits: &Limits,
+    regex_bytes_left: &mut usize,
+    operator_offset: usize,
+) -> Result<(Predicate, usize), Error> {
+    let pattern_offset = tokens
+        .get(start)
+        .map_or(operator_offset, |token| token.offset);
+    let (literal, next) = parse_literal(&field, tokens, start, operator_offset)?;
+    check_searchable(&field, &literal, operator_offset)?;
+    let Literal::Text(source) = literal else {
+        return Err(incompatible(&field, &literal, pattern_offset));
+    };
+    let pattern = compile_regex(&source, pattern_offset, limits, regex_bytes_left)?;
+    Ok((
+        Predicate::Regex {
+            field,
+            pattern: Arc::new(pattern),
+        },
+        next,
+    ))
+}
+
+/// Charges the compiled heap size against `regex_bytes_left`, the budget every regex in one filter shares.
+fn compile_regex(
+    source: &str,
+    offset: usize,
+    limits: &Limits,
+    regex_bytes_left: &mut usize,
+) -> Result<meta::Regex, Error> {
+    let over_budget = || Error::RegexSizeLimit {
+        offset,
+        limit: limits.max_regex_size,
+    };
+    let regex = meta::Builder::new()
+        .syntax(
+            syntax::Config::new()
+                .case_insensitive(true)
+                .utf8(false)
+                .nest_limit(limits.max_regex_nesting),
+        )
+        .configure(
+            meta::Config::new()
+                .utf8_empty(false)
+                .nfa_size_limit(Some(*regex_bytes_left)),
+        )
+        .build(source)
+        .map_err(|error| {
+            if error.size_limit().is_some() {
+                return over_budget();
+            }
+            match error.syntax_error() {
+                Some(regex_syntax::Error::Parse(parse))
+                    if matches!(
+                        parse.kind(),
+                        regex_syntax::ast::ErrorKind::NestLimitExceeded(_)
+                    ) =>
+                {
+                    Error::RegexNestingLimit {
+                        offset,
+                        limit: limits.max_regex_nesting,
+                    }
+                }
+                Some(syntax) => Error::InvalidRegex {
+                    offset,
+                    message: syntax_message(syntax),
+                },
+                None => Error::InvalidRegex {
+                    offset,
+                    message: error.to_string(),
+                },
+            }
+        })?;
+    *regex_bytes_left = regex_bytes_left
+        .checked_sub(regex.memory_usage())
+        .ok_or_else(over_budget)?;
+    Ok(regex)
+}
+
+/// One line naming the problem and its byte in the pattern, where the upstream display spans several lines.
+fn syntax_message(error: &regex_syntax::Error) -> String {
+    match error {
+        regex_syntax::Error::Parse(parse) => {
+            format!(
+                "{} at pattern byte {}",
+                parse.kind(),
+                parse.span().start.offset
+            )
+        }
+        regex_syntax::Error::Translate(translate) => format!(
+            "{} at pattern byte {}",
+            translate.kind(),
+            translate.span().start.offset
+        ),
+        other => other.to_string(),
     }
 }
 

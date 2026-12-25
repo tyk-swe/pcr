@@ -26,6 +26,7 @@ pub(super) enum Token {
     Not,
     In,
     Contains,
+    Matches,
     /// `startswith`, `endswith`, `icontains`, or `iequals`.
     TextMatch(TextMode),
     /// A single `&`, which masks a field before it is compared.
@@ -140,6 +141,10 @@ pub(super) fn tokenize(source: &str) -> Result<Vec<Spanned>, Error> {
                     (_, true) => CompareOperator::LessOrEqual,
                 })
             }
+            b'~' => {
+                index = index.saturating_add(1);
+                Token::Matches
+            }
             byte if is_word_byte(byte) => {
                 let start = index;
                 while bytes.get(index).is_some_and(|&byte| is_word_byte(byte)) {
@@ -168,6 +173,7 @@ fn keyword(word: &str) -> Option<Token> {
         "not" => Token::Not,
         "in" => Token::In,
         "contains" => Token::Contains,
+        "matches" => Token::Matches,
         "startswith" => Token::TextMatch(TextMode::Prefix),
         "endswith" => Token::TextMatch(TextMode::Suffix),
         "icontains" => Token::TextMatch(TextMode::ContainsFold),

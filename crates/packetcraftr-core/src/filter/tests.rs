@@ -5,16 +5,22 @@ use std::net::Ipv6Addr;
 
 use bytes::Bytes;
 
-use super::{Context, Error, Filter, FrameDecoder, Projection};
+use super::{
+    Context, Error, Filter, FrameDecoder, Limits, MAX_REGEX_NESTING, MAX_REGEX_SIZE, Projection,
+};
 use crate::{
     codec::Addresses,
     decode::DecodedPacket,
+    error::{Classified, Code},
     field,
     frame::{Frame, LinkType},
     layer::Raw,
     packet::Packet,
     protocol::{
-        application::resp::{Resp, RespValue},
+        application::{
+            dns::{Dns, Name as DnsName, Question as DnsQuestion},
+            resp::{Resp, RespValue},
+        },
         builtin,
         link::Ethernet,
         network::{Ipv4, Ipv6},
@@ -245,8 +251,6 @@ fn an_empty_selected_list_projects_as_an_empty_list_and_a_missing_one_as_absent(
 
 #[test]
 fn unknown_protocol_field_errors_suggest_close_matches_and_protocol_reference() {
-    use crate::error::{Classified, Code};
-
     let registry = builtin::registry();
 
     for (source, expected_protocol, expected_first) in [
@@ -375,4 +379,327 @@ fn unrelated_and_overlong_unknown_fields_omit_suggestions_and_cap_at_three() {
             .contains("did you mean `tcp.flags.ack`, `tcp.flags.ae`, or `tcp.flags.cwr`?"),
         "{capped}"
     );
+}
+
+fn decoded_dns(registry: &std::sync::Arc<Registry>, names: &[&'static str]) -> DecodedPacket {
+    let mut packet = Packet::default();
+    packet.push(Ethernet {
+        source: [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc],
+        ..Default::default()
+    });
+    packet.push(Ipv4::default());
+    packet.push(Udp {
+        source_port: 53000,
+        destination_port: 53,
+        ..Default::default()
+    });
+    let mut dns = Dns::default();
+    dns.id = 0x1234;
+    dns.questions = names
+        .iter()
+        .map(|name| DnsQuestion {
+            name: DnsName::from_labels(name.split('.')).unwrap(),
+            query_type: 1,
+            class: 1,
+        })
+        .collect();
+    packet.push(dns);
+    let built = crate::build::Builder::new(registry.clone())
+        .build(packet, Addresses::default(), Default::default())
+        .unwrap();
+    crate::decode::Dissector::new(registry.clone())
+        .decode(
+            Frame::new(None, LinkType::ETHERNET, built.bytes).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+}
+
+fn decoded_raw(registry: &std::sync::Arc<Registry>, payload: &'static [u8]) -> DecodedPacket {
+    let mut packet = Packet::default();
+    packet.push(Ethernet {
+        source: [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc],
+        ..Default::default()
+    });
+    packet.push(Ipv4::default());
+    packet.push(Udp {
+        source_port: 40000,
+        destination_port: 54_321,
+        ..Default::default()
+    });
+    packet.push(Raw::new(Bytes::from_static(payload)));
+    let built = crate::build::Builder::new(registry.clone())
+        .build(packet, Addresses::default(), Default::default())
+        .unwrap();
+    crate::decode::Dissector::new(registry.clone())
+        .decode(
+            Frame::new(None, LinkType::ETHERNET, built.bytes).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn regex_matches_and_tilde_support_text_lists_mac_and_binary_payloads() {
+    let registry = builtin::registry();
+    let dns = decoded_dns(
+        &registry,
+        &["short.test", "AbCdEf0123456789xyz.Example.COM"],
+    );
+    let dns_ctx = Context::frame(&dns, 1);
+
+    for (source, expected) in [
+        (
+            r#"dns.qname matches "^[a-z0-9]{16,}\\.example\\.com\\.?$""#,
+            true,
+        ),
+        (
+            r#"dns.qname MATCHES "^[a-z0-9]{16,}\\.example\\.com\\.?$""#,
+            true,
+        ),
+        (r#"dns.qname ~ "^[a-z0-9]{16,}\\.example\\.com\\.?$""#, true),
+        (r#"dns.qname~"^short\\.test\\.?$""#, true),
+        (
+            r#"dns.qname ~ "(?-i)^[a-z0-9]{16,}\\.example\\.com\\.?$""#,
+            false,
+        ),
+        (
+            r#"dns.qname ~ "(?-i)^AbCdEf0123456789xyz\\.Example\\.COM\\.?$""#,
+            true,
+        ),
+        (
+            r#"dns.qname matches "^missing\\.example\\.com\\.?$""#,
+            false,
+        ),
+        (r#"frame.protocols matches "^DNS$""#, true),
+        (r#"frame.protocols ~ "(?-i)^DNS$""#, false),
+        (r#"frame.protocols ~ "(?-i)^dns$""#, true),
+        (r#"ethernet.source matches "(?-u)^\\x00\\x1b\\x21""#, true),
+        (r#"ethernet.source ~ "(?-u)^\\x00\\x1b\\x22""#, false),
+        (r#"ethernet.source[0:3] matches "(?-u)\\x1b\\x21$""#, true),
+    ] {
+        let filter = Filter::compile(source, &registry, Limits::default())
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(filter.matches(&dns_ctx).unwrap(), expected, "{source}");
+    }
+
+    let http = decoded_raw(&registry, b"GET /api_v1/items HTTP/1.1\r\n");
+    let http_ctx = Context::frame(&http, 2);
+    for (source, expected) in [
+        (r#"raw.bytes ~ "(?-i)^GET /[a-z0-9_]+""#, true),
+        (r#"raw.bytes ~ "(?-i)^get /[a-z0-9_]+""#, false),
+        (r#"raw.bytes matches "^get /[a-z0-9_]+""#, true),
+        (r#"!raw.bytes ~ "(?-i)^POST ""#, true),
+    ] {
+        let filter = Filter::compile(source, &registry, Limits::default())
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(filter.matches(&http_ctx).unwrap(), expected, "{source}");
+    }
+
+    let binary = decoded_raw(&registry, &[0x16, 0x03, 0x01, 0xff, 0xfe, b'A', b'b']);
+    let binary_ctx = Context::frame(&binary, 3);
+    for (source, expected) in [
+        (r#"raw.bytes ~ "(?-u)^\\x16\\x03[\\x01-\\x03]\\xff""#, true),
+        (r#"raw.bytes ~ "(?-u)^\\x16\\x03\\x04""#, false),
+        (r#"raw.bytes matches "ab""#, true),
+        (r#"raw.bytes matches "(?-i)ab""#, false),
+        (r#"raw.bytes matches "(?-i)Ab""#, true),
+    ] {
+        let filter = Filter::compile(source, &registry, Limits::default())
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(filter.matches(&binary_ctx).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn regex_rejects_non_searchable_fields_and_non_text_operands() {
+    let registry = builtin::registry();
+    for source in [
+        r#"tcp.destination_port matches "80""#,
+        r#"tcp.destination_port ~ "80""#,
+        r#"ip.src matches "^192\\.""#,
+        r#"ipv6.source ~ "^::1$""#,
+        r#"frame.truncated matches "true""#,
+        r#"dns.answers matches "example""#,
+        r#"raw.bytes matches b"GET""#,
+        "dns.qname ~ 42",
+    ] {
+        let error = Filter::compile(source, &registry, Limits::default()).unwrap_err();
+        assert!(
+            matches!(error, Error::IncompatibleLiteral { .. }),
+            "{source}: {error:?}"
+        );
+        assert_eq!(error.classification().code, Code::CliFilter, "{source}");
+    }
+
+    for source in [r#"tcp matches "foo""#, r#"tcp ~ "foo""#] {
+        let error = Filter::compile(source, &registry, Limits::default()).unwrap_err();
+        assert!(matches!(error, Error::Syntax { .. }), "{source}: {error:?}");
+        assert_eq!(error.classification().code, Code::CliFilter, "{source}");
+    }
+}
+
+#[test]
+fn regex_reports_invalid_syntax_and_unsupported_pcre_constructs_with_offset() {
+    let registry = builtin::registry();
+    for (source, expected_offset) in [
+        (r#"raw.bytes matches "(unclosed""#, 18),
+        (r#"raw.bytes ~ "(?=GET)""#, 12),
+        (r#"raw.bytes matches "(a)\\1""#, 18),
+    ] {
+        let error = Filter::compile(source, &registry, Limits::default()).unwrap_err();
+        assert_eq!(error.classification().code, Code::CliFilter, "{source}");
+        let Error::InvalidRegex { offset, message } = error else {
+            panic!("{source}: {error:?}");
+        };
+        assert_eq!(offset, expected_offset, "{source}");
+        assert!(!message.contains('\n'), "{source}: {message}");
+    }
+}
+
+#[test]
+fn regex_enforces_compile_time_size_and_nesting_limits() {
+    let registry = builtin::registry();
+
+    let small_size = Limits {
+        max_regex_size: 256,
+        ..Limits::default()
+    };
+    let error =
+        Filter::compile(r#"raw.bytes matches "[a-z]{500}""#, &registry, small_size).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::RegexSizeLimit {
+                offset: 18,
+                limit: 256
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.classification().code, Code::CliFilter);
+
+    let default_oversized = Filter::compile(
+        r#"raw.bytes ~ "[a-z]{100000}""#,
+        &registry,
+        Limits::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            default_oversized,
+            Error::RegexSizeLimit {
+                offset: 12,
+                limit: MAX_REGEX_SIZE
+            }
+        ),
+        "{default_oversized:?}"
+    );
+
+    let small_nest = Limits {
+        max_regex_nesting: 4,
+        ..Limits::default()
+    };
+    let nest_error =
+        Filter::compile(r#"raw.bytes matches "(((((a)))))""#, &registry, small_nest).unwrap_err();
+    assert!(
+        matches!(
+            nest_error,
+            Error::RegexNestingLimit {
+                offset: 18,
+                limit: 4
+            }
+        ),
+        "{nest_error:?}"
+    );
+    assert_eq!(nest_error.classification().code, Code::CliFilter);
+
+    let deep = format!(
+        r#"raw.bytes ~ "{}a{}""#,
+        "(".repeat(MAX_REGEX_NESTING as usize + 1),
+        ")".repeat(MAX_REGEX_NESTING as usize + 1)
+    );
+    let default_nested = Filter::compile(&deep, &registry, Limits::default()).unwrap_err();
+    assert!(
+        matches!(
+            default_nested,
+            Error::RegexNestingLimit {
+                offset: 12,
+                limit: MAX_REGEX_NESTING
+            }
+        ),
+        "{default_nested:?}"
+    );
+
+    assert!(Limits::default().validate().is_ok());
+
+    let bad_size = Limits {
+        max_regex_size: MAX_REGEX_SIZE + 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        bad_size.validate().unwrap_err(),
+        Error::InvalidRegexSizeLimit { .. }
+    ));
+
+    let bad_nest = Limits {
+        max_regex_nesting: MAX_REGEX_NESTING + 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        bad_nest.validate().unwrap_err(),
+        Error::InvalidRegexNestingLimit { .. }
+    ));
+}
+
+#[test]
+fn regex_terms_share_one_compiled_size_budget() {
+    let registry = builtin::registry();
+    let term = r#"raw.bytes ~ "[a-z]{500}""#;
+    Filter::compile(term, &registry, Limits::default()).unwrap();
+
+    let source = vec![term; 64].join(" || ");
+    let error = Filter::compile(&source, &registry, Limits::default()).unwrap_err();
+    let Error::RegexSizeLimit { offset, limit } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(limit, MAX_REGEX_SIZE);
+    let first_pattern = term.find('"').unwrap();
+    assert!(offset > first_pattern, "{offset}");
+    assert_eq!(&source[offset..offset + 13], r#""[a-z]{500}" "#);
+}
+
+#[test]
+fn regex_evaluates_adversarial_backtracking_pattern_in_linear_time() {
+    let registry = builtin::registry();
+    let mut payload = vec![b'a'; 4096];
+    payload.push(b'c');
+
+    let mut packet = Packet::default();
+    packet.push(Ethernet::default());
+    packet.push(Ipv4::default());
+    packet.push(Udp {
+        source_port: 40000,
+        destination_port: 54_321,
+        ..Default::default()
+    });
+    packet.push(Raw::new(Bytes::from(payload)));
+    let built = crate::build::Builder::new(registry.clone())
+        .build(packet, Addresses::default(), Default::default())
+        .unwrap();
+    let decoded = crate::decode::Dissector::new(registry.clone())
+        .decode(
+            Frame::new(None, LinkType::ETHERNET, built.bytes).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    let context = Context::frame(&decoded, 1);
+
+    let filter = Filter::compile(
+        r#"raw.bytes matches "(a+)+b""#,
+        &registry,
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(!filter.matches(&context).unwrap());
 }

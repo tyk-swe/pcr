@@ -36,6 +36,16 @@ pub enum Error {
     SetMemberLimit { limit: usize },
     #[error("display filter set-member limit {value} exceeds stable maximum {maximum}")]
     InvalidSetMemberLimit { value: usize, maximum: usize },
+    #[error("display filter regex size limit {value} exceeds stable maximum {maximum}")]
+    InvalidRegexSizeLimit { value: usize, maximum: usize },
+    #[error("display filter regex nesting limit {value} exceeds stable maximum {maximum}")]
+    InvalidRegexNestingLimit { value: u32, maximum: u32 },
+    #[error("invalid display filter regex at byte {offset}: {message}")]
+    InvalidRegex { offset: usize, message: String },
+    #[error("display filter regex at byte {offset} exceeds the compiled regex budget {limit}")]
+    RegexSizeLimit { offset: usize, limit: usize },
+    #[error("display filter regex at byte {offset} exceeds nesting limit {limit}")]
+    RegexNestingLimit { offset: usize, limit: u32 },
     #[error("display filter syntax error at byte {offset}: {message}")]
     Syntax { offset: usize, message: String },
     #[error("{}", format_unknown_field(path, *offset, suggestions, *protocol))]
@@ -173,9 +183,17 @@ impl Classified for Error {
             | Self::SetMemberLimit { .. }
             | Self::InvalidNestingLimit { .. }
             | Self::InvalidTermLimit { .. }
-            | Self::InvalidSetMemberLimit { .. } => {
+            | Self::InvalidSetMemberLimit { .. }
+            | Self::InvalidRegexSizeLimit { .. }
+            | Self::InvalidRegexNestingLimit { .. } => {
                 cli_filter("simplify the filter to fit the stable bounds")
             }
+            Self::InvalidRegex { .. } => cli_filter(
+                "fix the regular expression syntax; linear-time patterns do not support lookarounds or backreferences",
+            ),
+            Self::RegexSizeLimit { .. } | Self::RegexNestingLimit { .. } => cli_filter(
+                "simplify the regular expression or reduce repetition and nesting to fit the configured regex limits",
+            ),
             Self::Empty | Self::Syntax { .. } => cli_filter(
                 "check the filter syntax; see `packetcraftr reference topics filters` for syntax and examples",
             ),

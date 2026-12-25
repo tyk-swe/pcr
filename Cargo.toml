@@ -50,6 +50,10 @@ md5 = { package = "md-5", version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 # Linear-time substring search for the display-filter `contains` operator.
 memchr = { version = "2.8.3", default-features = false, features = ["alloc"] }
+# Linear-time regular expressions for the display-filter `matches` / `~` operator. The meta
+# engine reports compiled heap size, which bounds the regex memory one filter can retain.
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "dfa-build", "dfa-search", "perf-literal", "unicode-case", "unicode-perl", "unicode-word-boundary"] }
+regex-syntax = { version = "0.8.12", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
 tempfile = "3.27.0"

@@ -98,38 +98,6 @@ pub enum PortSpec {
     RangeInclusive { start: u16, end: u16 },
 }
 
-/// Expands selections in first-seen order, deduplicating without charging
-/// repeats. Stops before adding a distinct port beyond `max_ports`.
-pub fn select_ports(
-    specs: impl IntoIterator<Item = PortSpec>,
-    max_ports: usize,
-) -> Result<Vec<u16>, Error> {
-    let mut ports: Vec<u16> = Vec::new();
-    let mut seen: HashSet<u16> = HashSet::new();
-    for spec in specs {
-        let (start, end) = match spec {
-            PortSpec::Single(port) => (port, port),
-            PortSpec::RangeInclusive { start, end } => (start, end),
-        };
-        for port in start..=end {
-            if !seen.insert(port) {
-                continue;
-            }
-            if ports.len() >= max_ports {
-                return Err(Error::InvalidLimit {
-                    field: "ports",
-                    value: u64::try_from(ports.len())
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(1),
-                    reason: format!("exceeds max_ports={max_ports}"),
-                });
-            }
-            ports.push(port);
-        }
-    }
-    Ok(ports)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub max_in_flight: usize,

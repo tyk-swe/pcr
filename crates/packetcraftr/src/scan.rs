@@ -54,7 +54,7 @@ pub use report::{
     Aggregate, Attribution, Classification, ClassificationCounts, Collector, Endpoint, Event,
     PendingEvidence, ProbeEvidence, Report, Rtt, SentProbe, Unattributed,
 };
-pub use request::{Limits, PortSpec, Request, select_ports};
+pub use request::{Limits, PortSpec, Request};
 pub use sctp::SctpScan;
 pub use selection::{
     MAX_PORT_TERMS, PortSelection, Selected, Selector, Term, select_endpoints,

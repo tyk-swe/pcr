@@ -31,6 +31,7 @@ pub(crate) struct WorkflowExchange<'o, 'm, 'md, 's, 'sd, 'p> {
     pub(crate) stop: Option<&'s mut WorkflowStopPredicate<'sd>>,
     pub(crate) pinned: Option<&'p mut Option<crate::route::Plan>>,
     pub(crate) authoritative_matcher: bool,
+    pub(crate) indexed_workflow_matcher: bool,
 }
 
 impl<'o> WorkflowExchange<'o, '_, '_, '_, '_, '_> {
@@ -42,6 +43,7 @@ impl<'o> WorkflowExchange<'o, '_, '_, '_, '_, '_> {
             stop: None,
             pinned: None,
             authoritative_matcher: false,
+            indexed_workflow_matcher: false,
         }
     }
 
@@ -64,6 +66,7 @@ impl<'o> WorkflowExchange<'o, '_, '_, '_, '_, '_> {
             stop: None,
             pinned: None,
             authoritative_matcher: false,
+            indexed_workflow_matcher: false,
         }
     }
 }
@@ -80,6 +83,7 @@ impl<'o, 'm, 'md, 's, 'sd, 'p> WorkflowExchange<'o, 'm, 'md, 's, 'sd, 'p> {
             stop: self.stop,
             pinned: self.pinned,
             authoritative_matcher: self.authoritative_matcher,
+            indexed_workflow_matcher: self.indexed_workflow_matcher,
         }
     }
 
@@ -94,7 +98,13 @@ impl<'o, 'm, 'md, 's, 'sd, 'p> WorkflowExchange<'o, 'm, 'md, 's, 'sd, 'p> {
             stop: self.stop,
             pinned: self.pinned,
             authoritative_matcher: true,
+            indexed_workflow_matcher: self.indexed_workflow_matcher,
         }
+    }
+
+    pub(crate) fn with_indexed_matcher(mut self) -> Self {
+        self.indexed_workflow_matcher = true;
+        self
     }
 
     pub(crate) fn with_stop<'s2, 'sd2>(
@@ -108,6 +118,7 @@ impl<'o, 'm, 'md, 's, 'sd, 'p> WorkflowExchange<'o, 'm, 'md, 's, 'sd, 'p> {
             stop,
             pinned: self.pinned,
             authoritative_matcher: self.authoritative_matcher,
+            indexed_workflow_matcher: self.indexed_workflow_matcher,
         }
     }
 
@@ -122,6 +133,7 @@ impl<'o, 'm, 'md, 's, 'sd, 'p> WorkflowExchange<'o, 'm, 'md, 's, 'sd, 'p> {
             stop: self.stop,
             pinned: Some(pinned),
             authoritative_matcher: self.authoritative_matcher,
+            indexed_workflow_matcher: self.indexed_workflow_matcher,
         }
     }
 }
@@ -180,6 +192,7 @@ impl<P: PacketProviders, K: Clock> Client<P, K> {
             stop,
             pinned,
             authoritative_matcher,
+            indexed_workflow_matcher,
         } = exchange;
         let prepared = match input {
             ExchangeInput::Step(step) => self.prepare_step(step, operation)?,
@@ -201,6 +214,9 @@ impl<P: PacketProviders, K: Clock> Client<P, K> {
         let mut transaction = self.arm_capture(prepared, operation)?;
         if authoritative_matcher {
             transaction.captured.authoritative_matcher = true;
+        }
+        if indexed_workflow_matcher {
+            transaction.captured.indexed_workflow_matcher = true;
         }
         let response_deadline = transaction.window.ends_at();
         let mut observed = Observed::default();

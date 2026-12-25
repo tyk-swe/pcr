@@ -258,6 +258,7 @@ impl<C: Session> Transaction<C> {
         })?);
         let request_index = self.sent.len();
         self.sent.push(Arc::clone(&sent));
+        self.captured.sync_sent(&self.sent, &self.registry);
         emit(Event::Sent {
             request_index,
             sent,

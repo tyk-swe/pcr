@@ -10,6 +10,7 @@ mod engine;
 mod error;
 mod evidence;
 mod executor;
+mod index;
 mod plan;
 mod report;
 mod request;

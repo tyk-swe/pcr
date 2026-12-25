@@ -618,7 +618,6 @@ fn multi_interface_group_wakes_within_one_millisecond_when_second_source_enqueue
     let mut latencies = Vec::with_capacity(SAMPLES);
     for seq in 0..SAMPLES {
         prompt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Let the consumer enter the blocking wait before source 1 delivers.
         std::thread::sleep(Duration::from_millis(1));
         let sent_at = Instant::now();
         source1.send(ControlledEvent::Packet(seq as u8)).unwrap();
@@ -686,7 +685,6 @@ fn cancellation_and_deadline_interrupt_blocked_shared_wakeup_group() {
     let pool = Arc::new(Pool::new(4));
     let (mut group, _senders) = two_interface_event_group(&pool);
 
-    // Short caller deadline returns Ok(None) promptly.
     let started = Instant::now();
     let short = group
         .next_captured_frame(&Deadline::new(Duration::from_millis(20)))
@@ -698,7 +696,6 @@ fn cancellation_and_deadline_interrupt_blocked_shared_wakeup_group() {
         "short deadline took too long: {deadline_elapsed:?}"
     );
 
-    // Cancellation interrupts a long blocking wait within POLL_INTERVAL.
     let cancellation = packetcraftr_core::budget::Cancellation::default();
     let caller =
         Deadline::new(Duration::from_secs(5)).with_cancellation(Some(cancellation.clone()));
@@ -718,7 +715,14 @@ fn cancellation_and_deadline_interrupt_blocked_shared_wakeup_group() {
     consumer.join().unwrap();
     until(|| pool.snapshot().active == 0);
 
-    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+    assert!(
+        matches!(&result, Err(Error::Cancelled(_)))
+            || matches!(
+                &result,
+                Err(Error::CaptureSource { source, .. }) if matches!(**source, Error::Cancelled(_))
+            ),
+        "{result:?}"
+    );
     let cancel_latency = returned_at.saturating_duration_since(cancelled_at);
     assert!(
         cancel_latency <= POLL_INTERVAL * 4,

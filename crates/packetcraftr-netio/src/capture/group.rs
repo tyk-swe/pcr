@@ -40,12 +40,9 @@ impl WakeupSignal {
 
     pub(crate) fn wait_timeout(&self, observed: u64, timeout: Duration) {
         let generation = crate::workers::lock(&self.generation);
-        if *generation != observed {
-            return;
-        }
         let _ = self
             .changed
-            .wait_timeout(generation, timeout)
+            .wait_timeout_while(generation, timeout, |current| *current == observed)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }

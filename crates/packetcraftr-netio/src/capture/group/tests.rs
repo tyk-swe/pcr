@@ -571,7 +571,6 @@ fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
         .unwrap();
     group.wait_ready(&deadline).unwrap();
 
-    // Round-robin fairness when both sources have frames queued.
     q0.push(10);
     q0.push(11);
     q1.push(20);
@@ -584,8 +583,6 @@ fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
         .collect();
     assert_eq!(delivered, [(0, 10), (1, 20), (0, 11), (1, 21)]);
 
-    // When idle, source 1 wakes the blocked receiver without ever issuing a
-    // blocking poll against idle source 0.
     let producer_q1 = Arc::clone(&q1);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -666,4 +663,19 @@ fn mixed_group_falls_back_to_poll_slice_when_any_source_declines_shared_wakeup()
     assert_eq!(captured.source, 1);
     assert_eq!(captured.frame.bytes().as_ref(), &[42]);
     assert!(blocking_polls.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn wakeup_signal_skips_the_wait_after_a_missed_notification_and_otherwise_sleeps() {
+    let signal = WakeupSignal::default();
+    let observed = signal.snapshot();
+    signal.notify();
+    let started = Instant::now();
+    signal.wait_timeout(observed, Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let current = signal.snapshot();
+    let started = Instant::now();
+    signal.wait_timeout(current, Duration::from_millis(20));
+    assert!(started.elapsed() >= Duration::from_millis(20));
 }

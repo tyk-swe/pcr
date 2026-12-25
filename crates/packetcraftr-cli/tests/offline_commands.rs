@@ -365,24 +365,25 @@ fn frame_text_shows_bytes_only_when_verbose_or_as_a_field_tree() {
         assert_success(&run(&args), &args)
     };
 
-    let summary = read(&[]);
-    assert!(!summary.contains(&first_row_prefix), "{summary}");
-    let verbose = read(&["-v"]);
+    let undecoded = read(&["--no-dissect"]);
+    assert!(!undecoded.contains(&first_row_prefix), "{undecoded}");
+    assert!(!undecoded.contains("layers="), "{undecoded}");
+    let undecoded_verbose = read(&["--no-dissect", "-v"]);
     assert!(
-        verbose.starts_with(&format!("{}\n{first_row_prefix}", summary.trim_end())),
-        "{verbose}"
+        undecoded_verbose.starts_with(&format!("{}\n{first_row_prefix}", undecoded.trim_end())),
+        "{undecoded_verbose}"
     );
     assert!(
-        verbose.lines().all(|line| line.len() <= 80),
-        "expected every line <= 80 cols:\n{verbose}"
+        undecoded_verbose.lines().all(|line| line.len() <= 80),
+        "expected every line <= 80 cols:\n{undecoded_verbose}"
     );
 
-    let decoded = read(&["--dissect"]);
+    let decoded = read(&[]);
     assert!(decoded.contains("  dns answer: "), "{decoded}");
     assert!(!decoded.contains(&first_row_prefix), "{decoded}");
     assert!(!decoded.contains("Decoded fields:"), "{decoded}");
 
-    let decoded_verbose = read(&["--dissect", "-v"]);
+    let decoded_verbose = read(&["-v"]);
     assert!(
         decoded_verbose.contains(&first_row_prefix),
         "{decoded_verbose}"
@@ -400,10 +401,109 @@ fn frame_text_shows_bytes_only_when_verbose_or_as_a_field_tree() {
         "expected structured key-value text, not JSON:\n{decoded_verbose}"
     );
 
-    let tree = read(&["--dissect", "--tree"]);
+    let tree = read(&["--tree"]);
     assert!(tree.contains(&first_row_prefix), "{tree}");
     assert!(!tree.contains("  dns answer: "), "{tree}");
     assert!(!tree.contains("Decoded fields:"), "{tree}");
+}
+
+#[test]
+fn files_read_text_defaults_to_dissected_summaries_and_supports_tree_and_no_dissect() {
+    let path = capture_path("http-stream.pcap");
+    let capture = path.to_string_lossy().into_owned();
+    let read = |extra: &[&str]| {
+        let args = [&["files", "read", capture.as_str()], extra].concat();
+        assert_success(&run(&args), &args)
+    };
+
+    let default_text = read(&[]);
+    for line in default_text.lines() {
+        assert_eq!(line, line.trim_end(), "trailing whitespace on: {line:?}");
+    }
+    assert!(default_text.contains("1.000000000"), "{default_text}");
+    assert!(default_text.contains("dlt=ipv4"), "{default_text}");
+    assert!(
+        default_text.contains("caplen=40 wirelen=40"),
+        "{default_text}"
+    );
+    assert!(
+        default_text.contains("192.0.2.1:40000 -> 198.51.100.2:80"),
+        "{default_text}"
+    );
+    assert!(default_text.contains("TCP [SYN]"), "{default_text}");
+    assert!(default_text.contains("HTTP HTTP/1.1 200"), "{default_text}");
+
+    let explicit_dissect = read(&["--dissect"]);
+    assert_eq!(explicit_dissect, default_text);
+
+    let tree = read(&["--tree"]);
+    assert!(tree.contains("1: 0: ipv4"), "{tree}");
+    assert!(tree.contains("  source = 192.0.2.1"), "{tree}");
+
+    let no_dissect = read(&["--no-dissect"]);
+    assert!(
+        no_dissect.contains("1.000000000 dlt=ipv4 caplen=40 wirelen=40"),
+        "{no_dissect}"
+    );
+    assert!(!no_dissect.contains("layers="), "{no_dissect}");
+    for line in no_dissect.lines() {
+        assert_eq!(line, line.trim_end(), "trailing whitespace on: {line:?}");
+    }
+
+    let ndjson_args = ["--output", "ndjson", "files", "read", capture.as_str()];
+    let ndjson = assert_success(&run(&ndjson_args), &ndjson_args);
+    let first_frame: serde_json::Value =
+        serde_json::from_str(ndjson.lines().next().expect("frame record")).expect("valid JSON");
+    assert!(
+        first_frame["result"].get("decoded").is_none(),
+        "NDJSON without --dissect must not decode: {first_frame}"
+    );
+}
+
+#[test]
+fn packet_dissect_text_appends_concise_layer_summaries() {
+    let build_args = [
+        "--output",
+        "raw",
+        "packet",
+        "build",
+        "--packet",
+        "ipv4(src=192.0.2.1,dst=198.51.100.2,ttl=64)/icmpv4(type=8,code=0,identifier=42,sequence=7)",
+    ];
+    let built = run(&build_args);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let dissect_args = ["packet", "dissect", "--link-type", "ipv4"];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_packetcraftr"))
+        .args(dissect_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn packetcraftr packet dissect");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(&built.stdout)
+            .expect("write packet bytes");
+    }
+    let output = child.wait_with_output().expect("wait for packet dissect");
+    let text = assert_success(&output, &dissect_args);
+    assert!(
+        text.contains("0: ipv4 192.0.2.1 -> 198.51.100.2 ttl=64"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1: icmpv4 echo-request type=8 code=0 id=42 seq=7"),
+        "{text}"
+    );
 }
 
 #[test]

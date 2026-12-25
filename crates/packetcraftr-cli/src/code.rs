@@ -30,8 +30,6 @@ pub(crate) const CliStreamNotPresent: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.stream_not_present");
 pub(crate) const CliTopic: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.topic");
-pub(crate) const CliTreeRequiresDissect: packetcraftr_core::error::Code =
-    packetcraftr_core::error::Code::new("cli.tree_requires_dissect");
 pub(crate) const CliTreeUnsupportedFormat: packetcraftr_core::error::Code =
     packetcraftr_core::error::Code::new("cli.tree_unsupported_format");
 pub(crate) const InternalCaptureFiles: packetcraftr_core::error::Code =

@@ -171,7 +171,7 @@ pub(crate) fn batched<T>(
     invocation: &Invocation,
     run: impl FnOnce(&Invocation) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
-    batch(invocation, run, styled_stdout)
+    batch(invocation, run, buffered_styled_stdout)
 }
 
 pub(crate) fn batched_raw<T>(
@@ -225,7 +225,7 @@ pub(super) fn write_rendered(invocation: &Invocation, rendered: &str) -> Result<
         .map_err(WriteError::Interrupted)?;
     let written = match invocation.stdout_batch() {
         None => write_terminated(&mut styled_stdout(), rendered),
-        Some(mut pending) => hold_line(&mut pending, rendered, styled_stdout),
+        Some(mut pending) => hold_line(&mut pending, rendered, buffered_styled_stdout),
     };
     written.map_err(WriteError::Write)
 }
@@ -248,10 +248,23 @@ fn write_batch(pending: &mut Vec<u8>, mut stdout: impl Write) -> io::Result<()> 
     written
 }
 
-fn styled_stdout() -> anstream::AutoStream<io::StdoutLock<'static>> {
+fn stdout_color_choice() -> anstream::ColorChoice {
     static CHOICE: std::sync::LazyLock<anstream::ColorChoice> =
         std::sync::LazyLock::new(|| anstream::stdout().current_choice());
-    anstream::AutoStream::new(io::stdout(), *CHOICE).lock()
+    *CHOICE
+}
+
+fn styled_stdout() -> anstream::AutoStream<io::StdoutLock<'static>> {
+    anstream::AutoStream::new(io::stdout(), stdout_color_choice()).lock()
+}
+
+fn buffered_styled_stdout() -> anstream::AutoStream<Box<dyn Write>> {
+    let choice = anstream::AutoStream::new(io::stdout(), stdout_color_choice()).current_choice();
+    let writer: Box<dyn Write> = Box::new(io::BufWriter::with_capacity(
+        BATCH_BYTES * 2,
+        io::stdout().lock(),
+    ));
+    anstream::AutoStream::new(writer, choice)
 }
 
 pub(super) fn write_terminated(writer: &mut impl Write, rendered: &str) -> io::Result<()> {

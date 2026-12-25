@@ -323,3 +323,35 @@ fn capture_csv_zero_match_emits_only_header_to_stdout() {
         b"frame.number,ip.src\r\n"
     );
 }
+
+#[test]
+fn capture_tree_implies_dissect_in_text_mode_and_rejects_non_text() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    let parsed = Wrapper::try_parse_from(["test", "--interface", "1", "--tree"]).unwrap();
+    assert!(!parsed.args.dissect);
+    assert!(parsed.args.tree.tree);
+    assert!(validate_output(&parsed.args, Format::Text).is_ok());
+    let non_text = validate_output(&parsed.args, Format::Ndjson).unwrap_err();
+    assert_eq!(
+        non_text.classification.code,
+        crate::code::CliTreeUnsupportedFormat
+    );
+
+    let registry = Arc::new(Registry::default());
+    let decoding = Decoding::prepare(
+        parsed.args.dissect || parsed.args.tree.tree,
+        false,
+        None,
+        &registry,
+        65535,
+    )
+    .unwrap();
+    assert!(decoding.is_some());
+}

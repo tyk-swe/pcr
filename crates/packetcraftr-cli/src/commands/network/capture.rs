@@ -125,7 +125,7 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         ));
     }
     let mut decoding = Decoding::prepare(
-        args.dissect,
+        args.dissect || args.tree.tree,
         projector.is_some(),
         args.filter.as_deref(),
         &registry,
@@ -233,17 +233,6 @@ fn validate_output(args: &Args, format: Format) -> Result<Compression, CliError>
         }
         compression
     };
-    if args.tree.tree && !args.dissect {
-        return Err(CliError::from_classification(
-            packetcraftr_core::error::Classification::new(
-                crate::code::CliTreeRequiresDissect,
-                Kind::Usage,
-                Some("add --dissect to show each frame's layers as a tree"),
-            ),
-            "--tree requires --dissect",
-            Vec::new(),
-        ));
-    }
     args.tree.validate_format(format)?;
     if args.dissect && !matches!(format, Format::Text | Format::Ndjson) {
         return Err(CliError::from_classification(

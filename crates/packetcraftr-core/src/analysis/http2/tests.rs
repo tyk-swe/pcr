@@ -2658,3 +2658,151 @@ fn retained_budget_enforces_frame_issue_and_connection_charges() {
     );
     assert_eq!(with_finish - before_finish, connection_headroom);
 }
+
+#[test]
+fn body_sink_streams_unpadded_concurrent_data_and_propagates_errors() {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    const PADDED: u8 = 0x8;
+
+    type CapturedBodies = BTreeMap<(u32, u64), (Option<Vec<u8>>, Vec<u8>)>;
+    let captured: Rc<RefCell<CapturedBodies>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let sink_captured = Rc::clone(&captured);
+
+    let mut harness = rig();
+    harness.collector = harness.collector.with_body_sink(move |chunk| {
+        let mut map = sink_captured.borrow_mut();
+        let entry = map
+            .entry((chunk.http2_stream_id, chunk.message_index))
+            .or_insert_with(|| (chunk.request_target.map(<[u8]>::to_vec), Vec::new()));
+        entry.1.extend_from_slice(chunk.bytes);
+        Ok(())
+    });
+    handshake(&mut harness);
+
+    let mut req1 = vec![0x82, 0x86];
+    req1.extend_from_slice(&literal(b":path", b"/files/alpha.bin"));
+    req1.extend_from_slice(&authority(b"example.test"));
+    let mut req3 = vec![0x82, 0x86];
+    req3.extend_from_slice(&literal(b":path", b"/files/beta.txt"));
+    req3.extend_from_slice(&authority(b"example.test"));
+
+    harness.send(&frame(HEADERS, END_HEADERS | END_STREAM, 1, &req1));
+    harness.send(&frame(HEADERS, END_HEADERS | END_STREAM, 3, &req3));
+    harness.recv(&frame(HEADERS, END_HEADERS, 1, &response_headers()));
+    harness.recv(&frame(HEADERS, END_HEADERS, 3, &response_headers()));
+
+    // Padded DATA on stream 1: pad_len=4, data=b"ALPH", 4 zero pad bytes.
+    let mut padded_1 = vec![4u8];
+    padded_1.extend_from_slice(b"ALPH");
+    padded_1.extend_from_slice(&[0u8; 4]);
+    harness.recv(&frame(DATA, PADDED, 1, &padded_1));
+
+    // Unpadded DATA on stream 3, interleaved with stream 1.
+    harness.recv(&frame(DATA, 0, 3, b"BETA-1-"));
+    harness.recv(&frame(DATA, END_STREAM, 1, b"A-END"));
+    let mut padded_3 = vec![2u8];
+    padded_3.extend_from_slice(b"2");
+    padded_3.extend_from_slice(&[0u8; 2]);
+    harness.recv(&frame(DATA, PADDED | END_STREAM, 3, &padded_3));
+
+    let (_events, summary) = harness.finish();
+    assert_eq!(summary.complete_messages, 4);
+
+    let map = captured.borrow();
+    assert_eq!(map.len(), 2);
+    let stream1 = map.iter().find(|((sid, _), _)| *sid == 1).unwrap().1;
+    let stream3 = map.iter().find(|((sid, _), _)| *sid == 3).unwrap().1;
+    assert_eq!(stream1.0.as_deref(), Some(b"/files/alpha.bin".as_slice()));
+    assert_eq!(stream1.1, b"ALPHA-END");
+    assert_eq!(stream3.0.as_deref(), Some(b"/files/beta.txt".as_slice()));
+    assert_eq!(stream3.1, b"BETA-1-2");
+
+    // Verify sink errors abort processing cleanly.
+    let mut failing = rig();
+    failing.collector = failing.collector.with_body_sink(|_| {
+        Err(crate::error::BoundaryError::new(
+            "budget exceeded",
+            crate::error::Classification::new(
+                crate::error::Code::InternalHttp2Failed,
+                crate::error::Kind::Policy,
+                None,
+            ),
+            Vec::new(),
+        ))
+    });
+    handshake(&mut failing);
+    failing.send(&frame(
+        HEADERS,
+        END_HEADERS | END_STREAM,
+        1,
+        &request_headers(),
+    ));
+    failing.recv(&frame(HEADERS, END_HEADERS, 1, &response_headers()));
+    let err = failing
+        .send_on(flow().reverse(), &frame(DATA, END_STREAM, 1, b"boom"), 0)
+        .expect_err("sink error should propagate");
+    assert!(
+        matches!(err, Error::Output(ref inner) if inner.to_string().contains("budget exceeded"))
+    );
+}
+
+#[test]
+fn request_path_retention_is_opt_in_and_early_response_keeps_request_meta() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    type CapturedChunk = (u32, Option<Vec<u8>>, Option<Vec<u8>>, Vec<u8>);
+
+    let mut default_rig = rig();
+    handshake(&mut default_rig);
+    let mut req = vec![0x83, 0x86]; // :method POST, :scheme http
+    req.extend_from_slice(&literal(b":path", b"/uploads/item.bin"));
+    req.extend_from_slice(&authority(b"example.test"));
+    default_rig.send(&frame(HEADERS, END_HEADERS, 1, &req));
+
+    let mut push = 2u32.to_be_bytes().to_vec();
+    push.extend_from_slice(&request_headers());
+    default_rig.recv(&frame(PUSH_PROMISE, END_HEADERS, 1, &push));
+
+    let conn = default_rig.collector.connections.values().next().unwrap();
+    let connection::Phase::Active(active) = &conn.phase else {
+        panic!("expected active HTTP/2 connection");
+    };
+    assert!(
+        active.streams.open_get(1).unwrap().path.is_none(),
+        "request stream path must not be retained without a body sink"
+    );
+    assert!(
+        active.streams.open_get(2).unwrap().path.is_none(),
+        "promised stream path must not be retained without a body sink"
+    );
+
+    let captured: Rc<RefCell<Vec<CapturedChunk>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink_captured = Rc::clone(&captured);
+    let mut sink_rig = rig();
+    sink_rig.collector = sink_rig.collector.with_body_sink(move |chunk| {
+        sink_captured.borrow_mut().push((
+            chunk.http2_stream_id,
+            chunk.request_method.map(<[u8]>::to_vec),
+            chunk.request_target.map(<[u8]>::to_vec),
+            chunk.bytes.to_vec(),
+        ));
+        Ok(())
+    });
+    handshake(&mut sink_rig);
+    sink_rig.send(&frame(HEADERS, END_HEADERS, 1, &req));
+    sink_rig.recv(&frame(HEADERS, END_HEADERS, 1, &response_headers()));
+    sink_rig.recv(&frame(DATA, END_STREAM, 1, b"early-resp"));
+
+    let chunks = captured.borrow();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].0, 1);
+    assert_eq!(chunks[0].1.as_deref(), Some(b"POST".as_slice()));
+    assert_eq!(
+        chunks[0].2.as_deref(),
+        Some(b"/uploads/item.bin".as_slice())
+    );
+    assert_eq!(chunks[0].3, b"early-resp");
+}

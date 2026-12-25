@@ -1139,6 +1139,33 @@
       },
       "additionalProperties": true
     },
+    "exportedObjects": {
+      "type": "object",
+      "required": [
+        "manifest",
+        "count",
+        "bytes",
+        "paths"
+      ],
+      "properties": {
+        "manifest": {
+          "type": "string"
+        },
+        "count": {
+          "$ref": "#/$defs/uint64"
+        },
+        "bytes": {
+          "$ref": "#/$defs/uint64"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
     "fieldValue": {
       "oneOf": [
         {

@@ -28,13 +28,13 @@ pub use limits::{
     MAX_TABLE_BYTES,
 };
 pub use model::{
-    Certainty, Connection, Event, Frame, FrameBody, Header, Issue, IssueScope, Message,
+    BodyChunk, Certainty, Connection, Event, Frame, FrameBody, Header, Issue, IssueScope, Message,
     MessageKind, PeerSettings, Startup, Status, Summary,
 };
 
 use crate::budget::Deadline;
 use crate::error::BoundaryError;
-use budget::{Budget, Context};
+use budget::{BodySink, Budget, Context};
 use connection::ConnectionState;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,6 +63,7 @@ struct Resources {
     app_limits: application::Limits,
     limits: Limits,
     budget: Budget,
+    body_sink: Option<BodySink>,
 }
 
 impl Resources {
@@ -77,6 +78,7 @@ impl Resources {
             deadline,
             budget: &mut self.budget,
             out,
+            body_sink: self.body_sink.as_mut(),
         }
     }
 }
@@ -165,12 +167,21 @@ impl Collector {
                 app_limits: application,
                 limits,
                 budget: Budget::new(application),
+                body_sink: None,
             },
             tcp: TcpStreamFilter::new(ports, application),
             connections: BTreeMap::new(),
             flows: FlowRegistry::default(),
             failed: false,
         })
+    }
+
+    pub fn with_body_sink(
+        mut self,
+        sink: impl FnMut(BodyChunk<'_>) -> Result<(), BoundaryError> + 'static,
+    ) -> Self {
+        self.resources.body_sink = Some(Box::new(sink));
+        self
     }
 
     pub fn scopes(&self) -> impl Iterator<Item = &Definition> {

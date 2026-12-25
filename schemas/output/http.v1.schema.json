@@ -125,6 +125,9 @@
         },
         "ip_reassembly": {
           "$ref": "urn:packetcraftr:output:common:v1#/$defs/ipReassemblyReport"
+        },
+        "exported_objects": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/exportedObjects"
         }
       },
       "additionalProperties": true
@@ -270,6 +273,9 @@
           "items": {
             "$ref": "urn:packetcraftr:output:common:v1#/$defs/applicationSource"
           }
+        },
+        "exported_object": {
+          "type": "string"
         }
       },
       "additionalProperties": true
@@ -323,6 +329,9 @@
           "items": {
             "$ref": "#/$defs/httpIssue"
           }
+        },
+        "exported_objects": {
+          "$ref": "urn:packetcraftr:output:common:v1#/$defs/exportedObjects"
         }
       },
       "additionalProperties": true

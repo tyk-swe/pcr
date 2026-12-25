@@ -4,16 +4,18 @@
 //! DATA payload validation, stream flow control, and message body retention.
 
 use super::super::{ActiveState, Context, Evidence, Fault, Reporter, StepAbort, StepResult};
-use crate::analysis::http2::model::{Certainty, IssueScope, Status};
+use crate::analysis::http2::model::{BodyChunk, Certainty, IssueScope, Status};
 use crate::analysis::http2::side::Side;
 use crate::analysis::http2::stream::Phase as StreamPhase;
 use crate::analysis::http2::{Error, IssueCode};
+use bytes::Bytes;
 
 pub(super) struct DataHead {
     pub(super) side: Side,
     pub(super) stream_id: u32,
     pub(super) length: u32,
     pub(super) data_bytes: u64,
+    pub(super) data: Bytes,
     pub(super) end_stream: bool,
 }
 
@@ -314,6 +316,7 @@ impl ActiveState {
             side,
             stream_id,
             data_bytes,
+            data,
             end_stream,
             ..
         } = head;
@@ -404,6 +407,23 @@ impl ActiveState {
                 )
                 .with_evidence(evidence.wire, evidence.sources),
             );
+        }
+        if !data.is_empty() && context.has_body_sink() {
+            let content_disposition = msg
+                .headers
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case(b"content-disposition"))
+                .map(|header| header.value.as_ref());
+            context.emit_body(BodyChunk {
+                message_index: msg.index,
+                stream: reporter.stream,
+                generation: reporter.generation,
+                http2_stream_id: stream_id,
+                request_method: stream.method.as_deref(),
+                request_target: stream.path.as_deref(),
+                content_disposition,
+                bytes: &data,
+            })?;
         }
         if let Some(sources) = evidence.sources {
             context.track(&mut msg.charge, &sources)?;

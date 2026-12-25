@@ -53,6 +53,12 @@ pub(super) fn render_message(
         )?;
         crate::terminal::write_details(invocation, presentation, "Provenance", &message.sources)?;
     }
+    if let Some(path) = &message.exported_object {
+        write_stdout_line(
+            invocation,
+            format_args!("  exported object: {}", escaped(path)),
+        )?;
+    }
     if let Some(error) = &message.error {
         write_stdout_line(invocation, format_args!("  error: {error}"))?;
     }
@@ -80,5 +86,17 @@ pub(super) fn render_complete(
             complete.summary.malformed_messages,
             complete.summary.requests_without_final_response
         ),
-    )
+    )?;
+    if let Some(exported) = &complete.exported_objects {
+        write_summary_line(
+            invocation,
+            format_args!(
+                "exported {} HTTP/1 object(s) ({} bytes), manifest: {}",
+                exported.count,
+                exported.bytes,
+                escaped(&exported.manifest),
+            ),
+        )?;
+    }
+    Ok(())
 }

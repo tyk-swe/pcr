@@ -1,8 +1,9 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::commands::analyze::http_objects::ExportedObjects;
 use crate::commands::offline_analysis::output::{
-    ScopedFlowKey, StreamIssue, analysis_complete, sources,
+    Scope, ScopedFlowKey, StreamIssue, reassembly, sources,
 };
 use crate::output::published_enum;
 
@@ -132,6 +133,8 @@ pub(crate) struct Message {
     pub trailers: Vec<Header>,
     pub error: Option<String>,
     pub sources: Vec<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exported_object: Option<String>,
 }
 impl TryFrom<analysis::Message> for Message {
     type Error = Error;
@@ -161,6 +164,7 @@ impl TryFrom<analysis::Message> for Message {
                     .then(|| "request and response capture order is ambiguous".to_owned())
             }),
             sources: sources(&value.sources)?,
+            exported_object: None,
         })
     }
 }
@@ -208,7 +212,50 @@ impl From<analysis::Summary> for Summary {
         }
     }
 }
-analysis_complete!(analysis::Summary);
+#[derive(Debug, Serialize)]
+pub(crate) struct Complete {
+    pub(crate) frames_read: u64,
+    pub(crate) frames_matched: u64,
+    pub(crate) summary: Summary,
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) incomplete_datagrams: usize,
+    pub(crate) source_outcomes_omitted: u64,
+    pub(crate) ip_reassembly: reassembly::Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exported_objects: Option<ExportedObjects>,
+}
+
+impl
+    TryFrom<(
+        &packetcraftr_core::analysis::Summary,
+        analysis::Summary,
+        Vec<packetcraftr_core::analysis::scope::Definition>,
+    )> for Complete
+{
+    type Error = Error;
+
+    fn try_from(
+        (run, summary, scopes): (
+            &packetcraftr_core::analysis::Summary,
+            analysis::Summary,
+            Vec<packetcraftr_core::analysis::scope::Definition>,
+        ),
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            frames_read: run.frames_read,
+            frames_matched: run.frames_matched,
+            summary: summary.into(),
+            scopes: scopes
+                .into_iter()
+                .map(Scope::try_from)
+                .collect::<Result<_, _>>()?,
+            incomplete_datagrams: run.incomplete_sources.len(),
+            source_outcomes_omitted: run.source_outcomes_omitted,
+            ip_reassembly: (&run.ip_reassembly).into(),
+            exported_objects: None,
+        })
+    }
+}
 #[derive(Debug, Serialize)]
 pub(crate) struct Report {
     pub messages: Vec<Message>,

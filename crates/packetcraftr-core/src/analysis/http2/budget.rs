@@ -3,11 +3,12 @@
 
 //! Collector-wide resource counters and the per-call context that enforces them.
 
-use super::model::{Connection, Event, Frame, Issue, Message, Startup, Status, Summary};
+use super::model::{BodyChunk, Connection, Event, Frame, Issue, Message, Startup, Status, Summary};
 use super::{Error, Limits};
 use crate::analysis::application::{self, Retained};
 use crate::analysis::provenance::SourceSet;
 use crate::budget::Deadline;
+use crate::error::BoundaryError;
 
 pub(crate) const EVENT_OVERHEAD: usize = 256;
 pub(crate) const ISSUE_OVERHEAD: usize = 192;
@@ -87,15 +88,29 @@ impl Budget {
     }
 }
 
+pub(crate) type BodySink = Box<dyn FnMut(BodyChunk<'_>) -> Result<(), BoundaryError>>;
+
 pub(crate) struct Context<'a> {
     pub limits: &'a Limits,
     pub app: &'a application::Limits,
     pub deadline: Option<&'a Deadline>,
     pub budget: &'a mut Budget,
     pub out: &'a mut Vec<Event>,
+    pub body_sink: Option<&'a mut BodySink>,
 }
 
 impl Context<'_> {
+    pub(crate) fn has_body_sink(&self) -> bool {
+        self.body_sink.is_some()
+    }
+
+    pub(crate) fn emit_body(&mut self, chunk: BodyChunk<'_>) -> Result<(), Error> {
+        if let Some(sink) = self.body_sink.as_deref_mut() {
+            sink(chunk).map_err(Error::Output)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_deadline(&self) -> Result<(), Error> {
         if let Some(deadline) = self.deadline {
             deadline.enforce()?;

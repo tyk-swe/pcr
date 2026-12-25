@@ -176,6 +176,13 @@ impl ActiveState {
         }
         if kind == HeadKind::Request {
             stream.request = Some(msg.index);
+            if context.has_body_sink() {
+                stream.path = msg
+                    .headers
+                    .iter()
+                    .find(|header| header.name.as_ref() == b":path")
+                    .map(|header| bytes::Bytes::copy_from_slice(&header.value));
+            }
         } else {
             msg.request = stream.request;
         }

@@ -16,7 +16,9 @@ use packetcraftr_netio::link::Mode;
 use super::{ClientExecutor, Pending};
 use crate::Stats;
 use crate::clock::Clock;
-use crate::neighbor::{BatchItem, BatchOptions, BatchOutcome, Bounds, NeighborCacheKey};
+use crate::neighbor::{
+    BatchItem, BatchOptions, BatchOutcome, Bounds, HostBudget, NeighborCacheKey,
+};
 use crate::providers::PacketProviders;
 use crate::scan::discovery::{Link, Neighbor, NeighborOutcome};
 use crate::target::SelectedAddress;
@@ -24,18 +26,18 @@ use crate::target::SelectedAddress;
 pub(crate) struct NeighborTarget<'a> {
     pub(crate) index: usize,
     pub(crate) target: &'a SelectedAddress,
-    pub(crate) host_deadline: Option<Instant>,
+    pub(crate) host_budget: Option<HostBudget>,
 }
 
 struct BatchMember {
     index: usize,
     target: SelectedAddress,
-    host_deadline: Option<Instant>,
+    host_budget: Option<HostBudget>,
 }
 
 struct NeighborBatchEntry {
     request: crate::neighbor::Request,
-    host_deadline: Option<Instant>,
+    host_budget: Option<HostBudget>,
     members: Vec<BatchMember>,
 }
 
@@ -59,23 +61,6 @@ impl NeighborInterfaceBatch {
             })
             .unwrap_or_else(|| self.anchor_address())
     }
-
-    pub(crate) fn start_hosts(&mut self, mut start: impl FnMut(usize) -> Option<Instant>) {
-        for entry in &mut self.entries {
-            for member in &mut entry.members {
-                member.host_deadline = start(member.index);
-            }
-            entry.host_deadline = latest_host_deadline(&entry.members);
-        }
-    }
-}
-
-fn latest_host_deadline(members: &[BatchMember]) -> Option<Instant> {
-    members
-        .iter()
-        .map(|member| member.host_deadline)
-        .reduce(|left, right| left.zip(right).map(|(left, right)| left.max(right)))
-        .flatten()
 }
 
 pub(crate) struct PreparedNeighborDiscovery {
@@ -86,6 +71,7 @@ pub(crate) struct PreparedNeighborDiscovery {
 pub(crate) struct DiscoveryBatchOutcome {
     pub(crate) index: usize,
     pub(crate) neighbor: Option<Neighbor>,
+    pub(crate) started_at: Option<Instant>,
     pub(crate) host_expired: bool,
 }
 
@@ -128,13 +114,19 @@ pub(crate) enum NextHopBatchOutcome {
     HostExpired,
 }
 
+pub(crate) struct NextHopMemberOutcome {
+    pub(crate) index: usize,
+    pub(crate) started_at: Option<Instant>,
+    pub(crate) outcome: NextHopBatchOutcome,
+}
+
 pub(crate) struct PreparedNextHops {
-    pub(crate) immediate: Vec<(usize, NextHopBatchOutcome)>,
+    pub(crate) immediate: Vec<NextHopMemberOutcome>,
     pub(crate) batches: Vec<NeighborInterfaceBatch>,
 }
 
 pub(crate) struct ExecutedNextHopBatch {
-    pub(crate) outcomes: Vec<(usize, NextHopBatchOutcome)>,
+    pub(crate) outcomes: Vec<NextHopMemberOutcome>,
     pub(crate) stats: Stats,
     pub(crate) last_sent_at: Option<Instant>,
     pub(crate) captured: Vec<Frame>,
@@ -170,10 +162,7 @@ impl InterfaceGrouper {
         let key = NeighborCacheKey::from(&request);
         if let Some(&(batch_idx, entry_idx)) = self.key_index.get(&key) {
             let entry = &mut self.batches[batch_idx].entries[entry_idx];
-            entry.host_deadline = match (entry.host_deadline, member.host_deadline) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                _ => None,
-            };
+            entry.host_budget = HostBudget::latest(entry.host_budget, member.host_budget);
             entry.members.push(member);
             return;
         }
@@ -192,7 +181,7 @@ impl InterfaceGrouper {
         self.key_index.insert(key, (batch_idx, entry_idx));
         self.batches[batch_idx].entries.push(NeighborBatchEntry {
             request,
-            host_deadline: member.host_deadline,
+            host_budget: member.host_budget,
             members: vec![member],
         });
     }
@@ -265,7 +254,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 BatchMember {
                     index: item.index,
                     target: item.target.clone(),
-                    host_deadline: item.host_deadline,
+                    host_budget: item.host_budget,
                 },
             );
         }
@@ -300,7 +289,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             .iter()
             .map(|entry| BatchItem {
                 request: entry.request.clone(),
-                host_deadline: entry.host_deadline,
+                host_budget: entry.host_budget,
             })
             .collect();
 
@@ -325,6 +314,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                     attempts,
                     cache_hit,
                     observed_at,
+                    started_at,
                     resolved_at: _,
                 } => {
                     if attempts > 0 {
@@ -349,12 +339,14 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                                 attempts,
                                 observed_at,
                             }),
+                            started_at,
                             host_expired: false,
                         });
                     }
                 }
                 BatchOutcome::Silent {
                     attempts,
+                    started_at,
                     completed_at,
                     ..
                 } => {
@@ -364,7 +356,10 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         }
                     }
                     for member in entry.members {
-                        let expired = member.host_deadline.is_some_and(|hd| completed_at >= hd);
+                        let expired = member
+                            .host_budget
+                            .and_then(|budget| budget.deadline_for(started_at))
+                            .is_some_and(|hd| completed_at >= hd);
                         outcomes.push(DiscoveryBatchOutcome {
                             index: member.index,
                             neighbor: Some(Neighbor {
@@ -373,12 +368,14 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                                 attempts,
                                 observed_at: Some(services.wall_now()),
                             }),
+                            started_at,
                             host_expired: expired,
                         });
                     }
                 }
                 BatchOutcome::HostExpired {
-                    completed_attempts, ..
+                    completed_attempts,
+                    started_at,
                 } => {
                     if completed_attempts > 0 {
                         for member in &entry.members {
@@ -395,6 +392,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         outcomes.push(DiscoveryBatchOutcome {
                             index: member.index,
                             neighbor,
+                            started_at,
                             host_expired: true,
                         });
                     }
@@ -418,7 +416,11 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             return Ok(PreparedNextHops {
                 immediate: targets
                     .iter()
-                    .map(|item| (item.index, NextHopBatchOutcome::Resolved))
+                    .map(|item| NextHopMemberOutcome {
+                        index: item.index,
+                        started_at: None,
+                        outcome: NextHopBatchOutcome::Resolved,
+                    })
                     .collect(),
                 batches: Vec::new(),
             });
@@ -429,12 +431,19 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
 
         for item in targets {
             let now = self.client.now();
-            if item.host_deadline.is_some_and(|hd| now >= hd) {
-                immediate.push((item.index, NextHopBatchOutcome::HostExpired));
+            if item
+                .host_budget
+                .is_some_and(|budget| budget.is_expired_before_start(now))
+            {
+                immediate.push(NextHopMemberOutcome {
+                    index: item.index,
+                    started_at: None,
+                    outcome: NextHopBatchOutcome::HostExpired,
+                });
                 continue;
             }
-            let scoped = item
-                .host_deadline
+            let item_deadline = item.host_budget.and_then(|budget| budget.resolve_at(now));
+            let scoped = item_deadline
                 .map(|hd| {
                     deadline
                         .for_wait(hd.saturating_duration_since(now))
@@ -445,15 +454,23 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 match self.pending(item.target, false, scoped.as_ref().unwrap_or(deadline)) {
                     Ok(pending) => pending,
                     Err(error) => {
-                        if item.host_deadline.is_some_and(|hd| self.client.now() >= hd) {
-                            immediate.push((item.index, NextHopBatchOutcome::HostExpired));
+                        if item_deadline.is_some_and(|hd| self.client.now() >= hd) {
+                            immediate.push(NextHopMemberOutcome {
+                                index: item.index,
+                                started_at: Some(now),
+                                outcome: NextHopBatchOutcome::HostExpired,
+                            });
                             continue;
                         }
                         return Err((item.target.address, error));
                     }
                 };
             let Pending::Request(request, plan) = pending else {
-                immediate.push((item.index, NextHopBatchOutcome::Resolved));
+                immediate.push(NextHopMemberOutcome {
+                    index: item.index,
+                    started_at: None,
+                    outcome: NextHopBatchOutcome::Resolved,
+                });
                 continue;
             };
             let already_requested = self.requested.contains(&item.target.key());
@@ -467,7 +484,11 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 .map_err(|error| (item.target.address, BoundaryError::from_error(error)))?
                 .is_some()
             {
-                immediate.push((item.index, NextHopBatchOutcome::Resolved));
+                immediate.push(NextHopMemberOutcome {
+                    index: item.index,
+                    started_at: None,
+                    outcome: NextHopBatchOutcome::Resolved,
+                });
                 continue;
             }
             if already_requested {
@@ -491,7 +512,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                 BatchMember {
                     index: item.index,
                     target: item.target.clone(),
-                    host_deadline: item.host_deadline,
+                    host_budget: item.host_budget,
                 },
             );
         }
@@ -523,7 +544,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             .iter()
             .map(|entry| BatchItem {
                 request: entry.request.clone(),
-                host_deadline: entry.host_deadline,
+                host_budget: entry.host_budget,
             })
             .collect();
 
@@ -545,6 +566,7 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
             match outcome {
                 BatchOutcome::Resolved {
                     attempts,
+                    started_at,
                     resolved_at,
                     ..
                 } => {
@@ -554,17 +576,26 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         }
                     }
                     for member in entry.members {
-                        let outcome = if member.host_deadline.is_some_and(|hd| resolved_at >= hd) {
+                        let outcome = if member
+                            .host_budget
+                            .and_then(|budget| budget.deadline_for(started_at))
+                            .is_some_and(|hd| resolved_at >= hd)
+                        {
                             NextHopBatchOutcome::HostExpired
                         } else {
                             NextHopBatchOutcome::Resolved
                         };
-                        outcomes.push((member.index, outcome));
+                        outcomes.push(NextHopMemberOutcome {
+                            index: member.index,
+                            started_at,
+                            outcome,
+                        });
                     }
                 }
                 BatchOutcome::Silent {
                     attempts,
                     request_bytes,
+                    started_at,
                     completed_at,
                 } => {
                     if attempts > 0 {
@@ -575,7 +606,11 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                     let interface: Arc<str> = Arc::from(entry.request.interface.name.as_str());
                     let target = entry.request.target;
                     for member in entry.members {
-                        let outcome = if member.host_deadline.is_some_and(|hd| completed_at >= hd) {
+                        let outcome = if member
+                            .host_budget
+                            .and_then(|budget| budget.deadline_for(started_at))
+                            .is_some_and(|hd| completed_at >= hd)
+                        {
                             NextHopBatchOutcome::HostExpired
                         } else {
                             NextHopBatchOutcome::Silent(SilentNextHop {
@@ -585,11 +620,16 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                                 request_bytes,
                             })
                         };
-                        outcomes.push((member.index, outcome));
+                        outcomes.push(NextHopMemberOutcome {
+                            index: member.index,
+                            started_at,
+                            outcome,
+                        });
                     }
                 }
                 BatchOutcome::HostExpired {
-                    completed_attempts, ..
+                    completed_attempts,
+                    started_at,
                 } => {
                     if completed_attempts > 0 {
                         for member in &entry.members {
@@ -597,7 +637,11 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
                         }
                     }
                     for member in entry.members {
-                        outcomes.push((member.index, NextHopBatchOutcome::HostExpired));
+                        outcomes.push(NextHopMemberOutcome {
+                            index: member.index,
+                            started_at,
+                            outcome: NextHopBatchOutcome::HostExpired,
+                        });
                     }
                 }
             }

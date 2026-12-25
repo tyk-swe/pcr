@@ -11,7 +11,7 @@ use crate::probe::enforce_deadline;
 use crate::providers::PacketProviders;
 use crate::scan::Error;
 use crate::scan::discovery::{self, Composer};
-use crate::scan::executor::{NeighborInterfaceBatch, NeighborTarget, NextHopBatchOutcome};
+use crate::scan::executor::{NeighborTarget, NextHopBatchOutcome};
 use crate::target::SelectedAddress;
 
 use super::Prober;
@@ -19,8 +19,9 @@ use super::Scheduler;
 use super::pipelined::add_stats;
 
 /// Returns `target`'s host without starting it, or `Err(())` when it has
-/// already expired. A host starts when its interface batch does, so an earlier
-/// interface's batch never spends a later one's host timeout.
+/// already expired. Each host's timeout starts when its first request is
+/// transmitted (or when an immediate host is processed after batches), so
+/// earlier batches or queued waves never spend a later host's timeout.
 fn unexpired_host(
     scheduler: &mut Scheduler,
     target: &SelectedAddress,
@@ -31,23 +32,6 @@ fn unexpired_host(
         return Err(());
     }
     Ok(host)
-}
-
-fn start_batch_hosts(
-    scheduler: &mut Scheduler,
-    hosts: &[Option<usize>],
-    batch: &mut NeighborInterfaceBatch,
-    now: Instant,
-) {
-    batch.start_hosts(|index| {
-        scheduler.host_started(hosts[index], now);
-        host_deadline_at(scheduler, hosts[index], now)
-    });
-}
-
-fn host_deadline_at(scheduler: &Scheduler, host: Option<usize>, now: Instant) -> Option<Instant> {
-    let remaining = scheduler.host_remaining(host, now)?;
-    now.checked_add(remaining)
 }
 
 /// Resolves each target's link address in batched per-interface waves over one
@@ -78,7 +62,7 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         active_targets.push(NeighborTarget {
             index,
             target,
-            host_deadline: host_deadline_at(scheduler, host, now),
+            host_budget: scheduler.host_budget(host),
         });
     }
 
@@ -99,8 +83,7 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         probes_per_second: request.probes_per_second,
     };
 
-    for mut batch in prepared.batches {
-        start_batch_hosts(scheduler, &hosts, &mut batch, prober.clock.now());
+    for batch in prepared.batches {
         prober.settle(stats)?;
         enforce_deadline::<Error>(prober.deadline)?;
         let executed = prober
@@ -114,6 +97,9 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
         }
         let now = prober.clock.now();
         for item in executed.outcomes {
+            if let Some(started_at) = item.started_at {
+                scheduler.host_started(hosts[item.index], started_at);
+            }
             if item.host_expired {
                 let _ = scheduler.host_expired(hosts[item.index], now);
             }
@@ -174,7 +160,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
         active_targets.push(NeighborTarget {
             index,
             target,
-            host_deadline: host_deadline_at(scheduler, host, now),
+            host_budget: scheduler.host_budget(host),
         });
     }
 
@@ -187,8 +173,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
         let max_in_flight = prober.request.max_in_flight.max(1);
         let probes_per_second = prober.request.probes_per_second;
 
-        for mut batch in prepared.batches {
-            start_batch_hosts(scheduler, &hosts, &mut batch, prober.clock.now());
+        for batch in prepared.batches {
             prober.settle(stats)?;
             enforce_deadline::<Error>(prober.deadline)?;
             let mut executed = prober
@@ -201,14 +186,17 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
                 prober.owed.owe(1, executed.last_sent_at);
             }
             let now = prober.clock.now();
-            for (index, outcome) in std::mem::take(&mut executed.outcomes) {
-                outcomes[index] = Some(match outcome {
+            for item in std::mem::take(&mut executed.outcomes) {
+                if let Some(started_at) = item.started_at {
+                    scheduler.host_started(hosts[item.index], started_at);
+                }
+                outcomes[item.index] = Some(match item.outcome {
                     NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
                     NextHopBatchOutcome::Silent(silent) => ReachOutcome::Silent(
                         BoundaryError::from_error(executed.take_silent_error(silent)),
                     ),
                     NextHopBatchOutcome::HostExpired => {
-                        let _ = scheduler.host_expired(hosts[index], now);
+                        let _ = scheduler.host_expired(hosts[item.index], now);
                         ReachOutcome::HostExpired
                     }
                 });
@@ -216,9 +204,9 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
         }
 
         let now = prober.clock.now();
-        for (index, outcome) in prepared.immediate {
-            scheduler.host_started(hosts[index], now);
-            outcomes[index] = Some(match outcome {
+        for item in prepared.immediate {
+            scheduler.host_started(hosts[item.index], item.started_at.unwrap_or(now));
+            outcomes[item.index] = Some(match item.outcome {
                 NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
                 NextHopBatchOutcome::Silent(silent) => {
                     ReachOutcome::Silent(BoundaryError::from_error(silent.into_not_found(
@@ -228,7 +216,7 @@ pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
                     )))
                 }
                 NextHopBatchOutcome::HostExpired => {
-                    let _ = scheduler.host_expired(hosts[index], now);
+                    let _ = scheduler.host_expired(hosts[item.index], now);
                     ReachOutcome::HostExpired
                 }
             });

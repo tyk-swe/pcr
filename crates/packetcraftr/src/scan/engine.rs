@@ -17,7 +17,7 @@ pub(crate) use self::adaptive_execution::adaptive_reservation;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use packetcraftr_core::budget::Deadline;
 
@@ -149,11 +149,11 @@ impl Scheduler {
         true
     }
 
-    fn host_remaining(&self, host: Option<usize>, now: Instant) -> Option<Duration> {
+    fn host_budget(&self, host: Option<usize>) -> Option<crate::neighbor::HostBudget> {
         let (Self::Adaptive(adaptive), Some(host)) = (self, host) else {
             return None;
         };
-        Some(adaptive.controller.host_remaining(host, now))
+        adaptive.controller.host_budget(host)
     }
 
     fn execute_stage<P, K, F>(

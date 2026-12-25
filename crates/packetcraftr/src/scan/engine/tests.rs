@@ -44,23 +44,23 @@ fn host_expiry_during_neighbor_discovery_marks_it_incomplete() {
 }
 
 #[test]
-fn adaptive_scheduler_reports_the_started_hosts_remaining_time() {
+fn adaptive_scheduler_reports_the_hosts_budget() {
     let now = Instant::now();
     let target = target();
     let mut scheduler = adaptive_scheduler(Duration::from_secs(1));
     let host = scheduler.host_index(&target);
+    assert_eq!(
+        scheduler.host_budget(host),
+        Some(crate::neighbor::HostBudget::start_on_send(
+            Duration::from_secs(1)
+        ))
+    );
     scheduler.host_started(host, now);
     assert_eq!(
-        scheduler.host_remaining(host, now),
-        Some(Duration::from_secs(1))
-    );
-    assert_eq!(
-        scheduler.host_remaining(host, now + Duration::from_millis(400)),
-        Some(Duration::from_millis(600))
-    );
-    assert_eq!(
-        scheduler.host_remaining(host, now + Duration::from_secs(2)),
-        Some(Duration::ZERO)
+        scheduler.host_budget(host),
+        Some(crate::neighbor::HostBudget::deadline(
+            now + Duration::from_secs(1)
+        ))
     );
 }
 
@@ -72,7 +72,7 @@ fn fixed_scheduler_has_no_host_deadline() {
     assert_eq!(host, None);
     scheduler.host_started(host, now);
     assert!(!scheduler.host_expired(host, now));
-    assert_eq!(scheduler.host_remaining(host, now), None);
+    assert_eq!(scheduler.host_budget(host), None);
 }
 
 use packetcraftr_core::packet::MacAddress;
@@ -655,6 +655,7 @@ fn adaptive_cached_host_on_later_interface_survives_earlier_batch() {
     let first_a = Ipv4Addr::new(192, 0, 2, 10);
     let first_b = Ipv4Addr::new(192, 0, 2, 11);
     let first_c = Ipv4Addr::new(192, 0, 2, 12);
+    let first_d = Ipv4Addr::new(192, 0, 2, 13);
     let second = Ipv4Addr::new(192, 0, 2, 20);
     let second_mac = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x20]);
     let observed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_400);
@@ -682,7 +683,13 @@ fn adaptive_cached_host_on_later_interface_survives_earlier_batch() {
         )),
         state: Arc::clone(&state),
     };
-    let targets = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.20"];
+    let targets = [
+        "192.0.2.10",
+        "192.0.2.11",
+        "192.0.2.12",
+        "192.0.2.13",
+        "192.0.2.20",
+    ];
     let client = Client::new(
         builtin::registry(),
         allow_destinations(&targets),
@@ -827,6 +834,7 @@ fn adaptive_cached_host_on_later_interface_survives_earlier_batch() {
         assert!(guard.arp_requests.contains(&first_a));
         assert!(guard.arp_requests.contains(&first_b));
         assert!(guard.arp_requests.contains(&first_c));
+        assert!(guard.arp_requests.contains(&first_d));
         assert!(
             !guard.arp_requests.contains(&second),
             "cached target should not have triggered a new next-hop ARP request"
@@ -932,12 +940,12 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
                 NeighborTarget {
                     index: 0,
                     target: &selected1,
-                    host_deadline: None,
+                    host_budget: None,
                 },
                 NeighborTarget {
                     index: 1,
                     target: &selected2,
-                    host_deadline: None,
+                    host_budget: None,
                 },
             ],
             &deadline,
@@ -956,8 +964,8 @@ fn silent_next_hop_batch_preserves_failure_evidence_and_capture_stats() {
     assert_eq!(executed.stats.capture.received_frames, 1);
 
     let mut outcomes = std::mem::take(&mut executed.outcomes).into_iter();
-    let (_, first) = outcomes.next().unwrap();
-    let (_, second) = outcomes.next().unwrap();
+    let first = outcomes.next().unwrap().outcome;
+    let second = outcomes.next().unwrap().outcome;
     let NextHopBatchOutcome::Silent(first_silent) = first else {
         panic!("expected first silent next-hop outcome");
     };
@@ -1076,12 +1084,12 @@ fn shared_next_hop_marks_every_target_as_requested() {
                 NeighborTarget {
                     index: 0,
                     target: &selected1,
-                    host_deadline: None,
+                    host_budget: None,
                 },
                 NeighborTarget {
                     index: 1,
                     target: &selected2,
-                    host_deadline: None,
+                    host_budget: None,
                 },
             ],
             &deadline,
@@ -1097,7 +1105,7 @@ fn shared_next_hop_marks_every_target_as_requested() {
         executed
             .outcomes
             .iter()
-            .all(|(_, outcome)| matches!(outcome, NextHopBatchOutcome::Resolved))
+            .all(|item| matches!(item.outcome, NextHopBatchOutcome::Resolved))
     );
     assert_eq!(state.lock().unwrap().arp_requests, vec![gateway1]);
 
@@ -1108,7 +1116,7 @@ fn shared_next_hop_marks_every_target_as_requested() {
             &[NeighborTarget {
                 index: 1,
                 target: &selected2,
-                host_deadline: None,
+                host_budget: None,
             }],
             &deadline,
         )
@@ -1245,22 +1253,26 @@ fn next_hop_batch_checks_host_deadline_at_entry_resolution_time() {
                 NeighborTarget {
                     index: 0,
                     target: &selected[0],
-                    host_deadline: Some(fast_deadline),
+                    host_budget: Some(crate::neighbor::HostBudget::deadline(fast_deadline)),
                 },
                 NeighborTarget {
                     index: 1,
                     target: &selected[1],
-                    host_deadline: Some(silent_deadline),
+                    host_budget: Some(crate::neighbor::HostBudget::deadline(silent_deadline)),
                 },
                 NeighborTarget {
                     index: 2,
                     target: &selected[2],
-                    host_deadline: Some(shared_expired_deadline),
+                    host_budget: Some(crate::neighbor::HostBudget::deadline(
+                        shared_expired_deadline,
+                    )),
                 },
                 NeighborTarget {
                     index: 3,
                     target: &selected[3],
-                    host_deadline: Some(shared_timely_deadline),
+                    host_budget: Some(crate::neighbor::HostBudget::deadline(
+                        shared_timely_deadline,
+                    )),
                 },
             ],
             &deadline,
@@ -1278,7 +1290,11 @@ fn next_hop_batch_checks_host_deadline_at_entry_resolution_time() {
         "silent entry should have kept the batch open past the timely hosts' deadlines"
     );
 
-    let mut by_index: HashMap<usize, NextHopBatchOutcome> = executed.outcomes.into_iter().collect();
+    let mut by_index: HashMap<usize, NextHopBatchOutcome> = executed
+        .outcomes
+        .into_iter()
+        .map(|item| (item.index, item.outcome))
+        .collect();
     assert!(matches!(
         by_index.remove(&0),
         Some(NextHopBatchOutcome::Resolved)
@@ -1424,12 +1440,12 @@ fn batch_errors_preserve_failing_non_anchor_target() {
                 NeighborTarget {
                     index: 0,
                     target: &selected[0],
-                    host_deadline: None,
+                    host_budget: None,
                 },
                 NeighborTarget {
                     index: 1,
                     target: &selected[1],
-                    host_deadline: None,
+                    host_budget: None,
                 },
             ],
             &deadline,

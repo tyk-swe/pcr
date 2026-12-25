@@ -17,7 +17,7 @@ pub use model::Resolution;
 pub(crate) use model::{MAX_VLAN_TAGS, Request};
 pub(crate) use options::Bounds;
 pub use options::Options;
-pub(crate) use resolver::{Active, BatchItem, BatchOptions, BatchOutcome, State};
+pub(crate) use resolver::{Active, BatchItem, BatchOptions, BatchOutcome, HostBudget, State};
 pub(crate) use wire::build_request_frame as request_frame;
 
 // Allowance for one ARP request or NDP neighbor solicitation: Ethernet

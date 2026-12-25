@@ -1229,7 +1229,7 @@ fn batched_silent_hosts_use_one_capture_and_bounded_wave_time() {
     let items: Vec<BatchItem> = (1_u16..=200)
         .map(|index| BatchItem {
             request: neighbor(index),
-            host_deadline: None,
+            host_budget: None,
         })
         .collect();
 
@@ -1436,20 +1436,22 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
     let items = vec![
         BatchItem {
             request: req1.clone(),
-            host_deadline: None,
+            host_budget: None,
         },
         BatchItem {
             request: req2.clone(),
-            host_deadline: None,
+            host_budget: None,
         },
         BatchItem {
             request: req3.clone(),
-            host_deadline: None,
+            host_budget: None,
         },
         BatchItem {
             request: req4.clone(),
             // Expires after 80ms (during round 1), so req4 is excluded from round 2.
-            host_deadline: Some(clock.now() + Duration::from_millis(80)),
+            host_budget: Some(HostBudget::deadline(
+                clock.now() + Duration::from_millis(80),
+            )),
         },
     ];
 
@@ -1483,6 +1485,7 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
             cache_hit: false,
             observed_at,
             resolved_at,
+            ..
         } if mac_address == mac1
             && observed_at == Some(observed1)
             && resolved_at == clock.base + Duration::from_millis(15)
@@ -1497,6 +1500,7 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
             cache_hit: false,
             observed_at,
             resolved_at,
+            ..
         } if mac_address == mac2
             && observed_at == Some(observed2)
             && resolved_at == clock.base + Duration::from_millis(260)
@@ -1511,7 +1515,8 @@ fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline()
     assert!(matches!(
         resolution.outcomes[3],
         BatchOutcome::HostExpired {
-            completed_attempts: 0
+            completed_attempts: 0,
+            ..
         }
     ));
 
@@ -1591,11 +1596,11 @@ fn batched_resolution_fails_on_capture_overflow() {
     let items = vec![
         BatchItem {
             request: neighbor(1),
-            host_deadline: None,
+            host_budget: None,
         },
         BatchItem {
             request: neighbor(2),
-            host_deadline: None,
+            host_budget: None,
         },
     ];
     let transmitter = Transmitter(AtomicUsize::new(0));
@@ -1715,7 +1720,7 @@ fn batched_resolution_drains_prompt_replies_before_the_next_burst() {
     let items: Vec<BatchItem> = (1_u16..=64)
         .map(|index| BatchItem {
             request: neighbor(index),
-            host_deadline: None,
+            host_budget: None,
         })
         .collect();
     let resolution = State::default()
@@ -1889,7 +1894,7 @@ fn batched_resolution_caps_in_flight_to_capture_queue_for_delayed_replies() {
     let items: Vec<BatchItem> = (1_u16..=64)
         .map(|index| BatchItem {
             request: neighbor(index),
-            host_deadline: None,
+            host_budget: None,
         })
         .collect();
     let state = State::try_new(Options {
@@ -2006,7 +2011,7 @@ fn batched_resolution_retains_unrelated_frames_as_evidence() {
     ];
     let items = vec![BatchItem {
         request: req,
-        host_deadline: None,
+        host_budget: None,
     }];
 
     let transmitter = Transmitter(AtomicUsize::new(0));
@@ -2058,4 +2063,139 @@ fn batched_resolution_retains_unrelated_frames_as_evidence() {
     assert_eq!(truncated.captured.len(), 1);
     assert!(truncated.evidence_truncated);
     assert_eq!(truncated.stats.capture.received_frames, 2);
+}
+
+#[test]
+fn batched_resolution_starts_each_queued_host_budget_on_first_send() {
+    struct AdvancingSilentSession {
+        metadata: capture::Metadata,
+        clock: VirtualClock,
+    }
+
+    impl capture::Session for AdvancingSilentSession {
+        fn metadata(&self) -> &capture::Metadata {
+            &self.metadata
+        }
+        fn wait_ready(&mut self, _: &Deadline) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn next_captured_frame(
+            &mut self,
+            deadline: &Deadline,
+        ) -> Result<Option<capture::Captured>, packetcraftr_netio::Error> {
+            let limit = deadline.limit();
+            if !limit.is_zero() {
+                self.clock.advance(limit);
+            }
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> capture::Stats {
+            capture::Stats::default()
+        }
+    }
+
+    struct AdvancingSilentCapture {
+        clock: VirtualClock,
+    }
+
+    impl capture::Provider for AdvancingSilentCapture {
+        type Capture = AdvancingSilentSession;
+        fn arm_capture(
+            &self,
+            request: &capture::Request,
+            _: &Deadline,
+        ) -> Result<Self::Capture, packetcraftr_netio::Error> {
+            Ok(AdvancingSilentSession {
+                metadata: capture::Metadata {
+                    interface: request.interface.clone(),
+                    link_type: packetcraftr_core::frame::LinkType::ETHERNET,
+                    snap_length: request.settings.limits.snap_length,
+                    native: Default::default(),
+                },
+                clock: self.clock.clone(),
+            })
+        }
+    }
+
+    let clock = VirtualClock::new();
+    let host_timeout = Duration::from_millis(80);
+    let items = vec![
+        BatchItem {
+            request: neighbor(1),
+            host_budget: Some(HostBudget::start_on_send(host_timeout)),
+        },
+        BatchItem {
+            request: neighbor(2),
+            host_budget: Some(HostBudget::start_on_send(host_timeout)),
+        },
+        BatchItem {
+            request: neighbor(3),
+            host_budget: Some(HostBudget::start_on_send(host_timeout)),
+        },
+        BatchItem {
+            request: neighbor(4),
+            host_budget: Some(HostBudget::deadline(clock.base + host_timeout)),
+        },
+    ];
+
+    let state = State::try_new(Options {
+        max_attempts: 1,
+        attempt_timeout: Duration::from_millis(50),
+        ..Options::default()
+    })
+    .unwrap();
+    let transmitter = Transmitter(AtomicUsize::new(0));
+    let capture = AdvancingSilentCapture {
+        clock: clock.clone(),
+    };
+    let deadline_clock = clock.clone();
+    let deadline = Deadline::with_time_source(Duration::from_secs(5), move || deadline_clock.now());
+    let resolution = state
+        .over_with_clock(&transmitter, &capture, &clock)
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 1,
+                max_in_flight: 1,
+                probes_per_second: None,
+            },
+            &deadline,
+        )
+        .unwrap();
+
+    assert_eq!(transmitter.0.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        resolution.outcomes[0],
+        BatchOutcome::Silent {
+            attempts: 1,
+            started_at: Some(started),
+            ..
+        } if started == clock.base
+    ));
+    assert!(matches!(
+        resolution.outcomes[1],
+        BatchOutcome::Silent {
+            attempts: 1,
+            started_at: Some(started),
+            ..
+        } if started == clock.base + Duration::from_millis(50)
+    ));
+    assert!(matches!(
+        resolution.outcomes[2],
+        BatchOutcome::Silent {
+            attempts: 1,
+            started_at: Some(started),
+            ..
+        } if started == clock.base + Duration::from_millis(100)
+    ));
+    assert!(matches!(
+        resolution.outcomes[3],
+        BatchOutcome::HostExpired {
+            completed_attempts: 0,
+            started_at: None,
+        }
+    ));
 }

@@ -10,7 +10,7 @@ mod reply_history;
 pub(crate) use contract::{
     PipelineBatch, PipelineEvent, PipelineFeed, PipelineOptions, PipelinePoll,
 };
-pub(crate) use neighbors::{NeighborInterfaceBatch, NeighborTarget, NextHopBatchOutcome};
+pub(crate) use neighbors::{NeighborTarget, NextHopBatchOutcome};
 pub(super) use pipeline::AdaptiveAdmission;
 pub(super) use pipeline::limit;
 

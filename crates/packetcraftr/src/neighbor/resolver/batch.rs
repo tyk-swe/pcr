@@ -29,10 +29,87 @@ use crate::neighbor::{Active, Error, Request};
 
 const BURST_POLL_INTERVAL: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostBudget {
+    Deadline(Instant),
+    StartOnSend {
+        duration: Duration,
+        floor: Option<Instant>,
+    },
+}
+
+impl HostBudget {
+    pub(crate) fn deadline(deadline: Instant) -> Self {
+        Self::Deadline(deadline)
+    }
+
+    pub(crate) fn start_on_send(duration: Duration) -> Self {
+        Self::StartOnSend {
+            duration,
+            floor: None,
+        }
+    }
+
+    pub(crate) fn latest(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left?, right?) {
+            (Self::Deadline(a), Self::Deadline(b)) => Some(Self::Deadline(a.max(b))),
+            (
+                Self::StartOnSend {
+                    duration: d1,
+                    floor: f1,
+                },
+                Self::StartOnSend {
+                    duration: d2,
+                    floor: f2,
+                },
+            ) => Some(Self::StartOnSend {
+                duration: d1.max(d2),
+                floor: match (f1, f2) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+            }),
+            (Self::Deadline(d), Self::StartOnSend { duration, floor })
+            | (Self::StartOnSend { duration, floor }, Self::Deadline(d)) => {
+                Some(Self::StartOnSend {
+                    duration,
+                    floor: Some(floor.map_or(d, |f| f.max(d))),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn resolve_at(self, started_at: Instant) -> Option<Instant> {
+        match self {
+            Self::Deadline(deadline) => Some(deadline),
+            Self::StartOnSend { duration, floor } => {
+                let derived = started_at.checked_add(duration)?;
+                Some(floor.map_or(derived, |f| f.max(derived)))
+            }
+        }
+    }
+
+    pub(crate) fn deadline_for(self, started_at: Option<Instant>) -> Option<Instant> {
+        match self {
+            Self::Deadline(deadline) => Some(deadline),
+            Self::StartOnSend { .. } => self.resolve_at(started_at?),
+        }
+    }
+
+    pub(crate) fn is_expired_before_start(self, now: Instant) -> bool {
+        match self {
+            Self::Deadline(deadline) => now >= deadline,
+            Self::StartOnSend { duration, floor } => {
+                duration.is_zero() && floor.is_none_or(|f| now >= f)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BatchItem {
     pub(crate) request: Request,
-    pub(crate) host_deadline: Option<Instant>,
+    pub(crate) host_budget: Option<HostBudget>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,15 +126,18 @@ pub(crate) enum BatchOutcome {
         attempts: u32,
         cache_hit: bool,
         observed_at: Option<SystemTime>,
+        started_at: Option<Instant>,
         resolved_at: Instant,
     },
     Silent {
         attempts: u32,
         request_bytes: usize,
+        started_at: Option<Instant>,
         completed_at: Instant,
     },
     HostExpired {
         completed_attempts: u32,
+        started_at: Option<Instant>,
     },
 }
 
@@ -76,7 +156,9 @@ struct PendingSlot {
     cache_key: NeighborCacheKey,
     reply_key: ReplyIndexKey,
     request_bytes: Bytes,
+    host_budget: Option<HostBudget>,
     host_deadline: Option<Instant>,
+    started_at: Option<Instant>,
     attempts: u32,
     completed_attempts: u32,
     last_attempt_ended_at: Option<Instant>,
@@ -160,14 +242,19 @@ where
                     attempts: 0,
                     cache_hit: true,
                     observed_at: None,
+                    started_at: Some(now),
                     resolved_at: now,
                 });
                 continue;
             }
             let request_bytes = build_request_frame(&item.request)?;
-            if item.host_deadline.is_some_and(|hd| now >= hd) {
+            if item
+                .host_budget
+                .is_some_and(|budget| budget.is_expired_before_start(now))
+            {
                 outcomes[index] = Some(BatchOutcome::HostExpired {
                     completed_attempts: 0,
+                    started_at: None,
                 });
                 continue;
             }
@@ -177,7 +264,12 @@ where
                 request: item.request.clone(),
                 cache_key,
                 request_bytes,
-                host_deadline: item.host_deadline,
+                host_budget: item.host_budget,
+                host_deadline: match item.host_budget {
+                    Some(HostBudget::Deadline(hd)) => Some(hd),
+                    _ => None,
+                },
+                started_at: None,
                 attempts: 0,
                 completed_attempts: 0,
                 last_attempt_ended_at: None,
@@ -266,14 +358,17 @@ where
                     attempts: slot.attempts,
                     cache_hit: false,
                     observed_at,
+                    started_at: slot.started_at,
                     resolved_at,
                 },
                 SlotState::HostExpired => BatchOutcome::HostExpired {
                     completed_attempts: slot.completed_attempts,
+                    started_at: slot.started_at,
                 },
                 SlotState::Pending => BatchOutcome::Silent {
                     attempts: slot.attempts,
                     request_bytes: slot.request_bytes.len(),
+                    started_at: slot.started_at,
                     completed_at: slot.last_attempt_ended_at.unwrap_or(finished_at),
                 },
             };
@@ -396,12 +491,15 @@ where
                     if !matches!(slot.state, SlotState::Pending) {
                         continue;
                     }
-                    if slot.host_deadline.is_some_and(|hd| now >= hd) {
+                    let effective_host_deadline = slot
+                        .host_deadline
+                        .or_else(|| slot.host_budget.and_then(|budget| budget.resolve_at(now)));
+                    if effective_host_deadline.is_some_and(|hd| now >= hd) {
                         slot.state = SlotState::HostExpired;
                         continue;
                     }
                     let mut budget = self.state.options.attempt_timeout;
-                    if let Some(hd) = slot.host_deadline {
+                    if let Some(hd) = effective_host_deadline {
                         let remaining = hd.saturating_duration_since(now);
                         if remaining.is_zero() {
                             slot.state = SlotState::HostExpired;
@@ -439,6 +537,13 @@ where
                         })?;
                     validate_neighbor_send(&slot.request, &slot.request_bytes, &report)?;
                     let freshness_marker = report.timing().freshness_marker().monotonic();
+
+                    if slot.started_at.is_none() {
+                        slot.started_at = Some(now);
+                        if slot.host_deadline.is_none() {
+                            slot.host_deadline = effective_host_deadline;
+                        }
+                    }
 
                     slot.attempts = slot.attempts.saturating_add(1);
                     slot.last_attempt_ended_at = None;

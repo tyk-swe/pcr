@@ -1,13 +1,15 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use crate::field;
 use crate::filter::ast::Predicate;
 use crate::filter::comparison::Needle;
 use crate::filter::error::Error;
 use crate::filter::lexer::{CompareOperator, Spanned, Token};
 use crate::filter::limits::Limits;
-use crate::filter::literal;
+use crate::filter::literal::{self, Literal};
 use crate::filter::membership::MemberSet;
 use crate::filter::path::{self, FieldRef, FieldSource, FrameField, Resolved};
 use crate::filter::requirements::Requirements;
@@ -116,6 +118,7 @@ fn parse_subject(tokens: &[Spanned], start: usize, registry: &Registry) -> Resul
                     Token::Compare(_)
                     | Token::In
                     | Token::Contains
+                    | Token::Matches
                     | Token::TextMatch(_)
                     | Token::Ampersand,
                 offset: operator_offset,
@@ -209,6 +212,16 @@ fn parse_field_predicate(
             Ok((Predicate::Contains { field, needle }, next))
         }
         Some(Spanned {
+            token: Token::Matches,
+            offset: operator_offset,
+        }) => parse_regex(
+            tokens,
+            index.saturating_add(1),
+            field,
+            limits,
+            *operator_offset,
+        ),
+        Some(Spanned {
             token: Token::TextMatch(mode),
             offset: operator_offset,
         }) => {
@@ -245,6 +258,56 @@ fn parse_field_predicate(
             let flag = field.is_flag();
             Ok((Predicate::Bare { field, flag }, index))
         }
+    }
+}
+
+fn parse_regex(
+    tokens: &[Spanned],
+    start: usize,
+    field: FieldRef,
+    limits: &Limits,
+    operator_offset: usize,
+) -> Result<(Predicate, usize), Error> {
+    let pattern_offset = tokens
+        .get(start)
+        .map_or(operator_offset, |token| token.offset);
+    let (literal, next) = parse_literal(&field, tokens, start, operator_offset)?;
+    check_searchable(&field, &literal, operator_offset)?;
+    let Literal::Text(source) = literal else {
+        return Err(incompatible(&field, &literal, pattern_offset));
+    };
+    let compiled = regex::bytes::RegexBuilder::new(&source)
+        .case_insensitive(true)
+        .size_limit(limits.max_regex_size)
+        .dfa_size_limit(limits.max_regex_dfa_size)
+        .nest_limit(limits.max_regex_nesting)
+        .build()
+        .map_err(|error| map_regex_error(error, pattern_offset, limits.max_regex_nesting))?;
+    Ok((
+        Predicate::Regex {
+            field,
+            pattern: Arc::new(compiled),
+        },
+        next,
+    ))
+}
+
+fn map_regex_error(error: regex::Error, offset: usize, nest_limit: u32) -> Error {
+    match error {
+        regex::Error::CompiledTooBig(limit) => Error::RegexSizeLimit { offset, limit },
+        regex::Error::Syntax(message)
+            if message.contains("exceed the maximum number of nested") =>
+        {
+            Error::RegexNestingLimit {
+                offset,
+                limit: nest_limit,
+            }
+        }
+        regex::Error::Syntax(message) => Error::InvalidRegex { offset, message },
+        other => Error::InvalidRegex {
+            offset,
+            message: other.to_string(),
+        },
     }
 }
 

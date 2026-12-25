@@ -248,6 +248,7 @@ fn describe(token: &Token) -> String {
         Token::Not => "`!`".to_owned(),
         Token::In => "`in`".to_owned(),
         Token::Contains => "`contains`".to_owned(),
+        Token::Matches => "`matches`".to_owned(),
         Token::TextMatch(_) => "a text operator".to_owned(),
         Token::Ampersand => "`&`".to_owned(),
         Token::Compare(_) => "a comparison operator".to_owned(),

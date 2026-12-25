@@ -214,6 +214,13 @@ pub(super) fn contains(value: &field::Value, needle: &Needle) -> bool {
     haystack_bytes(value).is_some_and(|haystack| needle.find(haystack))
 }
 
+pub(super) fn regex_match(value: &field::Value, pattern: &regex::bytes::Regex) -> bool {
+    if let field::Value::List(values) = value {
+        return values.iter().any(|element| regex_match(element, pattern));
+    }
+    haystack_bytes(value).is_some_and(|haystack| pattern.is_match(haystack))
+}
+
 /// Lists match when any element does. Folded searches lower the haystack once, so the cost stays linear.
 pub(super) fn text_match(value: &field::Value, needle: &Needle, mode: TextMode) -> bool {
     if let field::Value::List(values) = value {

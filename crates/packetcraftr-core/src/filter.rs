@@ -36,8 +36,9 @@
 //! masked bits of an unsigned field, alone for "nonzero" or before a
 //! comparison. `A..B` is an inclusive range of numbers or addresses for `==`,
 //! `!=`, and `in`. `startswith`, `endswith`, `icontains`, and `iequals` search
-//! like `contains`, and the `i` forms fold ASCII case only. There is no regex
-//! operator.
+//! like `contains`, and the `i` forms fold ASCII case only. `matches` (or `~`)
+//! tests a linear-time byte regular expression, case-insensitive by default
+//! (`(?-i)` enables case-sensitive matching).
 
 mod ast;
 mod comparison;
@@ -61,6 +62,7 @@ pub use eval::{Context, DerivedPacket};
 pub use frames::{FrameDecoder, FrameEvaluation, FrameSelector};
 pub use limits::{
     DEFAULT_MAX_FILTER_BYTES, Limits, MAX_FILTER_NESTING, MAX_FILTER_SET_MEMBERS, MAX_FILTER_TERMS,
+    MAX_REGEX_DFA_SIZE, MAX_REGEX_NESTING, MAX_REGEX_SIZE,
 };
 pub use model::Filter;
 pub use requirements::Requirements;

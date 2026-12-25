@@ -92,6 +92,9 @@ pub(super) fn test(predicate: &Predicate, context: &Evaluation<'_>) -> bool {
         } => any_value(context, field, |candidate| {
             comparison::text_match(candidate, needle, *mode)
         }),
+        Predicate::Regex { field, pattern } => any_value(context, field, |candidate| {
+            comparison::regex_match(candidate, pattern)
+        }),
         Predicate::Masked {
             field,
             mask,

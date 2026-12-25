@@ -73,10 +73,14 @@ Operators:
   in                      membership in a value or `{a, b..c}` set (including CIDR prefixes and `A..B` ranges)
   contains                substring or byte-sequence search
   startswith  endswith    anchored text or byte search
-  icontains  iequals      ASCII case-insensitive search or equality (no regex)
+  icontains  iequals      ASCII case-insensitive search or equality
+  matches  ~              case-insensitive linear-time regex (use `(?-i)` for case-sensitive;
+                          unlike PCRE, lookarounds and backreferences are not supported)
     dns.qname endswith ".example.com."
+    dns.qname matches "^[a-z0-9]{16,}\\.example\\.com\\.$"
     tls.sni icontains "EXAMPLE"
     raw.bytes startswith b"GET "
+    raw.bytes ~ "(?-i)^GET /[a-z0-9_]+"
     ip.src in 192.0.2.0/24
     udp.port in {53, 5353, 49152..65535}
 

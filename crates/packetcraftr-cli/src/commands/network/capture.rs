@@ -50,6 +50,7 @@ impl crate::commands::Spec for Args {
             command: "capture",
             rust_types: &[
                 "crate::output::capture::Summary",
+                "crate::output::frame::BorrowedRecord",
                 "crate::output::frame::Record",
             ],
             events: &["complete", "frame"],

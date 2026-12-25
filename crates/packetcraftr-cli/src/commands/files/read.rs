@@ -40,6 +40,7 @@ impl crate::commands::Spec for Args {
             command: "read",
             rust_types: &[
                 "crate::commands::files::read::output::Event",
+                "crate::output::frame::BorrowedRecord",
                 "crate::output::frame::Record",
             ],
             events: &["complete", "frame"],

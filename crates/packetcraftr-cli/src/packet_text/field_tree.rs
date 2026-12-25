@@ -3,16 +3,14 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use packetcraftr_core::document;
 use packetcraftr_core::error::{Classification, Kind};
 use packetcraftr_core::field;
 use packetcraftr_core::layer::FieldSchema;
-use packetcraftr_core::registry::Registry;
+use packetcraftr_core::packet::Packet;
 
 use crate::errors::CliError;
-
 use crate::terminal::{push_terminal_safe, write_stdout_block};
 
 /// Registered decoders nest far less; this is the document nesting ceiling.
@@ -23,7 +21,6 @@ type ChildIndex = HashMap<&'static str, &'static FieldSchema>;
 
 /// Streams each layer's fields as an indented tree while charging every line to a byte budget.
 pub(crate) struct FieldTree {
-    registry: Arc<Registry>,
     remaining: usize,
     child_indexes: HashMap<ChildIndexKey, ChildIndex>,
     line_buf: String,
@@ -44,9 +41,8 @@ enum Label<'a> {
 }
 
 impl FieldTree {
-    pub(crate) fn new(registry: Arc<Registry>, max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
-            registry,
             remaining: max_bytes,
             child_indexes: HashMap::new(),
             line_buf: String::new(),
@@ -61,7 +57,7 @@ impl FieldTree {
     pub(crate) fn render_layers(
         &mut self,
         invocation: &crate::invocation::Invocation,
-        packet: &document::Packet,
+        packet: &Packet,
         header: impl Fn(usize, &str) -> String,
     ) -> Result<(), CliError> {
         // One write per packet; lines rendered before a failure are still written.
@@ -73,41 +69,16 @@ impl FieldTree {
 
     fn walk(
         &mut self,
-        packet: &document::Packet,
+        packet: &Packet,
         header: &dyn Fn(usize, &str) -> String,
     ) -> Result<(), CliError> {
-        for (index, layer) in packet.layers.iter().enumerate() {
-            self.emit_line(&header(index, &layer.protocol))?;
-            let schema = self
-                .registry
-                .schema(&layer.protocol)
-                .map_or(&[][..], |schema| schema.fields);
-            // Schema order is the protocol's wire order; the document's map is alphabetical.
-            let mut rendered = 0usize;
-            for field in schema {
-                if let Some(value) = layer.fields.get(field.name) {
-                    rendered += 1;
-                    self.field(Label::Name(field.name), value, Scope::of(field), 1)?;
-                }
-            }
-            if rendered < layer.fields.len() {
-                if schema.is_empty() {
-                    for (name, value) in &layer.fields {
-                        self.field(Label::Name(name), value, Scope::UNKNOWN, 1)?;
-                    }
-                } else {
-                    let key = schema_key(schema);
-                    self.ensure_child_index(schema);
-                    for (name, value) in &layer.fields {
-                        let known = self
-                            .child_indexes
-                            .get(&key)
-                            .is_some_and(|index| index.contains_key(name.as_str()));
-                        if !known {
-                            self.field(Label::Name(name), value, Scope::UNKNOWN, 1)?;
-                        }
-                    }
-                }
+        for (index, layer) in packet.iter().enumerate() {
+            self.emit_line(&header(index, layer.protocol_id().as_str()))?;
+            for (field_index, field) in layer.schema().fields.iter().enumerate() {
+                let Some(value) = layer.field_by_index(field_index) else {
+                    continue;
+                };
+                self.field(Label::Name(field.name), &value, Scope::of(field), 1)?;
             }
         }
         Ok(())
@@ -318,45 +289,99 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    use packetcraftr_core::field::WireValue;
+    use packetcraftr_core::layer::{Id, Layer, Schema};
+    use packetcraftr_core::protocol::transport::Udp;
+
     use super::*;
 
-    fn render_packet(
-        tree: &mut FieldTree,
-        packet: &document::Packet,
-    ) -> (String, Result<(), CliError>) {
+    #[derive(Clone, Debug)]
+    struct TestLayer {
+        schema: &'static Schema,
+        values: Vec<Option<field::Value>>,
+    }
+
+    impl Layer for TestLayer {
+        fn schema(&self) -> &'static Schema {
+            self.schema
+        }
+
+        fn clone_box(&self) -> Box<dyn Layer> {
+            Box::new(self.clone())
+        }
+
+        fn field_by_index(&self, index: usize) -> Option<field::Value> {
+            self.values.get(index).cloned().flatten()
+        }
+
+        fn set_field_by_index(
+            &mut self,
+            _index: usize,
+            _value: field::Value,
+        ) -> Result<(), field::Error> {
+            Ok(())
+        }
+    }
+
+    const fn field_schema(
+        name: &'static str,
+        kind: field::Kind,
+        derived: bool,
+        children: &'static [FieldSchema],
+    ) -> FieldSchema {
+        FieldSchema {
+            name,
+            aliases: &[],
+            kind,
+            derived,
+            required: false,
+            description: "",
+            children,
+        }
+    }
+
+    fn render_packet(tree: &mut FieldTree, packet: &Packet) -> (String, Result<(), CliError>) {
         tree.block_buf.clear();
         let result = tree.walk(packet, &|index, protocol| format!("{index}: {protocol}"));
         (tree.block_buf.clone(), result)
     }
 
-    fn packet_with_layers(layers: Vec<document::Layer>) -> document::Packet {
-        document::Packet {
-            schema: document::PACKET_DOCUMENT_SCHEMA_V1.to_owned(),
-            layers,
-        }
-    }
-
-    fn builtin_tree(max_bytes: usize) -> FieldTree {
-        FieldTree::new(packetcraftr_core::protocol::builtin::registry(), max_bytes)
+    fn packet_with_layer(layer: impl Layer + 'static) -> Packet {
+        let mut packet = Packet::default();
+        packet.push(layer);
+        packet
     }
 
     #[test]
-    fn emits_schema_fields_in_wire_order_with_derived_markers_and_trailing_unknown_fields() {
-        let mut fields = BTreeMap::new();
-        // Deliberately insert out of wire order plus two non-schema keys.
-        fields.insert("zeta".to_owned(), field::Value::Unsigned(2));
-        fields.insert("alpha".to_owned(), field::Value::Unsigned(1));
-        fields.insert("checksum".to_owned(), field::Value::Unsigned(0x1234));
-        fields.insert("length".to_owned(), field::Value::Unsigned(16));
-        fields.insert("destination_port".to_owned(), field::Value::Unsigned(53));
-        fields.insert("source_port".to_owned(), field::Value::Unsigned(53000));
+    fn emits_schema_fields_in_wire_order_with_derived_markers_and_skips_absent_fields() {
+        static SPARSE_FIELDS: [FieldSchema; 3] = [
+            field_schema("first", field::Kind::Unsigned, false, &[]),
+            field_schema("omitted", field::Kind::Unsigned, false, &[]),
+            field_schema("last", field::Kind::Unsigned, true, &[]),
+        ];
+        static SPARSE_SCHEMA: Schema = Schema {
+            protocol: Id::new("sparse"),
+            name: "Sparse",
+            fields: &SPARSE_FIELDS,
+        };
 
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "udp".to_owned(),
-            fields,
-        }]);
-        let mut tree = builtin_tree(4096);
-        let (output, result) = render_packet(&mut tree, &packet);
+        let explicit = packet_with_layer(Udp {
+            source_port: 53000,
+            destination_port: 53,
+            length: WireValue::Exact(16),
+            checksum: WireValue::Exact(0x1234),
+        });
+        let sparse = packet_with_layer(TestLayer {
+            schema: &SPARSE_SCHEMA,
+            values: vec![
+                Some(field::Value::Unsigned(1)),
+                None,
+                Some(field::Value::Unsigned(3)),
+            ],
+        });
+
+        let mut tree = FieldTree::new(4096);
+        let (output, result) = render_packet(&mut tree, &explicit);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
             output,
@@ -366,56 +391,61 @@ mod tests {
                 "  destination_port = 53\n",
                 "  length = 16 (derived)\n",
                 "  checksum = 4660 (derived)\n",
-                "  alpha = 1\n",
-                "  zeta = 2\n",
             )
+        );
+
+        let (second_output, second_result) = render_packet(&mut tree, &sparse);
+        assert!(second_result.is_ok(), "{second_result:?}");
+        assert_eq!(
+            second_output,
+            concat!("0: sparse\n", "  first = 1\n", "  last = 3 (derived)\n",)
         );
     }
 
     #[test]
-    fn emits_unregistered_protocol_fields_alphabetically() {
-        let mut fields = BTreeMap::new();
-        fields.insert("second".to_owned(), field::Value::Bool(false));
-        fields.insert("first".to_owned(), field::Value::Bool(true));
-        fields.insert("empty_list".to_owned(), field::Value::List(Vec::new()));
-        fields.insert(
-            "empty_obj".to_owned(),
-            field::Value::Object(BTreeMap::new()),
-        );
-        fields.insert(
-            "empty_bytes".to_owned(),
-            field::Value::Bytes(Vec::new().into()),
-        );
-        fields.insert(
-            "one_byte".to_owned(),
-            field::Value::Bytes(vec![0xab].into()),
-        );
-        fields.insert(
-            "two_bytes".to_owned(),
-            field::Value::Bytes(vec![0x01, 0xff].into()),
-        );
-        fields.insert(
-            "v4".to_owned(),
-            field::Value::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-        );
-        fields.insert("v6".to_owned(), field::Value::Ipv6(Ipv6Addr::LOCALHOST));
-        fields.insert(
-            "mac".to_owned(),
-            field::Value::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
-        );
-        fields.insert("signed".to_owned(), field::Value::Signed(-7));
+    fn renders_all_scalar_types_and_empty_containers() {
+        static FIELDS: [FieldSchema; 11] = [
+            field_schema("empty_bytes", field::Kind::Bytes, false, &[]),
+            field_schema("empty_list", field::Kind::List, false, &[]),
+            field_schema("empty_obj", field::Kind::Object, false, &[]),
+            field_schema("first", field::Kind::Bool, false, &[]),
+            field_schema("mac", field::Kind::Mac, false, &[]),
+            field_schema("one_byte", field::Kind::Bytes, false, &[]),
+            field_schema("second", field::Kind::Bool, false, &[]),
+            field_schema("signed", field::Kind::Signed, false, &[]),
+            field_schema("two_bytes", field::Kind::Bytes, false, &[]),
+            field_schema("v4", field::Kind::Ipv4, false, &[]),
+            field_schema("v6", field::Kind::Ipv6, false, &[]),
+        ];
+        static SCHEMA: Schema = Schema {
+            protocol: Id::new("scalar-proto"),
+            name: "ScalarProto",
+            fields: &FIELDS,
+        };
 
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "unregistered-proto".to_owned(),
-            fields,
-        }]);
-        let mut tree = builtin_tree(4096);
+        let packet = packet_with_layer(TestLayer {
+            schema: &SCHEMA,
+            values: vec![
+                Some(field::Value::Bytes(Vec::new().into())),
+                Some(field::Value::List(Vec::new())),
+                Some(field::Value::Object(BTreeMap::new())),
+                Some(field::Value::Bool(true)),
+                Some(field::Value::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])),
+                Some(field::Value::Bytes(vec![0xab].into())),
+                Some(field::Value::Bool(false)),
+                Some(field::Value::Signed(-7)),
+                Some(field::Value::Bytes(vec![0x01, 0xff].into())),
+                Some(field::Value::Ipv4(Ipv4Addr::new(192, 0, 2, 1))),
+                Some(field::Value::Ipv6(Ipv6Addr::LOCALHOST)),
+            ],
+        });
+        let mut tree = FieldTree::new(4096);
         let (output, result) = render_packet(&mut tree, &packet);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
             output,
             concat!(
-                "0: unregistered-proto\n",
+                "0: scalar-proto\n",
                 "  empty_bytes = (0 bytes)\n",
                 "  empty_list = []\n",
                 "  empty_obj = {}\n",
@@ -433,49 +463,66 @@ mod tests {
 
     #[test]
     fn renders_nested_lists_and_objects_with_indexed_child_schemas() {
+        static CHILD_FIELDS: [FieldSchema; 2] = [
+            field_schema("kind", field::Kind::Unsigned, false, &[]),
+            field_schema("length", field::Kind::Unsigned, true, &[]),
+        ];
+        static FIELDS: [FieldSchema; 1] = [field_schema(
+            "options",
+            field::Kind::List,
+            false,
+            &CHILD_FIELDS,
+        )];
+        static SCHEMA: Schema = Schema {
+            protocol: Id::new("nested-proto"),
+            name: "NestedProto",
+            fields: &FIELDS,
+        };
+
         let mut option = BTreeMap::new();
         option.insert("kind".to_owned(), field::Value::Unsigned(2));
-        option.insert("mss".to_owned(), field::Value::Unsigned(1460));
+        option.insert("length".to_owned(), field::Value::Unsigned(4));
         option.insert("extra".to_owned(), field::Value::Text("note".to_owned()));
 
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "options".to_owned(),
-            field::Value::List(vec![field::Value::Object(option)]),
-        );
-
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "tcp".to_owned(),
-            fields,
-        }]);
-        let mut tree = builtin_tree(4096);
+        let packet = packet_with_layer(TestLayer {
+            schema: &SCHEMA,
+            values: vec![Some(field::Value::List(vec![field::Value::Object(option)]))],
+        });
+        let mut tree = FieldTree::new(4096);
         let (output, result) = render_packet(&mut tree, &packet);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
             output,
             concat!(
-                "0: tcp\n",
+                "0: nested-proto\n",
                 "  options:\n",
                 "    [0]:\n",
                 "      extra = \"note\"\n",
                 "      kind = 2\n",
-                "      mss = 1460\n",
+                "      length = 4 (derived)\n",
             )
         );
     }
 
     #[test]
     fn escapes_control_and_bidi_characters_once() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "bad\nkey\u{1b}".to_owned(),
-            field::Value::Text("val\u{202e}x".to_owned()),
-        );
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "proto\t\r".to_owned(),
-            fields,
-        }]);
-        let mut tree = builtin_tree(4096);
+        static FIELDS: [FieldSchema; 1] = [field_schema(
+            "bad\nkey\u{1b}",
+            field::Kind::Text,
+            false,
+            &[],
+        )];
+        static SCHEMA: Schema = Schema {
+            protocol: Id::new("proto\t\r"),
+            name: "ControlProto",
+            fields: &FIELDS,
+        };
+
+        let packet = packet_with_layer(TestLayer {
+            schema: &SCHEMA,
+            values: vec![Some(field::Value::Text("val\u{202e}x".to_owned()))],
+        });
+        let mut tree = FieldTree::new(4096);
         let (output, result) = render_packet(&mut tree, &packet);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
@@ -486,19 +533,24 @@ mod tests {
 
     #[test]
     fn enforces_max_tree_depth_and_preserves_prior_lines() {
+        static FIELDS: [FieldSchema; 1] = [field_schema("root", field::Kind::Object, false, &[])];
+        static SCHEMA: Schema = Schema {
+            protocol: Id::new("custom"),
+            name: "Custom",
+            fields: &FIELDS,
+        };
+
         let mut value = field::Value::Unsigned(1);
         for _ in 0..MAX_TREE_DEPTH {
             let mut map = BTreeMap::new();
             map.insert("n".to_owned(), value);
             value = field::Value::Object(map);
         }
-        let mut fields = BTreeMap::new();
-        fields.insert("root".to_owned(), value);
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "custom".to_owned(),
-            fields,
-        }]);
-        let mut tree = builtin_tree(16_384);
+        let packet = packet_with_layer(TestLayer {
+            schema: &SCHEMA,
+            values: vec![Some(value)],
+        });
+        let mut tree = FieldTree::new(16_384);
         let (output, result) = render_packet(&mut tree, &packet);
         let error = result.expect_err("nesting beyond MAX_TREE_DEPTH must fail");
         assert_eq!(
@@ -510,17 +562,24 @@ mod tests {
 
     #[test]
     fn enforces_max_tree_bytes_and_flushes_lines_before_limit() {
-        let mut fields = BTreeMap::new();
-        fields.insert("source_port".to_owned(), field::Value::Unsigned(53000));
-        fields.insert("destination_port".to_owned(), field::Value::Unsigned(53));
-        let packet = packet_with_layers(vec![document::Layer {
-            protocol: "udp".to_owned(),
-            fields,
-        }]);
+        static PAYLOAD_FIELDS: [FieldSchema; 1] =
+            [field_schema("payload", field::Kind::Bytes, false, &[])];
+        static PAYLOAD_SCHEMA: Schema = Schema {
+            protocol: Id::new("custom"),
+            name: "Custom",
+            fields: &PAYLOAD_FIELDS,
+        };
+
+        let packet = packet_with_layer(Udp {
+            source_port: 53000,
+            destination_port: 53,
+            length: WireValue::Auto,
+            checksum: WireValue::Auto,
+        });
 
         // "0: udp\n" (7 bytes) + "  source_port = 53000\n" (22 bytes) = 29 bytes.
         // Next line "  destination_port = 53\n" (24 bytes) would exceed 29 bytes.
-        let mut tree = builtin_tree(29);
+        let mut tree = FieldTree::new(29);
         let (output, result) = render_packet(&mut tree, &packet);
         let error = result.expect_err("third line must exceed byte budget");
         assert_eq!(
@@ -530,16 +589,11 @@ mod tests {
         assert_eq!(output, "0: udp\n  source_port = 53000\n");
 
         // Large byte payload is rejected before formatting when remaining < 2 * len.
-        let mut big_fields = BTreeMap::new();
-        big_fields.insert(
-            "payload".to_owned(),
-            field::Value::Bytes(vec![0u8; 32].into()),
-        );
-        let big_packet = packet_with_layers(vec![document::Layer {
-            protocol: "custom".to_owned(),
-            fields: big_fields,
-        }]);
-        let mut small_tree = builtin_tree(20);
+        let big_packet = packet_with_layer(TestLayer {
+            schema: &PAYLOAD_SCHEMA,
+            values: vec![Some(field::Value::Bytes(vec![0u8; 32].into()))],
+        });
+        let mut small_tree = FieldTree::new(20);
         let (big_output, big_result) = render_packet(&mut small_tree, &big_packet);
         let big_error = big_result.expect_err("large bytes must fail budget pre-check");
         assert_eq!(

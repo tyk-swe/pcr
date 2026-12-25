@@ -50,6 +50,7 @@ impl crate::commands::Spec for Args {
             command: "capture",
             rust_types: &[
                 "crate::output::capture::Summary",
+                "crate::output::frame::BorrowedRecord",
                 "crate::output::frame::Record",
             ],
             events: &["complete", "frame"],
@@ -135,7 +136,7 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
         decoding.tree = args
             .tree
             .tree
-            .then(|| FieldTree::new(Arc::clone(&registry), args.tree.max_tree_bytes));
+            .then(|| FieldTree::new(args.tree.max_tree_bytes));
     }
     // `Decoding` evaluates the same filter itself so a frame is decoded at most once.
     let selector = if decoding.is_none() {

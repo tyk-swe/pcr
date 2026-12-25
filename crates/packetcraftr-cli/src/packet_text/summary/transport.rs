@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Fields, unsigned};
+use super::{FieldLookup, unsigned};
 
 const TCP_ACK: u64 = 0x010;
 const TCP_FLAG_NAMES: &[(u64, &str)] = &[
@@ -18,12 +18,12 @@ const TCP_FLAG_NAMES: &[(u64, &str)] = &[
     (0x100, "NS"),
 ];
 
-pub(super) fn tcp(fields: &Fields) -> Option<String> {
+pub(super) fn tcp(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     Some(format!("{}{}", ports(fields)?, tcp_detail(fields)))
 }
 
 /// Flags, sequence numbers, and window, each with a leading space.
-pub(super) fn tcp_detail(fields: &Fields) -> String {
+pub(super) fn tcp_detail(fields: &(impl FieldLookup + ?Sized)) -> String {
     let mut out = String::new();
     let flags = unsigned(fields, "flags");
     if let Some(bits) = flags {
@@ -55,7 +55,7 @@ fn tcp_flags(bits: u64) -> String {
     }
 }
 
-pub(super) fn udp(fields: &Fields) -> Option<String> {
+pub(super) fn udp(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let ports = ports(fields)?;
     Some(match unsigned(fields, "length") {
         Some(length) => format!("{ports} len={length}"),
@@ -63,14 +63,14 @@ pub(super) fn udp(fields: &Fields) -> Option<String> {
     })
 }
 
-pub(super) fn udp_detail(fields: &Fields) -> String {
+pub(super) fn udp_detail(fields: &(impl FieldLookup + ?Sized)) -> String {
     match unsigned(fields, "length") {
         Some(length) => format!("UDP len={length}"),
         None => String::from("UDP"),
     }
 }
 
-pub(super) fn sctp(fields: &Fields) -> Option<String> {
+pub(super) fn sctp(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let ports = ports(fields)?;
     Some(match unsigned(fields, "verification_tag") {
         Some(tag) => format!("{ports} vtag=0x{tag:08x}"),
@@ -78,14 +78,14 @@ pub(super) fn sctp(fields: &Fields) -> Option<String> {
     })
 }
 
-pub(super) fn sctp_detail(fields: &Fields) -> String {
+pub(super) fn sctp_detail(fields: &(impl FieldLookup + ?Sized)) -> String {
     match unsigned(fields, "verification_tag") {
         Some(tag) => format!("SCTP vtag=0x{tag:08x}"),
         None => String::from("SCTP"),
     }
 }
 
-fn ports(fields: &Fields) -> Option<String> {
+fn ports(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let source = unsigned(fields, "source_port")?;
     let destination = unsigned(fields, "destination_port")?;
     Some(format!("{source} -> {destination}"))

@@ -7,10 +7,14 @@ use super::{
     Record, RecordValue,
 };
 use crate::field;
-use crate::layer::{FieldSchema, Id, reflect_set, reflective_layer};
+use crate::layer::{
+    FieldMapSink, FieldSchema, FieldSinkError, FieldValueSink, Id, ReflectiveField, reflect_set,
+    reflective_layer,
+};
 use crate::protocol::common::structured::{Object, list, member, object};
 use crate::protocol::common::{out_of_range, read_only, wrong_type};
 use bytes::Bytes;
+use std::fmt::{self, Write as _};
 
 impl Dns {
     fn assign(&mut self, name: &str, value: field::Value) -> Result<(), field::Error> {
@@ -51,7 +55,263 @@ reflective_layer! {
         "qclass" => { kind: List, derived: false, required: false, description: "Question qclass values", get |layer| Some(field::Value::List(layer.questions.iter().map(|q| (q.class).into()).collect())), set |_layer, _value, name| read_only(dns_schema(), name) },
         "wire" => { kind: Bytes, derived: false, required: false, description: "Retained original message; explicit field edits invalidate it", get |layer| (!layer.wire.is_empty()).then(|| layer.wire.clone().into()), set |_layer, _value, name| read_only(dns_schema(), name) }
     }
+    has_any_field |_| true;
+    serialize_field serialize_dns_field;
     layout pub(super) fn dns_layout();
+}
+
+struct QNameDisplay<'a>(&'a Name);
+
+impl fmt::Display for QNameDisplay<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let labels = self.0.labels();
+        if labels.is_empty() {
+            return formatter.write_str(".");
+        }
+        for (label_index, label) in labels.iter().enumerate() {
+            if label_index != 0 {
+                formatter.write_str(".")?;
+            }
+            for &byte in label {
+                if byte == b' ' || (byte.is_ascii_graphic() && !matches!(byte, b'.' | b'\\')) {
+                    formatter.write_char(char::from(byte))?;
+                } else {
+                    write!(formatter, "\\{byte:03}")?;
+                }
+            }
+        }
+        formatter.write_str(".")
+    }
+}
+
+fn serialize_dns_field(
+    layer: &Dns,
+    index: usize,
+    name: &'static str,
+    map: &mut dyn FieldMapSink,
+) -> Result<(), FieldSinkError> {
+    match index {
+        0 => map.entry(name, &mut |sink| sink.unsigned(u64::from(layer.id))),
+        1 => map.entry(name, &mut |sink| sink.bool(layer.response)),
+        2 => map.entry(name, &mut |sink| sink.unsigned(u64::from(layer.opcode))),
+        3 => map.entry(name, &mut |sink| sink.bool(layer.authoritative_answer)),
+        4 => map.entry(name, &mut |sink| sink.bool(layer.truncated)),
+        5 => map.entry(name, &mut |sink| sink.bool(layer.recursion_desired)),
+        6 => map.entry(name, &mut |sink| sink.bool(layer.recursion_available)),
+        7 => map.entry(name, &mut |sink| sink.bool(layer.reserved)),
+        8 => map.entry(name, &mut |sink| sink.bool(layer.authenticated_data)),
+        9 => map.entry(name, &mut |sink| sink.bool(layer.checking_disabled)),
+        10 => map.entry(name, &mut |sink| sink.unsigned(u64::from(layer.rcode))),
+        11 => map.entry(name, &mut |sink| {
+            layer.question_count.serialize_reflective_value(sink)
+        }),
+        12 => map.entry(name, &mut |sink| {
+            layer.answer_count.serialize_reflective_value(sink)
+        }),
+        13 => map.entry(name, &mut |sink| {
+            layer.authority_count.serialize_reflective_value(sink)
+        }),
+        14 => map.entry(name, &mut |sink| {
+            layer.additional_count.serialize_reflective_value(sink)
+        }),
+        15 => map.entry(name, &mut |sink| {
+            serialize_questions(&layer.questions, sink)
+        }),
+        16 => map.entry(name, &mut |sink| serialize_records(&layer.answers, sink)),
+        17 => map.entry(name, &mut |sink| {
+            serialize_records(&layer.authorities, sink)
+        }),
+        18 => map.entry(name, &mut |sink| {
+            serialize_records(&layer.additionals, sink)
+        }),
+        19 => map.entry(name, &mut |sink| {
+            sink.list(Some(layer.questions.len()), &mut |seq| {
+                for q in &layer.questions {
+                    seq.element(&mut |s| s.display_text(&QNameDisplay(&q.name)))?;
+                }
+                Ok(())
+            })
+        }),
+        20 => map.entry(name, &mut |sink| {
+            sink.list(Some(layer.questions.len()), &mut |seq| {
+                for q in &layer.questions {
+                    seq.element(&mut |s| s.unsigned(u64::from(q.query_type)))?;
+                }
+                Ok(())
+            })
+        }),
+        21 => map.entry(name, &mut |sink| {
+            sink.list(Some(layer.questions.len()), &mut |seq| {
+                for q in &layer.questions {
+                    seq.element(&mut |s| s.unsigned(u64::from(q.class)))?;
+                }
+                Ok(())
+            })
+        }),
+        22 => {
+            if !layer.wire.is_empty() {
+                map.entry(name, &mut |sink| sink.bytes(&layer.wire))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn serialize_questions(
+    values: &[Question],
+    sink: &mut dyn FieldValueSink,
+) -> Result<(), FieldSinkError> {
+    sink.list(Some(values.len()), &mut |seq| {
+        for q in values {
+            seq.element(&mut |s| {
+                s.object(Some(3), &mut |obj| {
+                    obj.entry("class", &mut |v| v.unsigned(u64::from(q.class)))?;
+                    obj.entry("name", &mut |v| v.display_text(&q.name))?;
+                    obj.entry("type", &mut |v| v.unsigned(u64::from(q.query_type)))
+                })
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn serialize_records(
+    values: &[Record],
+    sink: &mut dyn FieldValueSink,
+) -> Result<(), FieldSinkError> {
+    sink.list(Some(values.len()), &mut |seq| {
+        for record in values {
+            seq.element(&mut |s| {
+                s.object(Some(5), &mut |obj| {
+                    obj.entry("class", &mut |v| v.unsigned(u64::from(record.class)))?;
+                    obj.entry("owner", &mut |v| v.display_text(&record.owner))?;
+                    obj.entry("ttl", &mut |v| v.unsigned(u64::from(record.ttl)))?;
+                    obj.entry("type", &mut |v| {
+                        v.unsigned(u64::from(record.value.type_code()))
+                    })?;
+                    obj.entry("value", &mut |v| serialize_record_value(&record.value, v))
+                })
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn serialize_record_value(
+    value: &RecordValue,
+    sink: &mut dyn FieldValueSink,
+) -> Result<(), FieldSinkError> {
+    match value {
+        RecordValue::A(addr) => sink.object(Some(2), &mut |obj| {
+            obj.entry("address", &mut |v| v.ipv4(*addr))?;
+            obj.entry("kind", &mut |v| v.text("a"))
+        }),
+        RecordValue::Aaaa(addr) => sink.object(Some(2), &mut |obj| {
+            obj.entry("address6", &mut |v| v.ipv6(*addr))?;
+            obj.entry("kind", &mut |v| v.text("aaaa"))
+        }),
+        RecordValue::Cname(name) | RecordValue::Ns(name) | RecordValue::Ptr(name) => {
+            let kind = match value {
+                RecordValue::Cname(_) => "cname",
+                RecordValue::Ns(_) => "ns",
+                _ => "ptr",
+            };
+            sink.object(Some(2), &mut |obj| {
+                obj.entry("kind", &mut |v| v.text(kind))?;
+                obj.entry("name", &mut |v| v.display_text(name))
+            })
+        }
+        RecordValue::Mx {
+            preference,
+            exchange,
+        } => sink.object(Some(3), &mut |obj| {
+            obj.entry("exchange", &mut |v| v.display_text(exchange))?;
+            obj.entry("kind", &mut |v| v.text("mx"))?;
+            obj.entry("preference", &mut |v| v.unsigned(u64::from(*preference)))
+        }),
+        RecordValue::Soa {
+            primary_name_server,
+            responsible_mailbox,
+            serial,
+            refresh,
+            retry,
+            expire,
+            minimum,
+        } => sink.object(Some(8), &mut |obj| {
+            obj.entry("expire", &mut |v| v.unsigned(u64::from(*expire)))?;
+            obj.entry("kind", &mut |v| v.text("soa"))?;
+            obj.entry("minimum", &mut |v| v.unsigned(u64::from(*minimum)))?;
+            obj.entry("primary_name_server", &mut |v| {
+                v.display_text(primary_name_server)
+            })?;
+            obj.entry("refresh", &mut |v| v.unsigned(u64::from(*refresh)))?;
+            obj.entry("responsible_mailbox", &mut |v| {
+                v.display_text(responsible_mailbox)
+            })?;
+            obj.entry("retry", &mut |v| v.unsigned(u64::from(*retry)))?;
+            obj.entry("serial", &mut |v| v.unsigned(u64::from(*serial)))
+        }),
+        RecordValue::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => sink.object(Some(5), &mut |obj| {
+            obj.entry("kind", &mut |v| v.text("srv"))?;
+            obj.entry("port", &mut |v| v.unsigned(u64::from(*port)))?;
+            obj.entry("priority", &mut |v| v.unsigned(u64::from(*priority)))?;
+            obj.entry("target", &mut |v| v.display_text(target))?;
+            obj.entry("weight", &mut |v| v.unsigned(u64::from(*weight)))
+        }),
+        RecordValue::Caa { flags, tag, value } => sink.object(Some(4), &mut |obj| {
+            obj.entry("data", &mut |v| v.bytes(value))?;
+            obj.entry("flags", &mut |v| v.unsigned(u64::from(*flags)))?;
+            obj.entry("kind", &mut |v| v.text("caa"))?;
+            obj.entry("tag", &mut |v| v.bytes(tag))
+        }),
+        RecordValue::Txt(strings) => sink.object(Some(2), &mut |obj| {
+            obj.entry("kind", &mut |v| v.text("txt"))?;
+            obj.entry("strings", &mut |v| {
+                v.list(Some(strings.len()), &mut |seq| {
+                    for s in strings {
+                        seq.element(&mut |item| item.bytes(s))?;
+                    }
+                    Ok(())
+                })
+            })
+        }),
+        RecordValue::Unknown { type_code, rdata } => sink.object(Some(3), &mut |obj| {
+            obj.entry("kind", &mut |v| v.text("unknown"))?;
+            obj.entry("rdata", &mut |v| v.bytes(rdata))?;
+            obj.entry("type", &mut |v| v.unsigned(u64::from(*type_code)))
+        }),
+        RecordValue::Opt(edns) => sink.object(Some(7), &mut |obj| {
+            obj.entry("dnssec_ok", &mut |v| v.bool(edns.dnssec_ok))?;
+            obj.entry("extended_response_code", &mut |v| {
+                v.unsigned(u64::from(edns.extended_response_code))
+            })?;
+            obj.entry("flags", &mut |v| v.unsigned(u64::from(edns.flags)))?;
+            obj.entry("kind", &mut |v| v.text("opt"))?;
+            obj.entry("options", &mut |v| {
+                v.list(Some(edns.options.len()), &mut |seq| {
+                    for opt in &edns.options {
+                        seq.element(&mut |item| {
+                            item.object(Some(2), &mut |opt_obj| {
+                                opt_obj.entry("code", &mut |c| c.unsigned(u64::from(opt.code)))?;
+                                opt_obj.entry("data", &mut |d| d.bytes(&opt.data))
+                            })
+                        })?;
+                    }
+                    Ok(())
+                })
+            })?;
+            obj.entry("udp_payload_size", &mut |v| {
+                v.unsigned(u64::from(edns.udp_payload_size))
+            })?;
+            obj.entry("version", &mut |v| v.unsigned(u64::from(edns.version)))
+        }),
+    }
 }
 
 const QUESTION_FIELDS: &[FieldSchema] = &[

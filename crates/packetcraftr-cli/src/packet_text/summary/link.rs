@@ -3,9 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Fields, display, joined, pair, unsigned};
+use super::{FieldLookup, display, joined, pair, unsigned};
 
-pub(super) fn ethernet(fields: &Fields) -> Option<String> {
+pub(super) fn ethernet(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let (source, destination) = pair(fields, "source", "destination")?;
     let mut out = format!("{source} -> {destination}");
     if let Some(ether_type) = unsigned(fields, "ether_type") {
@@ -14,7 +14,7 @@ pub(super) fn ethernet(fields: &Fields) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn arp(fields: &Fields) -> Option<String> {
+pub(super) fn arp(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let operation = unsigned(fields, "operation").map(operation_name);
     let addresses = match (
         display(fields, "sender_protocol"),
@@ -29,7 +29,7 @@ pub(super) fn arp(fields: &Fields) -> Option<String> {
     joined(operation.into_iter().chain(addresses).collect())
 }
 
-pub(super) fn arp_detail(fields: &Fields) -> Option<String> {
+pub(super) fn arp_detail(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let operation = unsigned(fields, "operation").map(operation_name);
     let sender = display(fields, "sender_hardware").map(|hardware| format!("sender={hardware}"));
     joined(operation.into_iter().chain(sender).collect())

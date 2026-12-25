@@ -6,7 +6,9 @@ mod opaque;
 mod reflection;
 pub mod selector;
 
-pub use model::{FieldSchema, Id, Layer, Schema};
+pub use model::{
+    FieldMapSink, FieldSchema, FieldSeqSink, FieldSinkError, FieldValueSink, Id, Layer, Schema,
+};
 pub use opaque::{Malformed, Padding, Raw, hex_digit_bytes, parse_hex, raw_layout};
 pub(crate) use opaque::{MalformedCodec, PaddingCodec, RawCodec};
 pub(crate) use reflection::reflective_layer;

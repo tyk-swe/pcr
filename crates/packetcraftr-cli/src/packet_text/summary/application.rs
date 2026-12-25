@@ -3,10 +3,10 @@
 
 use packetcraftr_core::field::Value;
 
-use super::{Fields, boolean, joined, text, unsigned};
+use super::{FieldLookup, boolean, joined, text, unsigned};
 use crate::terminal::terminal_safe;
 
-pub(super) fn dns(fields: &Fields) -> Option<String> {
+pub(super) fn dns(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let response = boolean(fields, "response");
     let kind = response.map(|response| String::from(if response { "response" } else { "query" }));
     let id = unsigned(fields, "id").map(|id| format!("id=0x{id:04x}"));
@@ -25,28 +25,28 @@ pub(super) fn dns(fields: &Fields) -> Option<String> {
     )
 }
 
-fn first_question_name(fields: &Fields) -> Option<String> {
-    if let Some(Value::List(questions)) = fields.get("questions")
+fn first_question_name(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
+    if let Some(Value::List(questions)) = fields.get("questions").as_deref()
         && let Some(Value::Object(first)) = questions.first()
         && let Some(name) = first.get("name")
     {
         return Some(name.to_string());
     }
-    match fields.get("qname") {
+    match fields.get("qname").as_deref() {
         Some(Value::List(names)) => names.first().map(ToString::to_string),
         _ => None,
     }
 }
 
-pub(super) fn http(fields: &Fields) -> Option<String> {
-    let version = text(fields, "version").map(terminal_safe);
+pub(super) fn http(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
+    let version = text(fields, "version").map(|version| terminal_safe(&version));
     if let Some(method) = text(fields, "method") {
-        let target = match fields.get("target") {
+        let target = match fields.get("target").as_deref() {
             Some(Value::Text(target)) => Some(terminal_safe(target)),
             Some(Value::Bytes(target)) => Some(terminal_safe(&String::from_utf8_lossy(target))),
             _ => None,
         };
-        let parts = std::iter::once(terminal_safe(method))
+        let parts = std::iter::once(terminal_safe(&method))
             .chain(target)
             .chain(version);
         return joined(parts.collect());
@@ -60,7 +60,7 @@ pub(super) fn http(fields: &Fields) -> Option<String> {
 
 /// Labels the negotiated version bare, a ClientHello's offer with `offers=`, and otherwise the
 /// legacy record version with `record=`, since TLS 1.3 freezes the record version at TLS 1.2.
-pub(super) fn tls(fields: &Fields) -> Option<String> {
+pub(super) fn tls(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
     let message = unsigned(fields, "handshake_type")
         .map(handshake_name)
         .or_else(|| unsigned(fields, "content_type").map(content_type_name));
@@ -70,8 +70,8 @@ pub(super) fn tls(fields: &Fields) -> Option<String> {
         .or_else(|| {
             unsigned(fields, "version").map(|version| format!("record={}", version_name(version)))
         });
-    let sni = text(fields, "sni").map(|sni| format!("sni={}", terminal_safe(sni)));
-    let alpn = match fields.get("alpn") {
+    let sni = text(fields, "sni").map(|sni| format!("sni={}", terminal_safe(&sni)));
+    let alpn = match fields.get("alpn").as_deref() {
         Some(Value::List(protocols)) if !protocols.is_empty() => Some(format!(
             "alpn={}",
             protocols
@@ -92,8 +92,9 @@ pub(super) fn tls(fields: &Fields) -> Option<String> {
     )
 }
 
-fn offered_versions(fields: &Fields) -> Option<String> {
-    let Some(Value::List(versions)) = fields.get("supported_versions") else {
+fn offered_versions(fields: &(impl FieldLookup + ?Sized)) -> Option<String> {
+    let supported = fields.get("supported_versions");
+    let Some(Value::List(versions)) = supported.as_deref() else {
         return None;
     };
     let names = versions

@@ -21,5 +21,6 @@ reflective_layer! {
             "version" => {kind:Text,derived:false,required:false,description:"HTTP/1 version",get |layer| Some(field::Value::Text(match &layer.head.start {StartLine::Request {version,..}|StartLine::Response {version,..}=>version.clone()})),set |_layer,_value,name| read_only(http_schema(),name)},
             "headers" => {kind:List,derived:false,required:false,description:"Ordered header names and exact values",children: HEADER_FIELDS,get |layer| Some(field::Value::List(layer.head.headers.iter().map(|h|field::Value::Object(BTreeMap::from([("name".to_owned(),field::Value::Text(h.name.clone())),("value".to_owned(),field::Value::Bytes(h.value.clone()))]))).collect())),set |_layer,_value,name| read_only(http_schema(),name)},
     }
+    has_any_field |_| true;
     layout pub(super) fn http_layout();
 }

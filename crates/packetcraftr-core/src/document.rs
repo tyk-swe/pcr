@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tyk-swe
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod borrowed;
 mod convert;
 mod error;
 pub mod os_fingerprints;
@@ -14,6 +15,7 @@ pub mod service_probes;
 mod types;
 pub mod udp_profiles;
 
+pub use borrowed::BorrowedPacket;
 pub use error::Error;
 pub use types::{
     DEFAULT_MAX_DOCUMENT_BYTES, DocumentLimits, Format, Layer, Limit, MAX_DOCUMENT_NESTING,

@@ -167,6 +167,7 @@ reflective_layer! {
         "supported_versions" => { kind: List, derived: false, required: false, description: "Versions offered by a ClientHello", get |layer| optional_codes(&layer.supported_versions), set |_layer, _value, name| read_only(tls_schema(), name) },
         "supported_groups" => { kind: List, derived: false, required: false, description: "Named groups offered by a ClientHello", get |layer| optional_codes(&layer.supported_groups), set |_layer, _value, name| read_only(tls_schema(), name) }
     }
+    has_any_field |_| true;
     layout pub(super) fn tls_layout();
 }
 

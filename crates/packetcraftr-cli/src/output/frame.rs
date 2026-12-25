@@ -5,13 +5,14 @@ use std::num::NonZeroU64;
 use std::time::SystemTime;
 
 use bytes::Bytes;
+use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 
 use packetcraftr_core::frame::{Frame, unix_floor};
 use packetcraftr_core::{decode::DecodedPacket, layout};
 
 use super::contract::Error;
-use super::envelope::Diagnostic;
+use super::envelope::{Diagnostic, Severity};
 use super::hex::CompactHex;
 
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
@@ -78,6 +79,46 @@ impl TryFrom<(u64, Frame, &DecodedPacket)> for Record {
 }
 
 impl crate::output::stream::StreamRecord for Record {
+    fn event_name(&self) -> &'static str {
+        "frame"
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct BorrowedRecord<'a> {
+    pub source_frame: SourceFrame,
+    pub frame: Captured,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<BorrowedStack<'a>>,
+}
+
+impl TryFrom<(u64, Frame)> for BorrowedRecord<'_> {
+    type Error = Error;
+
+    fn try_from((source_frame, frame): (u64, Frame)) -> Result<Self, Error> {
+        Ok(Self {
+            source_frame: source_frame.try_into()?,
+            frame: frame.try_into()?,
+            decoded: None,
+        })
+    }
+}
+
+impl<'a> TryFrom<(u64, Frame, &'a DecodedPacket)> for BorrowedRecord<'a> {
+    type Error = Error;
+
+    fn try_from(
+        (source_frame, frame, decoded): (u64, Frame, &'a DecodedPacket),
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            source_frame: source_frame.try_into()?,
+            frame: frame.try_into()?,
+            decoded: Some(BorrowedStack::from(decoded)),
+        })
+    }
+}
+
+impl crate::output::stream::StreamRecord for BorrowedRecord<'_> {
     fn event_name(&self) -> &'static str {
         "frame"
     }
@@ -294,6 +335,126 @@ impl From<&DecodedPacket> for Stack {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedDiagnostic<'a>(pub &'a packetcraftr_core::diagnostic::Diagnostic);
+
+impl Serialize for BorrowedDiagnostic<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let field_count =
+            3 + usize::from(self.0.layer.is_some()) + usize::from(self.0.field.is_some());
+        let mut state = serializer.serialize_struct("Diagnostic", field_count)?;
+        state.serialize_field("code", self.0.code)?;
+        state.serialize_field("severity", &Severity::from(self.0.severity))?;
+        state.serialize_field("message", self.0.message.as_str())?;
+        if let Some(layer) = self.0.layer {
+            state.serialize_field("layer", &layer)?;
+        }
+        if let Some(field) = self.0.field {
+            state.serialize_field("field", field)?;
+        }
+        state.end()
+    }
+}
+
+struct BorrowedDiagnostics<'a>(&'a [packetcraftr_core::diagnostic::Diagnostic]);
+
+impl Serialize for BorrowedDiagnostics<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for diagnostic in self.0 {
+            seq.serialize_element(&BorrowedDiagnostic(diagnostic))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedLayout<'a>(pub &'a layout::PacketLayout);
+
+impl Serialize for BorrowedLayout<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Layout", 1)?;
+        state.serialize_field("layers", &BorrowedLayerLayouts(&self.0.layers))?;
+        state.end()
+    }
+}
+
+struct BorrowedLayerLayouts<'a>(&'a [layout::LayerLayout]);
+
+impl Serialize for BorrowedLayerLayouts<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for layer in self.0 {
+            seq.serialize_element(&BorrowedLayerLayout(layer))?;
+        }
+        seq.end()
+    }
+}
+
+struct BorrowedLayerLayout<'a>(&'a layout::LayerLayout);
+
+impl Serialize for BorrowedLayerLayout<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("LayerLayout", 4)?;
+        state.serialize_field("index", &self.0.index)?;
+        state.serialize_field("protocol", self.0.protocol.as_str())?;
+        state.serialize_field("range", &ByteRange::from(self.0.range))?;
+        state.serialize_field(
+            "fields",
+            &BorrowedFieldLayouts {
+                schema: self.0.schema,
+                fields: &self.0.fields,
+            },
+        )?;
+        state.end()
+    }
+}
+
+struct BorrowedFieldLayouts<'a> {
+    schema: &'static packetcraftr_core::layer::Schema,
+    fields: &'a [layout::FieldLayout],
+}
+
+impl Serialize for BorrowedFieldLayouts<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.fields.len()))?;
+        for field in self.fields {
+            seq.serialize_element(&FieldLayout {
+                name: field.name(self.schema).unwrap_or_default(),
+                range: field.range.into(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedStack<'a> {
+    pub packet: packetcraftr_core::document::BorrowedPacket<'a>,
+    pub layout: BorrowedLayout<'a>,
+    pub diagnostics: &'a [packetcraftr_core::diagnostic::Diagnostic],
+}
+
+impl<'a> From<&'a DecodedPacket> for BorrowedStack<'a> {
+    fn from(decoded: &'a DecodedPacket) -> Self {
+        Self {
+            packet: packetcraftr_core::document::BorrowedPacket::new(&decoded.packet),
+            layout: BorrowedLayout(&decoded.layout),
+            diagnostics: &decoded.diagnostics,
+        }
+    }
+}
+
+impl Serialize for BorrowedStack<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Stack", 3)?;
+        state.serialize_field("packet", &self.packet)?;
+        state.serialize_field("layout", &self.layout)?;
+        state.serialize_field("diagnostics", &BorrowedDiagnostics(self.diagnostics))?;
+        state.end()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Decoded {
     pub frame: Captured,
@@ -318,5 +479,144 @@ impl TryFrom<DecodedPacket> for Decoded {
             layout: layout.into(),
             diagnostics: diagnostics.into_iter().map(Into::into).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use bytes::Bytes;
+    use packetcraftr_core::build::Builder;
+    use packetcraftr_core::decode::{Dissector, Options as DecodeOptions};
+    use packetcraftr_core::diagnostic::{Diagnostic as CoreDiagnostic, Severity as CoreSeverity};
+    use packetcraftr_core::frame::{Frame, LinkType};
+    use packetcraftr_core::packet::Packet;
+    use packetcraftr_core::protocol::application::dns::{
+        Dns, Edns, EdnsOption, Question, Record as DnsRecord, RecordValue,
+    };
+    use packetcraftr_core::protocol::builtin;
+    use packetcraftr_core::protocol::link::Ethernet;
+    use packetcraftr_core::protocol::network::Ipv4;
+    use packetcraftr_core::protocol::transport::{Tcp, Udp};
+
+    use super::{BorrowedRecord, Record};
+
+    fn build_and_decode(packet: Packet) -> (Frame, packetcraftr_core::decode::DecodedPacket) {
+        let registry = builtin::registry();
+        let encoded = Builder::new(Arc::clone(&registry))
+            .build(packet, Default::default(), Default::default())
+            .unwrap();
+        let frame = Frame::new(
+            Some(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789)),
+            LinkType::ETHERNET,
+            encoded.bytes,
+        )
+        .unwrap();
+        let decoded = Dissector::new(registry)
+            .decode(frame.clone(), DecodeOptions::default())
+            .unwrap();
+        (frame, decoded)
+    }
+
+    #[test]
+    fn borrowed_record_matches_owned_record_for_dns_and_diagnostics() {
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Ipv4 {
+            source: Ipv4Addr::new(8, 8, 8, 8),
+            destination: Ipv4Addr::new(192, 0, 2, 1),
+            ..Ipv4::default()
+        });
+        packet.push(Udp {
+            source_port: 53,
+            destination_port: 54321,
+            ..Udp::default()
+        });
+        let mut dns = Dns::default();
+        dns.id = 0x4242;
+        dns.response = true;
+        dns.recursion_desired = true;
+        dns.recursion_available = true;
+        dns.questions = vec![Question {
+            name: "www.example.com.".parse().unwrap(),
+            query_type: 1,
+            class: 1,
+        }];
+        dns.answers = vec![DnsRecord {
+            owner: "www.example.com.".parse().unwrap(),
+            class: 1,
+            ttl: 300,
+            value: RecordValue::A(Ipv4Addr::new(93, 184, 216, 34)),
+        }];
+        dns.authorities = vec![DnsRecord {
+            owner: "example.com.".parse().unwrap(),
+            class: 1,
+            ttl: 3600,
+            value: RecordValue::Ns("ns1.example.com.".parse().unwrap()),
+        }];
+        dns.additionals = vec![DnsRecord::opt(Edns {
+            udp_payload_size: 1232,
+            extended_response_code: 0,
+            version: 0,
+            dnssec_ok: true,
+            flags: 0x8000,
+            options: vec![EdnsOption {
+                code: 10,
+                data: Bytes::from_static(&[1, 2, 3, 4]),
+            }],
+        })];
+        packet.push(dns);
+        let (frame, mut decoded) = build_and_decode(packet);
+        decoded.diagnostics.push(
+            CoreDiagnostic::new(CoreSeverity::Warning, "decode.test_warn", "test warning")
+                .at_layer(3)
+                .at_field("questions"),
+        );
+        decoded.diagnostics.push(CoreDiagnostic::new(
+            CoreSeverity::Info,
+            "decode.test_info",
+            "plain info",
+        ));
+
+        let owned = Record::try_from((1, frame.clone(), &decoded)).unwrap();
+        let borrowed = BorrowedRecord::try_from((1, frame, &decoded)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&borrowed).unwrap(),
+            serde_json::to_string(&owned).unwrap()
+        );
+    }
+
+    #[test]
+    fn borrowed_record_matches_owned_record_for_tcp_and_undissected() {
+        let mut packet = Packet::default();
+        packet.push(Ethernet::default());
+        packet.push(Ipv4 {
+            source: Ipv4Addr::new(192, 0, 2, 10),
+            destination: Ipv4Addr::new(198, 51, 100, 20),
+            ..Ipv4::default()
+        });
+        packet.push(Tcp {
+            source_port: 51515,
+            destination_port: 443,
+            ..Tcp::default()
+        });
+        let (frame, decoded) = build_and_decode(packet);
+
+        let owned = Record::try_from((7, frame.clone(), &decoded)).unwrap();
+        let borrowed = BorrowedRecord::try_from((7, frame.clone(), &decoded)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&borrowed).unwrap(),
+            serde_json::to_string(&owned).unwrap()
+        );
+
+        let owned_plain = Record::try_from((7, frame.clone())).unwrap();
+        let borrowed_plain = BorrowedRecord::try_from((7, frame)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&borrowed_plain).unwrap(),
+            serde_json::to_string(&owned_plain).unwrap()
+        );
     }
 }

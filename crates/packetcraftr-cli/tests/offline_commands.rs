@@ -8408,3 +8408,82 @@ fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
         "{header_text}"
     );
 }
+
+#[test]
+fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut shb_body = Vec::new();
+    shb_body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+    shb_body.extend_from_slice(&1_u16.to_le_bytes());
+    shb_body.extend_from_slice(&0_u16.to_le_bytes());
+    shb_body.extend_from_slice(&(-1_i64).to_le_bytes());
+
+    let mut idb_body = Vec::new();
+    idb_body.extend_from_slice(&1_u16.to_le_bytes());
+    idb_body.extend_from_slice(&0_u16.to_le_bytes());
+    idb_body.extend_from_slice(&65535_u32.to_le_bytes());
+    idb_body.extend_from_slice(&build_pcapng_option(9, &[10]));
+    idb_body.extend_from_slice(&build_pcapng_option(14, &123_i64.to_le_bytes()));
+    idb_body.extend_from_slice(&build_pcapng_option(0, &[]));
+
+    let make_epb = |ticks: u64, comment: Option<&[u8]>| {
+        let payload = [0xaa_u8; 20];
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&((ticks >> 32) as u32).to_le_bytes());
+        body.extend_from_slice(&(ticks as u32).to_le_bytes());
+        body.extend_from_slice(&20_u32.to_le_bytes());
+        body.extend_from_slice(&20_u32.to_le_bytes());
+        body.extend_from_slice(&payload);
+        if let Some(comment) = comment {
+            body.extend_from_slice(&build_pcapng_option(1, comment));
+            body.extend_from_slice(&build_pcapng_option(0, &[]));
+        }
+        build_pcapng_block(0x0000_0006, &body)
+    };
+
+    let mut capture = Vec::new();
+    capture.extend_from_slice(&build_pcapng_block(0x0a0d_0d0a, &shb_body));
+    capture.extend_from_slice(&build_pcapng_block(0x0000_0001, &idb_body));
+    capture.extend_from_slice(&make_epb(2_005, Some(b"sub-ns packet")));
+    capture.extend_from_slice(&make_epb(10_000_003_005, None));
+
+    let capture_file = dir.path().join("subnanosecond.pcapng");
+    std::fs::write(&capture_file, &capture).unwrap();
+
+    let header_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        "--header-only",
+        capture_file.to_str().unwrap(),
+    ];
+    let header_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&header_args), &header_args)).unwrap();
+    assert_eq!(header_doc["result"]["files"][0]["status"], "ok");
+    assert_eq!(
+        header_doc["result"]["files"][0]["interfaces"][0]["timestamp_resolution"],
+        serde_json::json!({"kind": "decimal", "exponent": 10})
+    );
+
+    let full_args = [
+        "--output",
+        "json",
+        "files",
+        "info",
+        capture_file.to_str().unwrap(),
+    ];
+    let full_doc: serde_json::Value =
+        serde_json::from_str(&assert_success(&run(&full_args), &full_args)).unwrap();
+    let entry = &full_doc["result"]["files"][0];
+    assert_eq!(entry["status"], "ok");
+    assert_eq!(entry["packets"], 2);
+    assert_eq!(entry["packet_comments"], 1);
+    assert_eq!(entry["first_timestamp"]["unix_seconds"], 123);
+    assert_eq!(entry["first_timestamp"]["nanoseconds"], 200);
+    assert_eq!(entry["last_timestamp"]["unix_seconds"], 124);
+    assert_eq!(entry["last_timestamp"]["nanoseconds"], 300);
+    assert_eq!(entry["strict_time_order"], true);
+}

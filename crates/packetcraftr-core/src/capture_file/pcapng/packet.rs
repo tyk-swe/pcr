@@ -24,16 +24,19 @@ pub(in crate::capture_file) struct ParsedPacket {
 
 #[derive(Clone, Copy)]
 pub(in crate::capture_file) enum PacketRead {
-    Record,
+    Record(Subnanosecond),
     Frame(Subnanosecond),
 }
 
 impl PacketRead {
     fn subnanosecond(self) -> Subnanosecond {
         match self {
-            Self::Record => Subnanosecond::Reject,
-            Self::Frame(subnanosecond) => subnanosecond,
+            Self::Record(subnanosecond) | Self::Frame(subnanosecond) => subnanosecond,
         }
+    }
+
+    fn collect_options(self) -> bool {
+        matches!(self, Self::Record(_))
     }
 }
 
@@ -119,7 +122,7 @@ pub(in crate::capture_file) fn parse_timestamped_packet(
                     reason: DUPLICATE_FLAGS,
                 });
             }
-            if matches!(read, PacketRead::Record) {
+            if read.collect_options() {
                 options.push(PcapNgOption {
                     code,
                     value: Bytes::copy_from_slice(value),

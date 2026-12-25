@@ -12,7 +12,7 @@ use crate::capture_file::{
     pcapng::packet::PacketRead,
     reader::RecordError,
     record::{CaptureRecord, MetadataBlockKind, RecordKind},
-    wire::PCAPNG_SECTION_HEADER,
+    wire::{PCAPNG_SECTION_HEADER, Subnanosecond},
 };
 
 mod framing;
@@ -221,6 +221,6 @@ pub(in crate::capture_file) fn read_next_initial_pcapng_metadata_record<R: Read>
         state,
         all_interfaces,
         limits,
-        PacketRead::Record,
+        PacketRead::Record(Subnanosecond::Reject),
     )?))
 }

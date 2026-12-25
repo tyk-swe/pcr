@@ -134,7 +134,10 @@ pub(super) fn inspect_path(
     let mut previous_timestamp: Option<SystemTime> = None;
     let mut strict_time_order = true;
 
-    while let Some(record) = reader.next_record().map_err(CliError::classified)? {
+    while let Some(record) = reader
+        .next_record_flooring()
+        .map_err(CliError::classified)?
+    {
         match record.kind {
             RecordKind::Metadata(MetadataBlockKind::Section(section)) => {
                 section_endianness = section.endianness;

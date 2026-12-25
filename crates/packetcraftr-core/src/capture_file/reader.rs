@@ -352,7 +352,13 @@ impl<R: Read> Reader<R> {
 
     /// Returns a source record, rejecting timestamps that cannot be represented exactly.
     pub fn next_record(&mut self) -> Result<Option<CaptureRecord>, Error> {
-        self.next_record_with(super::pcapng::PacketRead::Record)
+        self.next_record_with(super::pcapng::PacketRead::Record(Subnanosecond::Reject))
+    }
+
+    /// Returns a source record, flooring sub-nanosecond PCAPNG timestamps to whole nanoseconds
+    /// before converting to the platform's `SystemTime` precision.
+    pub fn next_record_flooring(&mut self) -> Result<Option<CaptureRecord>, Error> {
+        self.next_record_with(super::pcapng::PacketRead::Record(Subnanosecond::Floor))
     }
 
     fn next_record_with(

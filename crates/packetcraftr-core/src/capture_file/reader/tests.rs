@@ -1005,3 +1005,68 @@ fn next_initial_metadata_record_stops_before_packet_blocks() {
             .is_none()
     );
 }
+
+#[test]
+fn next_record_flooring_floors_subnanosecond_timestamps_and_preserves_options() {
+    use crate::capture_file::{Interface, RecordKind, TimestampResolution};
+    use std::time::UNIX_EPOCH;
+
+    let mut writer = Writer::pcapng_with_options(Vec::new(), Default::default()).unwrap();
+    let interface = writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(10),
+                timestamp_offset: 100,
+            },
+            &[],
+        )
+        .unwrap();
+    let mut packet = frame(100, 0, 0xbb, 64);
+    packet.interface = Some(interface);
+    let enhanced = writer.get_ref().len();
+    writer.write_frame(&packet).unwrap();
+    let mut bytes = writer.into_inner();
+    let mut wire_ticks = 2_005_u64.to_le_bytes();
+    wire_ticks.rotate_left(4);
+    bytes[enhanced + 12..enhanced + 20].copy_from_slice(&wire_ticks);
+
+    let comment_option: [u8; 12] = [1, 0, 4, 0, b'n', b'o', b't', b'e', 0, 0, 0, 0];
+    let old_len = u32::from_le_bytes(bytes[enhanced + 4..enhanced + 8].try_into().unwrap());
+    let new_len = old_len + 12;
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend_from_slice(&comment_option);
+    bytes.extend_from_slice(&new_len.to_le_bytes());
+    bytes[enhanced + 4..enhanced + 8].copy_from_slice(&new_len.to_le_bytes());
+
+    let mut strict = Reader::with_limits(Cursor::new(bytes.clone()), Default::default()).unwrap();
+    assert!(strict.next_record().unwrap().is_some());
+    assert!(matches!(
+        strict.next_record(),
+        Err(Error::MetadataNotRepresentable {
+            format: Format::PcapNg,
+            field: "sub-nanosecond timestamp",
+        })
+    ));
+
+    let mut flooring = Reader::with_limits(Cursor::new(bytes), Default::default()).unwrap();
+    assert!(matches!(
+        flooring.next_record_flooring().unwrap().unwrap().kind,
+        RecordKind::Metadata(_)
+    ));
+    let record = flooring.next_record_flooring().unwrap().unwrap();
+    match record.kind {
+        RecordKind::Packet { options, .. } => {
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].code, 1);
+            assert_eq!(options[0].value.as_ref(), b"note");
+        }
+        other => panic!("expected packet record, got {other:?}"),
+    }
+    assert_eq!(
+        record.frame.unwrap().timestamp,
+        Some(UNIX_EPOCH + Duration::new(100, 200))
+    );
+    assert!(flooring.next_record_flooring().unwrap().is_none());
+}

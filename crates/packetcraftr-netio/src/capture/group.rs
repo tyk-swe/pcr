@@ -199,6 +199,8 @@ pub struct Group<C: Session> {
     lifecycle: Lifecycle,
     wakeup: Arc<WakeupSignal>,
     shared_wakeup: bool,
+    #[cfg(test)]
+    poll_slice: Duration,
 }
 
 impl<C: Session> Group<C> {
@@ -214,7 +216,15 @@ impl<C: Session> Group<C> {
             lifecycle: Lifecycle::New,
             wakeup: Arc::new(WakeupSignal::default()),
             shared_wakeup: true,
+            #[cfg(test)]
+            poll_slice: POLL_SLICE,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_poll_slice(mut self, poll_slice: Duration) -> Self {
+        self.poll_slice = poll_slice;
+        self
     }
 
     pub fn arm<P: Provider<Capture = C>>(
@@ -319,14 +329,18 @@ impl<C: Session> Group<C> {
             let Some(remaining) = deadline.and_then(crate::deadline::remaining_before) else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            let poll_slice = self.poll_slice;
+            #[cfg(not(test))]
+            let poll_slice = POLL_SLICE;
             if let Some(observed) = generation {
                 self.wakeup
-                    .wait_timeout(observed, remaining.min(POLL_SLICE));
+                    .wait_timeout(observed, remaining.min(poll_slice));
                 continue;
             }
             let index = self.cursor;
             self.cursor = (self.cursor + 1) % self.sources.len();
-            let wait = remaining.min(POLL_SLICE);
+            let wait = remaining.min(poll_slice);
             let slice = Deadline::new(wait).with_parent(Some(Arc::new(caller.clone())));
             let started = SystemClock.now();
             if let Some(captured) = self.sources[index].poll(&slice, caller)? {

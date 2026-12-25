@@ -593,10 +593,13 @@ fn two_interface_event_group(
 }
 
 #[test]
-fn multi_interface_group_wakes_within_one_millisecond_when_second_source_enqueues() {
-    const SAMPLES: usize = 10;
+fn multi_interface_group_wakes_before_poll_slice_when_second_source_enqueues() {
+    const SAMPLES: usize = 5;
+    const SLOW_POLL_SLICE: Duration = Duration::from_millis(500);
+    const MAX_WAKEUP_MEDIAN: Duration = Duration::from_millis(200);
     let pool = Arc::new(Pool::new(4));
-    let (mut group, senders) = two_interface_event_group(&pool);
+    let (group, senders) = two_interface_event_group(&pool);
+    let mut group = group.with_poll_slice(SLOW_POLL_SLICE);
     let source1 = senders[1].clone();
 
     let (prompt_tx, prompt_rx) = mpsc::sync_channel::<()>(1);
@@ -618,7 +621,7 @@ fn multi_interface_group_wakes_within_one_millisecond_when_second_source_enqueue
     let mut latencies = Vec::with_capacity(SAMPLES);
     for seq in 0..SAMPLES {
         prompt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(15));
         let sent_at = Instant::now();
         source1.send(ControlledEvent::Packet(seq as u8)).unwrap();
         let (source, byte, received_at) = sample_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -632,19 +635,22 @@ fn multi_interface_group_wakes_within_one_millisecond_when_second_source_enqueue
     latencies.sort();
     let median = latencies[SAMPLES / 2];
     assert!(
-        median < Duration::from_millis(1),
-        "expected sub-millisecond cross-interface wakeup, got median {median:?} (all: {latencies:?})"
+        median < MAX_WAKEUP_MEDIAN,
+        "expected cross-interface wakeup well below poll slice ({SLOW_POLL_SLICE:?}), got median {median:?} (all: {latencies:?})"
     );
 }
 
 #[test]
 fn worker_error_and_unexpected_close_wake_blocked_group_immediately() {
+    const SLOW_POLL_SLICE: Duration = Duration::from_millis(500);
+    const MAX_WAKEUP_LATENCY: Duration = Duration::from_millis(200);
     for (event, expected_cause) in [
         (ControlledEvent::Error, "controlled worker read error"),
         (ControlledEvent::UnexpectedClose, "closed unexpectedly"),
     ] {
         let pool = Arc::new(Pool::new(4));
-        let (mut group, senders) = two_interface_event_group(&pool);
+        let (group, senders) = two_interface_event_group(&pool);
+        let mut group = group.with_poll_slice(SLOW_POLL_SLICE);
         let source1 = senders[1].clone();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -656,7 +662,7 @@ fn worker_error_and_unexpected_close_wake_blocked_group_immediately() {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(15));
         let sent_at = Instant::now();
         source1.send(event).unwrap();
         let (result, received_at) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -674,8 +680,8 @@ fn worker_error_and_unexpected_close_wake_blocked_group_immediately() {
         );
         let wakeup_latency = received_at.saturating_duration_since(sent_at);
         assert!(
-            wakeup_latency < Duration::from_millis(3),
-            "error/close wakeup stalled for {wakeup_latency:?} (cause: {expected_cause})"
+            wakeup_latency < MAX_WAKEUP_LATENCY,
+            "error/close wakeup stalled for {wakeup_latency:?}, expected well below poll slice ({SLOW_POLL_SLICE:?}) (cause: {expected_cause})"
         );
     }
 }

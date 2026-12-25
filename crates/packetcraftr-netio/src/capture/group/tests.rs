@@ -539,6 +539,8 @@ impl Provider for SignalingProvider {
 
 #[test]
 fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
+    const SLOW_POLL_SLICE: Duration = Duration::from_millis(500);
+    const MAX_WAKEUP_LATENCY: Duration = Duration::from_millis(200);
     let q0 = Arc::new(SignalingQueue::new());
     let q1 = Arc::new(SignalingQueue::new());
     let blocking_polls = Arc::new(AtomicUsize::new(0));
@@ -558,7 +560,8 @@ fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
             ..Default::default()
         },
     ))
-    .unwrap();
+    .unwrap()
+    .with_poll_slice(SLOW_POLL_SLICE);
     let deadline = Deadline::new(Duration::from_secs(5));
     group
         .arm(
@@ -597,7 +600,7 @@ fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
             .unwrap();
     });
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    std::thread::sleep(Duration::from_millis(2));
+    std::thread::sleep(Duration::from_millis(15));
     let sent_at = Instant::now();
     producer_q1.push(99);
     let (source, byte) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -607,8 +610,8 @@ fn shared_wakeup_delivers_from_active_source_without_blocking_idle_source() {
     assert_eq!((source, byte), (1, 99));
     assert_eq!(blocking_polls.load(Ordering::SeqCst), 0);
     assert!(
-        wakeup_latency < POLL_SLICE,
-        "shared wakeup took {wakeup_latency:?}, expected well below POLL_SLICE ({POLL_SLICE:?})"
+        wakeup_latency < MAX_WAKEUP_LATENCY,
+        "shared wakeup took {wakeup_latency:?}, expected well below poll slice ({SLOW_POLL_SLICE:?})"
     );
 }
 

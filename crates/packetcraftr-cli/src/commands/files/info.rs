@@ -56,7 +56,10 @@ impl crate::commands::Spec for Args {
 }
 
 fn is_interrupted(error: &CliError) -> bool {
-    error.classification.code == Code::IoCancelled
+    matches!(
+        error.classification.code,
+        Code::IoCancelled | Code::PolicyDurationLimit
+    )
 }
 
 pub(super) fn run(
@@ -188,4 +191,57 @@ pub(super) fn run(
         Some(code) => CommandExit::status(code),
         None => CommandExit::SUCCESS,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use packetcraftr_core::budget::Cancellation;
+    use packetcraftr_core::capture_file::{
+        DEFAULT_MAX_INTERFACES_PER_SECTION, DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_STREAM_FRAMES,
+    };
+    use packetcraftr_core::error::Code;
+    use packetcraftr_core::frame::DEFAULT_MAX_SIZE;
+
+    use super::arguments::Args;
+    use super::run;
+    use crate::command_options::{CaptureReaderBoundsArgs, OfflineCaptureLimitsArgs};
+    use crate::invocation::{Invocation, StreamEncoder};
+    use crate::output::contract::{Command, Format};
+
+    #[test]
+    fn multi_file_scan_aborts_when_deadline_expires() {
+        let capture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/captures/dns-response.pcap");
+        let invocation = Invocation::new(
+            Format::Json,
+            StreamEncoder::new(Command::Info, io::sink()),
+            Some(Duration::ZERO),
+            Cancellation::default(),
+            None,
+        );
+        let args = Args {
+            paths: vec![capture.clone(), capture],
+            header_only: false,
+            no_hash: true,
+            limits: OfflineCaptureLimitsArgs {
+                max_frames: DEFAULT_MAX_STREAM_FRAMES,
+                max_bytes: DEFAULT_MAX_STREAM_BYTES,
+                reader: CaptureReaderBoundsArgs {
+                    max_encoded_bytes: DEFAULT_MAX_STREAM_BYTES,
+                    max_decoded_bytes: DEFAULT_MAX_STREAM_BYTES,
+                    max_frame_bytes: DEFAULT_MAX_SIZE,
+                    max_interfaces: DEFAULT_MAX_INTERFACES_PER_SECTION,
+                },
+            },
+        };
+
+        let Err(error) = run(&invocation, args) else {
+            panic!("expected deadline expiration to abort multi-file scan");
+        };
+        assert_eq!(error.classification.code, Code::PolicyDurationLimit);
+    }
 }

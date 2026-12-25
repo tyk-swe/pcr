@@ -61,6 +61,7 @@ pub struct BodyChunk<'a> {
     pub message_index: u64,
     pub stream: u64,
     pub generation: u64,
+    pub request_method: Option<&'a str>,
     pub request_target: Option<&'a [u8]>,
     pub content_disposition: Option<&'a [u8]>,
     pub bytes: &'a [u8],
@@ -81,7 +82,7 @@ pub struct Summary {
 struct Pending {
     index: u64,
     method: String,
-    target: Bytes,
+    target: Option<Bytes>,
     first_source: SourceFrame,
 }
 struct Live {
@@ -91,6 +92,7 @@ struct Live {
     body: Option<BodyDecoder>,
     framing: Option<Body>,
     request: Option<u64>,
+    request_method: Option<String>,
     request_target: Option<Bytes>,
     response_order_uncertain: bool,
     sources: Accumulator,
@@ -481,6 +483,7 @@ impl Collector {
                     body: None,
                     framing: None,
                     request: None,
+                    request_method: None,
                     request_target: None,
                     response_order_uncertain: false,
                     sources: Accumulator::new(&chunk.sources)?,
@@ -538,14 +541,17 @@ impl Collector {
             let mut wake_peer = false;
             if let http::StartLine::Request { method, target, .. } = &head.start {
                 let first_source = *live.sources.first().expect("message has sources");
-                live.request_target = Some(target.clone());
+                let target = self
+                    .body_sink
+                    .is_some()
+                    .then(|| Bytes::copy_from_slice(target));
                 self.requests
                     .entry((connection, flow.clone()))
                     .or_default()
                     .push_back(Pending {
                         index: live.index,
                         method: method.clone(),
-                        target: target.clone(),
+                        target,
                         first_source,
                     });
                 wake_peer = !ending
@@ -591,13 +597,16 @@ impl Collector {
                         let queue = queue.expect("ordering a pending request requires a queue");
                         let request = queue.front().expect("front request exists");
                         live.request = Some(request.index);
-                        live.request_target = Some(request.target.clone());
                         if status >= 200 || status == 101 {
-                            let method = queue.pop_front().expect("front request exists").method;
+                            let pending = queue.pop_front().expect("front request exists");
                             if queue.is_empty() {
                                 self.requests.remove(&key);
                             }
-                            Some(method)
+                            if self.body_sink.is_some() {
+                                live.request_method = Some(pending.method.clone());
+                                live.request_target = pending.target;
+                            }
+                            Some(pending.method)
                         } else {
                             Some(request.method.clone())
                         }
@@ -661,7 +670,14 @@ impl Collector {
             let message_index = live.index;
             let stream = direction.stream;
             let generation = direction.generation;
-            let request_target = live.request_target.as_deref();
+            let (own_method, own_target) = match live.head.as_ref().map(|head| &head.start) {
+                Some(http::StartLine::Request { method, target, .. }) => {
+                    (Some(method.as_str()), Some(target.as_ref()))
+                }
+                _ => (None, None),
+            };
+            let request_method = live.request_method.as_deref().or(own_method);
+            let request_target = live.request_target.as_deref().or(own_target);
             let content_disposition = live
                 .head
                 .as_ref()
@@ -672,6 +688,7 @@ impl Collector {
                     message_index,
                     stream,
                     generation,
+                    request_method,
                     request_target,
                     content_disposition,
                     bytes,
@@ -894,3 +911,6 @@ fn failure_status(error: &http::Error) -> Status {
         Status::Malformed
     }
 }
+
+#[cfg(test)]
+mod tests;

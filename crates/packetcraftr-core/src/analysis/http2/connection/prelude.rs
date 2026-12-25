@@ -193,13 +193,16 @@ impl ActiveState {
             if let Some(msg) = slot.live_message.as_ref() {
                 let message_index = msg.index;
                 let stream_id = if msg.stream_id == 0 { 1 } else { msg.stream_id };
-                let request_target = msg
+                let (request_method, request_target) = msg
                     .upgrade_head
                     .as_ref()
                     .and_then(|head| match &head.start {
-                        http::StartLine::Request { target, .. } => Some(target.as_ref()),
+                        http::StartLine::Request { method, target, .. } => {
+                            Some((Some(method.as_bytes()), Some(target.as_ref())))
+                        }
                         http::StartLine::Response { .. } => None,
-                    });
+                    })
+                    .unwrap_or((None, None));
                 let content_disposition = msg
                     .headers
                     .iter()
@@ -211,6 +214,7 @@ impl ActiveState {
                         stream: reporter.stream,
                         generation: reporter.generation,
                         http2_stream_id: stream_id,
+                        request_method,
                         request_target,
                         content_disposition,
                         bytes,
@@ -550,19 +554,26 @@ impl ActiveState {
         let mut stream = StreamState::open(Side::Client, windows);
         stream.request = Some(index);
         stream.method = method.map(Bytes::from);
-        stream.path = offer
-            .msg
-            .as_ref()
-            .or_else(|| {
-                self.prelude
+        stream.path = context
+            .has_body_sink()
+            .then(|| {
+                offer
+                    .msg
                     .as_ref()
-                    .and_then(|prelude| prelude.sides[Side::Client].live_message.as_ref())
+                    .or_else(|| {
+                        self.prelude
+                            .as_ref()
+                            .and_then(|prelude| prelude.sides[Side::Client].live_message.as_ref())
+                    })
+                    .and_then(|msg| msg.upgrade_head.as_ref())
+                    .and_then(|head| match &head.start {
+                        http::StartLine::Request { target, .. } => {
+                            Some(Bytes::copy_from_slice(target))
+                        }
+                        http::StartLine::Response { .. } => None,
+                    })
             })
-            .and_then(|msg| msg.upgrade_head.as_ref())
-            .and_then(|head| match &head.start {
-                http::StartLine::Request { target, .. } => Some(target.clone()),
-                http::StartLine::Response { .. } => None,
-            });
+            .flatten();
         let request_done = offer.msg.is_some()
             || self
                 .prelude

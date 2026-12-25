@@ -2748,3 +2748,61 @@ fn body_sink_streams_unpadded_concurrent_data_and_propagates_errors() {
         matches!(err, Error::Output(ref inner) if inner.to_string().contains("budget exceeded"))
     );
 }
+
+#[test]
+fn request_path_retention_is_opt_in_and_early_response_keeps_request_meta() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    type CapturedChunk = (u32, Option<Vec<u8>>, Option<Vec<u8>>, Vec<u8>);
+
+    let mut default_rig = rig();
+    handshake(&mut default_rig);
+    let mut req = vec![0x83, 0x86]; // :method POST, :scheme http
+    req.extend_from_slice(&literal(b":path", b"/uploads/item.bin"));
+    req.extend_from_slice(&authority(b"example.test"));
+    default_rig.send(&frame(HEADERS, END_HEADERS, 1, &req));
+
+    let mut push = 2u32.to_be_bytes().to_vec();
+    push.extend_from_slice(&request_headers());
+    default_rig.recv(&frame(PUSH_PROMISE, END_HEADERS, 1, &push));
+
+    let conn = default_rig.collector.connections.values().next().unwrap();
+    let connection::Phase::Active(active) = &conn.phase else {
+        panic!("expected active HTTP/2 connection");
+    };
+    assert!(
+        active.streams.open_get(1).unwrap().path.is_none(),
+        "request stream path must not be retained without a body sink"
+    );
+    assert!(
+        active.streams.open_get(2).unwrap().path.is_none(),
+        "promised stream path must not be retained without a body sink"
+    );
+
+    let captured: Rc<RefCell<Vec<CapturedChunk>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink_captured = Rc::clone(&captured);
+    let mut sink_rig = rig();
+    sink_rig.collector = sink_rig.collector.with_body_sink(move |chunk| {
+        sink_captured.borrow_mut().push((
+            chunk.http2_stream_id,
+            chunk.request_method.map(<[u8]>::to_vec),
+            chunk.request_target.map(<[u8]>::to_vec),
+            chunk.bytes.to_vec(),
+        ));
+        Ok(())
+    });
+    handshake(&mut sink_rig);
+    sink_rig.send(&frame(HEADERS, END_HEADERS, 1, &req));
+    sink_rig.recv(&frame(HEADERS, END_HEADERS, 1, &response_headers()));
+    sink_rig.recv(&frame(DATA, END_STREAM, 1, b"early-resp"));
+
+    let chunks = captured.borrow();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].0, 1);
+    assert_eq!(chunks[0].1.as_deref(), Some(b"POST".as_slice()));
+    assert_eq!(
+        chunks[0].2.as_deref(),
+        Some(b"/uploads/item.bin".as_slice())
+    );
+    assert_eq!(chunks[0].3, b"early-resp");
+}

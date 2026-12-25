@@ -10,11 +10,12 @@ use std::rc::Rc;
 
 use packetcraftr_core::error::Kind;
 use serde::Serialize;
-use serde_json::ser::PrettyFormatter;
+use serde_json::ser::{CompactFormatter, PrettyFormatter};
 
 use crate::errors::CliError;
 use crate::invocation::Invocation;
-use crate::publication::{bounded_json_len, write_pretty_json_buffered};
+use crate::output::contract::Format;
+use crate::publication::{bounded_json_len, bounded_pretty_field_len, write_pretty_json_buffered};
 use crate::staged_output::StagedFile;
 
 const MAX_EXPORTED_OBJECTS: usize = 4096;
@@ -55,6 +56,7 @@ pub(crate) struct ChunkMeta<'a> {
     pub(crate) message_index: u64,
     pub(crate) stream: u64,
     pub(crate) http2_stream_id: Option<u32>,
+    pub(crate) request_method: Option<&'a [u8]>,
     pub(crate) request_target: Option<&'a [u8]>,
     pub(crate) content_disposition: Option<&'a [u8]>,
 }
@@ -77,6 +79,11 @@ pub(crate) struct ExportedObjects {
     pub(crate) count: usize,
     pub(crate) bytes: u64,
     pub(crate) paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ExportedObjectsField<'a> {
+    exported_objects: &'a ExportedObjects,
 }
 
 #[derive(Serialize)]
@@ -111,6 +118,8 @@ struct ActiveObject {
     file_name: String,
     stream: u64,
     http2_stream_id: Option<u32>,
+    request_method: Option<String>,
+    request_uri: Option<String>,
     file: StagedFile,
     bytes: u64,
     pending: Vec<u8>,
@@ -156,6 +165,7 @@ struct FinishedObject {
 
 pub(crate) struct ObjectExporter {
     protocol: Protocol,
+    format: Format,
     directory: PathBuf,
     manifest: StagedFile,
     budget: Rc<Cell<usize>>,
@@ -181,6 +191,7 @@ impl ObjectExporter {
         let manifest = StagedFile::stage(invocation, &manifest_path)?;
         Ok(Self {
             protocol,
+            format: invocation.format,
             directory: directory.to_owned(),
             manifest,
             budget,
@@ -209,6 +220,12 @@ impl ObjectExporter {
             let file_name = build_filename(self.protocol, &meta);
             let file = self.manifest.stage_sibling(OsStr::new(&file_name))?;
             let path = self.directory.join(&file_name).display().to_string();
+            let request_method = meta
+                .request_method
+                .map(|value| String::from_utf8_lossy(value).into_owned());
+            let request_uri = meta
+                .request_target
+                .map(|value| String::from_utf8_lossy(value).into_owned());
             self.active.insert(
                 meta.message_index,
                 ActiveObject {
@@ -216,6 +233,8 @@ impl ObjectExporter {
                     file_name,
                     stream: meta.stream,
                     http2_stream_id: meta.http2_stream_id,
+                    request_method,
+                    request_uri,
                     file,
                     bytes: 0,
                     pending: Vec::new(),
@@ -246,9 +265,9 @@ impl ObjectExporter {
                 message_index: meta.message_index,
                 stream: meta.stream,
                 http2_stream_id: meta.http2_stream_id,
-                method: meta.method,
+                method: meta.method.or(active.request_method),
                 status: meta.status,
-                uri: meta.uri,
+                uri: meta.uri.or(active.request_uri),
                 content_type: meta.content_type,
                 bytes: active.bytes,
                 complete: meta.complete,
@@ -270,9 +289,9 @@ impl ObjectExporter {
                     message_index,
                     stream: active.stream,
                     http2_stream_id: active.http2_stream_id,
-                    method: None,
+                    method: active.request_method,
                     status: None,
-                    uri: None,
+                    uri: active.request_uri,
                     content_type: None,
                     bytes: active.bytes,
                     complete: false,
@@ -292,6 +311,18 @@ impl ObjectExporter {
             staged.push(((), item.file));
         }
 
+        let manifest_path = self
+            .directory
+            .join(self.protocol.manifest_name())
+            .display()
+            .to_string();
+        let exported = ExportedObjects {
+            manifest: manifest_path,
+            count: paths.len(),
+            bytes: self.total_bytes,
+            paths,
+        };
+
         let manifest_body = Manifest {
             schema: self.protocol.manifest_schema(),
             objects,
@@ -303,16 +334,31 @@ impl ObjectExporter {
             .ok_or_else(manifest_limit_error)?;
         let json_len = bounded_json_len(&manifest_body, available, PrettyFormatter::new())
             .map_err(|error| error.into_cli_error(manifest_limit_error))?;
-        self.budget.set(available - json_len);
+        let remaining = available - json_len;
+        let report_len = match self.format {
+            Format::Json => bounded_pretty_field_len(
+                &ExportedObjectsField {
+                    exported_objects: &exported,
+                },
+                remaining,
+            )
+            .map_err(|error| error.into_cli_error(output_limit_error))?,
+            Format::Ndjson => bounded_json_len(
+                &ExportedObjectsField {
+                    exported_objects: &exported,
+                },
+                remaining,
+                CompactFormatter,
+            )
+            .map_err(|error| error.into_cli_error(output_limit_error))?,
+            Format::Text => 0,
+            other => other.unreachable(),
+        };
+        self.budget.set(remaining - report_len);
 
         let mut manifest_file = self.manifest;
         write_pretty_json_buffered(manifest_file.as_file_mut(), &manifest_body)
             .map_err(|error| CliError::caused(Kind::Io, &error))?;
-        let manifest_path = self
-            .directory
-            .join(self.protocol.manifest_name())
-            .display()
-            .to_string();
         staged.push(((), manifest_file));
 
         crate::staged_output::publish_staged(
@@ -329,12 +375,7 @@ impl ObjectExporter {
             },
         )?;
 
-        Ok(ExportedObjects {
-            manifest: manifest_path,
-            count: paths.len(),
-            bytes: self.total_bytes,
-            paths,
-        })
+        Ok(exported)
     }
 
     fn charge(&self, bytes: usize) -> Result<(), CliError> {
@@ -394,7 +435,7 @@ pub(crate) fn build_filename(protocol: Protocol, meta: &ChunkMeta<'_>) -> String
 fn extract_content_disposition_filename(header: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(header);
     let mut fallback = None;
-    for part in text.split(';').skip(1) {
+    for part in split_disposition_params(&text).into_iter().skip(1) {
         let Some((raw_key, raw_value)) = part.split_once('=') else {
             continue;
         };
@@ -418,6 +459,31 @@ fn extract_content_disposition_filename(header: &[u8]) -> Option<String> {
         }
     }
     fallback
+}
+
+fn split_disposition_params(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            parts.push(&text[start..index]);
+            start = index + 1;
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 fn unquote_disposition_value(value: &str) -> String {
@@ -539,6 +605,7 @@ mod tests {
                 message_index: 2,
                 stream: 1,
                 http2_stream_id: h2,
+                request_method: None,
                 request_target: target,
                 content_disposition: disposition,
             },
@@ -565,6 +632,37 @@ mod tests {
             Some(b"attachment; filename=\"fallback.bin\"; filename*=UTF-8''invoice%20final.csv"),
         );
         assert_eq!(name, "http2-tcp1-s3-msg2-invoice_final.csv");
+    }
+
+    #[test]
+    fn preserves_quoted_filenames_containing_semicolons_and_escapes() {
+        assert_eq!(
+            name_for(
+                Protocol::Http1,
+                None,
+                Some(b"/fallback.bin"),
+                Some(br#"attachment; filename="report;final.txt""#),
+            ),
+            "http-tcp1-msg2-report_final.txt"
+        );
+        assert_eq!(
+            name_for(
+                Protocol::Http1,
+                None,
+                Some(b"/fallback.bin"),
+                Some(br#"attachment; note="a;b"; filename="part1\";part2.csv""#),
+            ),
+            "http-tcp1-msg2-part1_part2.csv"
+        );
+        assert_eq!(
+            name_for(
+                Protocol::Http1,
+                None,
+                Some(b"/fallback.bin"),
+                Some(br#"attachment; filename="a\\"; filename*=UTF-8''real%3Bname.pdf"#),
+            ),
+            "http-tcp1-msg2-real_name.pdf"
+        );
     }
 
     #[test]

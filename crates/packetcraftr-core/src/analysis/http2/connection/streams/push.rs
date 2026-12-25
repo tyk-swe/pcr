@@ -57,11 +57,16 @@ impl ActiveState {
         // idle-stream evidence for that id is only released once it is admitted.
         self.streams.resolve_pending_opener(promised, context)?;
         let meta = validate_pushed_request(&decoded.headers);
-        let promised_path = decoded
-            .headers
-            .iter()
-            .find(|header| header.name.as_ref() == b":path")
-            .map(|header| header.value.clone());
+        let promised_path = context
+            .has_body_sink()
+            .then(|| {
+                decoded
+                    .headers
+                    .iter()
+                    .find(|header| header.name.as_ref() == b":path")
+                    .map(|header| Bytes::copy_from_slice(&header.value))
+            })
+            .flatten();
         let mut msg = Self::new_message(promised, MessageKind::PushPromise, context)?;
         let sources = decoded.sources.clone();
         msg.retain_headers(HeaderSection::Initial, decoded, context)?;

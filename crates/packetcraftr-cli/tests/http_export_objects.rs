@@ -756,3 +756,232 @@ fn http2_export_objects_guardrails_incomplete_stream_and_budget() {
     assert_error_kind(&run(&budget_args), "policy");
     assert_eq!(std::fs::read_dir(&budget_dir).unwrap().count(), 0);
 }
+
+#[test]
+fn http_export_objects_charges_exported_paths_to_output_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let pcap = temp.path().join("http1-many.pcap");
+    let mut writer = TcpFlowWriter::create(&pcap);
+    let mut segments: Vec<(bool, Vec<u8>)> = Vec::new();
+    for i in 0..20 {
+        segments.push((
+            true,
+            format!("GET /obj-{i:02}.bin HTTP/1.1\r\nHost: example.test\r\n\r\n").into_bytes(),
+        ));
+        segments.push((
+            false,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nx"
+                .to_vec(),
+        ));
+    }
+    let refs: Vec<(bool, &[u8])> = segments
+        .iter()
+        .map(|(from_client, data)| (*from_client, data.as_slice()))
+        .collect();
+    writer.write_conversation(46000, 80, &refs, true);
+    writer.finish();
+
+    let suffix = "x".repeat(160);
+    let baseline_dir = temp.path().join(format!("base-{suffix}"));
+    let json_dir = temp.path().join(format!("json-{suffix}"));
+    let ndjson_dir = temp.path().join(format!("ndjs-{suffix}"));
+    for dir in [&baseline_dir, &json_dir, &ndjson_dir] {
+        std::fs::create_dir(dir).unwrap();
+    }
+
+    let baseline_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http",
+        pcap.to_str().unwrap(),
+        "--export-objects",
+        baseline_dir.to_str().unwrap(),
+    ];
+    let baseline_stdout = assert_success(&run(&baseline_args), &baseline_args);
+    let doc: serde_json::Value = serde_json::from_str(&baseline_stdout).unwrap();
+    let messages_compact_bytes: usize = doc["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|msg| serde_json::to_vec(msg).unwrap().len())
+        .sum();
+    let body_bytes =
+        usize::try_from(doc["result"]["exported_objects"]["bytes"].as_u64().unwrap()).unwrap();
+    let manifest_bytes = std::fs::read(baseline_dir.join("http-objects.json"))
+        .unwrap()
+        .len();
+    let exported_meta_compact = serde_json::to_vec(&doc["result"]["exported_objects"])
+        .unwrap()
+        .len();
+    assert!(exported_meta_compact > 2000);
+
+    let tight_budget = (messages_compact_bytes + body_bytes + manifest_bytes + 512).to_string();
+    let json_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http",
+        pcap.to_str().unwrap(),
+        "--export-objects",
+        json_dir.to_str().unwrap(),
+        "--max-application-output-bytes",
+        &tight_budget,
+    ];
+    let json_err = assert_error_kind(&run(&json_args), "policy");
+    assert_eq!(
+        json_err["error"]["message"],
+        "HTTP object export exceeds --max-application-output-bytes"
+    );
+    assert_eq!(std::fs::read_dir(&json_dir).unwrap().count(), 0);
+
+    let ndjson_args = [
+        "--output",
+        "ndjson",
+        "analyze",
+        "http",
+        pcap.to_str().unwrap(),
+        "--export-objects",
+        ndjson_dir.to_str().unwrap(),
+        "--max-application-output-bytes",
+        &tight_budget,
+    ];
+    let ndjson_output = run(&ndjson_args);
+    assert!(!ndjson_output.status.success());
+    let ndjson_stdout = String::from_utf8_lossy(&ndjson_output.stdout);
+    let last_line: serde_json::Value =
+        serde_json::from_str(ndjson_stdout.lines().last().expect("ndjson error line")).unwrap();
+    assert_eq!(last_line["event"], "error");
+    assert_eq!(last_line["error"]["kind"], "policy");
+    assert_eq!(
+        last_line["error"]["message"],
+        "HTTP object export exceeds --max-application-output-bytes"
+    );
+    assert_eq!(std::fs::read_dir(&ndjson_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn http_and_http2_export_preserve_early_response_request_meta_and_quoted_semicolon_filename() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let h1_pcap = temp.path().join("http1-early-response.pcap");
+    let mut h1_writer = TcpFlowWriter::create(&h1_pcap);
+    let req_part1 =
+        b"POST /uploads/early.bin HTTP/1.1\r\nHost: example.test\r\nContent-Length: 10\r\n\r\n12345";
+    let early_resp = b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"error;detail.txt\"\r\nContent-Length: 9\r\n\r\ntoo large";
+    let req_part2 = b"67890";
+    h1_writer.write_conversation(
+        47000,
+        80,
+        &[(true, req_part1), (false, early_resp), (true, req_part2)],
+        true,
+    );
+    h1_writer.finish();
+
+    let h1_dir = temp.path().join("h1-early");
+    std::fs::create_dir(&h1_dir).unwrap();
+    let h1_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http",
+        h1_pcap.to_str().unwrap(),
+        "--export-objects",
+        h1_dir.to_str().unwrap(),
+    ];
+    let h1_stdout = assert_success(&run(&h1_args), &h1_args);
+    let h1_doc: serde_json::Value = serde_json::from_str(&h1_stdout).unwrap();
+    let h1_messages = h1_doc["result"]["messages"].as_array().unwrap();
+    assert_eq!(h1_messages[0]["start"]["type"], "response");
+    assert_eq!(h1_messages[1]["start"]["type"], "request");
+
+    let h1_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h1_dir.join("http-objects.json")).unwrap()).unwrap();
+    let h1_resp_obj = h1_manifest["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|obj| obj["status"] == 413)
+        .expect("early HTTP/1 response object");
+    assert_eq!(h1_resp_obj["method"], "POST");
+    assert_eq!(h1_resp_obj["uri"], "/uploads/early.bin");
+    assert!(
+        h1_resp_obj["file_name"]
+            .as_str()
+            .unwrap()
+            .ends_with("error_detail.txt"),
+        "unexpected filename: {h1_resp_obj}"
+    );
+    assert_eq!(
+        std::fs::read(h1_resp_obj["path"].as_str().unwrap()).unwrap(),
+        b"too large"
+    );
+
+    let h2_pcap = temp.path().join("http2-early-response.pcap");
+    let mut h2_writer = TcpFlowWriter::create(&h2_pcap);
+    let mut client_init = CLIENT_PREFACE.to_vec();
+    client_init.extend_from_slice(&h2_frame(H2_SETTINGS, 0, 0, &[]));
+    let server_settings = h2_frame(H2_SETTINGS, 0, 0, &[]);
+    let server_ack = h2_frame(H2_SETTINGS, H2_ACK, 0, &[]);
+    let client_ack = h2_frame(H2_SETTINGS, H2_ACK, 0, &[]);
+
+    let mut post_headers = vec![0x83, 0x86]; // :method POST, :scheme http
+    post_headers.extend_from_slice(&h2_literal(b":path", b"/uploads/early-h2.bin"));
+    post_headers.extend_from_slice(&h2_authority(b"example.test"));
+    let mut client_req_part1 = h2_frame(H2_HEADERS, H2_END_HEADERS, 1, &post_headers);
+    client_req_part1.extend_from_slice(&h2_frame(H2_DATA, 0, 1, b"12345"));
+
+    let mut resp_headers = h2_literal(b":status", b"413");
+    resp_headers.extend_from_slice(&h2_literal(b"content-type", b"text/plain"));
+    let mut server_early_resp = h2_frame(H2_HEADERS, H2_END_HEADERS, 1, &resp_headers);
+    server_early_resp.extend_from_slice(&h2_frame(H2_DATA, H2_END_STREAM, 1, b"too large"));
+    let client_req_part2 = h2_frame(H2_DATA, H2_END_STREAM, 1, b"67890");
+
+    h2_writer.write_conversation(
+        47001,
+        80,
+        &[
+            (true, &client_init),
+            (false, &server_settings),
+            (false, &server_ack),
+            (true, &client_ack),
+            (true, &client_req_part1),
+            (false, &server_early_resp),
+            (true, &client_req_part2),
+        ],
+        true,
+    );
+    h2_writer.finish();
+
+    let h2_dir = temp.path().join("h2-early");
+    std::fs::create_dir(&h2_dir).unwrap();
+    let h2_args = [
+        "--output",
+        "json",
+        "analyze",
+        "http2",
+        h2_pcap.to_str().unwrap(),
+        "--export-objects",
+        h2_dir.to_str().unwrap(),
+    ];
+    let h2_stdout = assert_success(&run(&h2_args), &h2_args);
+    let h2_doc: serde_json::Value = serde_json::from_str(&h2_stdout).unwrap();
+    let h2_messages = h2_doc["result"]["messages"].as_array().unwrap();
+    assert_eq!(h2_messages[0]["kind"], "response");
+    assert_eq!(h2_messages[1]["kind"], "request");
+
+    let h2_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h2_dir.join("http2-objects.json")).unwrap()).unwrap();
+    let h2_resp_obj = h2_manifest["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|obj| obj["status"] == 413)
+        .expect("early HTTP/2 response object");
+    assert_eq!(h2_resp_obj["method"], "POST");
+    assert_eq!(h2_resp_obj["uri"], "/uploads/early-h2.bin");
+    assert_eq!(
+        std::fs::read(h2_resp_obj["path"].as_str().unwrap()).unwrap(),
+        b"too large"
+    );
+}

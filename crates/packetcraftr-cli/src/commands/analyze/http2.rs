@@ -6,7 +6,6 @@ pub(in crate::commands) mod output;
 mod rendering;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use packetcraftr_core::analysis::http2::{Collector, Event, MessageKind, Status};
@@ -121,6 +120,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                         message_index: chunk.message_index,
                         stream: chunk.stream,
                         http2_stream_id: Some(chunk.http2_stream_id),
+                        request_method: chunk.request_method,
                         request_target: chunk.request_target,
                         content_disposition: chunk.content_disposition,
                     },
@@ -129,7 +129,6 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                 .map_err(CliError::into_boundary_error)
         });
     }
-    let mut request_meta: HashMap<u64, (Option<String>, Option<String>)> = HashMap::new();
     let (mut frames, mut messages, mut issues, mut connections) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let outcome = inspect_with_budget(
@@ -155,8 +154,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                 let mut wire_message =
                     wire::Message::try_from(*message).map_err(CliError::classified)?;
                 if let Some(exporter) = &exporter {
-                    let (method, status, uri) =
-                        extract_http2_meta(kind, &wire_message, &mut request_meta);
+                    let (method, status, uri) = extract_http2_meta(kind, &wire_message);
                     let content_type = wire_message
                         .headers
                         .iter()
@@ -215,7 +213,6 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
 fn extract_http2_meta(
     kind: MessageKind,
     message: &wire::Message,
-    request_meta: &mut HashMap<u64, (Option<String>, Option<String>)>,
 ) -> (Option<String>, Option<u16>, Option<String>) {
     let header_value = |name: &str| {
         message
@@ -235,20 +232,11 @@ fn extract_http2_meta(
                 };
             let method = header_value(":method").or(upgrade_method);
             let uri = header_value(":path").or(upgrade_target);
-            request_meta.insert(message.index, (method.clone(), uri.clone()));
             (method, None, uri)
         }
         MessageKind::Response | MessageKind::Informational => {
             let status = header_value(":status").and_then(|value| value.parse::<u16>().ok());
-            let paired = message
-                .request
-                .and_then(|req| request_meta.get(&req))
-                .cloned();
-            (
-                paired.as_ref().and_then(|(m, _)| m.clone()),
-                status,
-                paired.and_then(|(_, u)| u),
-            )
+            (None, status, None)
         }
     }
 }

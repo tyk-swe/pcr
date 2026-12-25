@@ -324,7 +324,6 @@ impl ActiveState {
         let Some(stream) = self.streams.open_mut(stream_id) else {
             return Ok(());
         };
-        let request_target = stream.path.clone();
         let trace_content = side == Side::Client && stream.method.as_deref() == Some(b"TRACE");
         if data_bytes > 0 && (trace_content || (stream.response_bodyless && side == Side::Server)) {
             let code = if trace_content {
@@ -420,7 +419,8 @@ impl ActiveState {
                 stream: reporter.stream,
                 generation: reporter.generation,
                 http2_stream_id: stream_id,
-                request_target: request_target.as_deref(),
+                request_method: stream.method.as_deref(),
+                request_target: stream.path.as_deref(),
                 content_disposition,
                 bytes: &data,
             })?;

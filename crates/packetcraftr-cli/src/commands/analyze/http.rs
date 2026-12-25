@@ -8,7 +8,6 @@ pub(in crate::commands) mod output;
 mod rendering;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use packetcraftr_core::analysis::http::{Collector, Event, Status};
@@ -103,6 +102,7 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                         message_index: chunk.message_index,
                         stream: chunk.stream,
                         http2_stream_id: None,
+                        request_method: chunk.request_method.map(str::as_bytes),
                         request_target: chunk.request_target,
                         content_disposition: chunk.content_disposition,
                     },
@@ -111,7 +111,6 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                 .map_err(CliError::into_boundary_error)
         });
     }
-    let mut request_meta: HashMap<u64, (String, String)> = HashMap::new();
     let (mut messages, mut issues) = (Vec::new(), Vec::new());
     let outcome = inspect_with_budget(
         invocation,
@@ -132,20 +131,10 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                 if let Some(exporter) = &exporter {
                     let (method, status, uri) = match &wire_message.start {
                         Some(wire::StartLine::Request { method, target, .. }) => {
-                            request_meta
-                                .insert(wire_message.index, (method.clone(), target.clone()));
                             (Some(method.clone()), None, Some(target.clone()))
                         }
                         Some(wire::StartLine::Response { status, .. }) => {
-                            let paired = wire_message
-                                .request
-                                .and_then(|req| request_meta.get(&req))
-                                .cloned();
-                            (
-                                paired.as_ref().map(|(m, _)| m.clone()),
-                                Some(*status),
-                                paired.map(|(_, u)| u),
-                            )
+                            (None, Some(*status), None)
                         }
                         None => (None, None, None),
                     };

@@ -112,14 +112,14 @@ pub(super) fn settle_active<S: tcp::Stream>(
         .poll()
         .map_err(|source| execution(active[index].sequence, source))?;
     if let Some(result) = result {
-        let entry = active.remove(index);
+        let entry = active.swap_remove(index);
         let probe = finish_probe(&entry, result)?;
         return Ok(Some((entry, probe)));
     }
     if now.saturating_duration_since(active[index].started) < active[index].timeout {
         return Ok(None);
     }
-    let mut entry = active.remove(index);
+    let mut entry = active.swap_remove(index);
     let attempted = entry.pending.cancel();
     let probe = ProbeEvidence {
         sequence: entry.sequence,

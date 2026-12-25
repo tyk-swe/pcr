@@ -53,11 +53,21 @@ impl Permit {
         control: &Deadline,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> std::io::Result<Task<T>> {
+        self.spawn_with_control_and_notify(control, None, work)
+    }
+
+    pub(crate) fn spawn_with_control_and_notify<T: Send + 'static>(
+        self,
+        control: &Deadline,
+        on_publish: Option<Box<dyn Fn() + Send + Sync>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<Task<T>> {
         let retention = self.retention_marker();
         let pool = Arc::clone(self.pool());
         let done = Arc::new(Done {
             slot: Mutex::new(Slot::Running),
             finished: Condvar::new(),
+            on_publish,
         });
         let publish_to = Arc::clone(&done);
         let run: Run = Box::new(move || {
@@ -91,13 +101,23 @@ impl ConnectPermit {
         self.spawn_with_control(&Deadline::new(std::time::Duration::from_secs(5)), work)
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with_control<T: Send + 'static>(
         self,
         control: &Deadline,
         work: impl FnOnce(SocketReservation) -> T + Send + 'static,
     ) -> std::io::Result<Task<T>> {
+        self.spawn_with_control_and_notify(control, None, work)
+    }
+
+    pub(crate) fn spawn_with_control_and_notify<T: Send + 'static>(
+        self,
+        control: &Deadline,
+        on_publish: Option<Box<dyn Fn() + Send + Sync>>,
+        work: impl FnOnce(SocketReservation) -> T + Send + 'static,
+    ) -> std::io::Result<Task<T>> {
         let (permit, reservation) = self.into_parts();
-        permit.spawn_with_control(control, move || work(reservation))
+        permit.spawn_with_control_and_notify(control, on_publish, move || work(reservation))
     }
 }
 
@@ -110,12 +130,16 @@ enum Slot<T> {
 struct Done<T> {
     slot: Mutex<Slot<T>>,
     finished: Condvar,
+    on_publish: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<T> Done<T> {
     fn publish(&self, outcome: Result<T, WorkerPanicked>) {
         *lock(&self.slot) = Slot::Finished(outcome);
         self.finished.notify_all();
+        if let Some(on_publish) = &self.on_publish {
+            on_publish();
+        }
     }
 }
 

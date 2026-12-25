@@ -26,6 +26,11 @@ pub trait Clock: Clone + Send + Sync + 'static {
 
     /// Waits `delay`, returning early once `deadline` expires or is cancelled.
     fn sleep(&self, delay: Duration, deadline: &Deadline) -> Result<(), Self::Error>;
+
+    /// Whether `now()` tracks real monotonic wall time independently of `sleep`.
+    fn is_realtime(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +50,10 @@ impl Clock for SystemClock {
     fn sleep(&self, delay: Duration, deadline: &Deadline) -> Result<(), Self::Error> {
         interruptible_sleep(delay, || deadline.live_remaining().is_err());
         Ok(())
+    }
+
+    fn is_realtime(&self) -> bool {
+        true
     }
 }
 

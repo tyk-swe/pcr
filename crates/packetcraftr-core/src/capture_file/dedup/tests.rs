@@ -7,8 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::capture_file::{
-    DedupOptions, Error, Format, Interface, Limits, MetadataBlockKind, PcapNgOptions, Reader,
-    ReaderLimits, RecordKind, TimestampResolution, Writer, dedup,
+    DedupOptions, Error, Format, Interface, Limits, MetadataBlockKind, PacketBlockKind,
+    PcapNgOptions, Reader, ReaderLimits, RecordKind, TimestampResolution, Writer, dedup,
 };
 use crate::frame::{Frame, LinkType};
 
@@ -451,4 +451,82 @@ fn preserves_name_resolution_and_rejects_non_copyable_custom_blocks() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::TransformMetadata(_)));
+}
+
+fn obsolete_packet_block_le(timestamp_us: u64, payload: &[u8], comment: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&((timestamp_us >> 32) as u32).to_le_bytes());
+    body.extend_from_slice(&(timestamp_us as u32).to_le_bytes());
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(payload);
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    body.extend_from_slice(comment);
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+
+    let total_length = (12 + body.len()) as u32;
+    let mut block = Vec::with_capacity(total_length as usize);
+    block.extend_from_slice(&0x0000_0002u32.to_le_bytes());
+    block.extend_from_slice(&total_length.to_le_bytes());
+    block.extend_from_slice(&body);
+    block.extend_from_slice(&total_length.to_le_bytes());
+    block
+}
+
+#[test]
+fn preserves_obsolete_packet_block_options_on_retained_frames() {
+    let mut input = Vec::new();
+    let mut writer = Writer::pcapng_with_options(&mut input, PcapNgOptions::default()).unwrap();
+    writer
+        .add_interface_description_with_options(
+            Interface {
+                link_type: LinkType::ETHERNET,
+                snap_len: 65_535,
+                timestamp_resolution: TimestampResolution::Decimal(6),
+                timestamp_offset: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    writer.flush().unwrap();
+
+    input.extend_from_slice(&obsolete_packet_block_le(1_000_000, b"packet-A", b"keep-a"));
+    input.extend_from_slice(&obsolete_packet_block_le(1_100_000, b"packet-A", b"dup-a"));
+    input.extend_from_slice(&obsolete_packet_block_le(1_200_000, b"packet-B", b"keep-b"));
+
+    let mut reader = Reader::with_limits(Cursor::new(&input), ReaderLimits::default()).unwrap();
+    let (out, report) = dedup(
+        &mut reader,
+        Vec::new(),
+        PcapNgOptions::default(),
+        DedupOptions::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(report.frames_read, 3);
+    assert_eq!(report.frames_kept, 2);
+    assert_eq!(report.frames_removed, 1);
+
+    let mut out_reader = Reader::with_limits(Cursor::new(&out), ReaderLimits::default()).unwrap();
+    let mut comments = Vec::new();
+    while let Some(record) = out_reader.next_record().unwrap() {
+        if let RecordKind::Packet { block, options, .. } = record.kind {
+            assert_eq!(block, PacketBlockKind::Obsolete);
+            let comment = options
+                .iter()
+                .find(|option| option.code == 1)
+                .map(|option| option.value.to_vec());
+            comments.push(comment);
+        }
+    }
+    assert_eq!(
+        comments,
+        vec![Some(b"keep-a".to_vec()), Some(b"keep-b".to_vec())]
+    );
 }

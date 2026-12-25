@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::pcapng::validate_metadata_options;
+use super::pcapng::{validate_copyable_option, validate_metadata_options};
 use super::wire::PCAPNG_CUSTOM_BLOCK;
 use super::{
     Budget, CaptureHeader, Endianness, Error, Limits, MetadataBlockKind, PacketBlockKind,
@@ -212,7 +212,13 @@ where
     reader.refuse_declared_fcs()?;
 
     let (section, mut endianness) = match reader.header() {
-        CaptureHeader::PcapNg(section) => (Some(section), section.endianness),
+        CaptureHeader::PcapNg(section) => {
+            section
+                .options
+                .iter()
+                .try_for_each(|option| validate_copyable_option(option.code))?;
+            (Some(section), section.endianness)
+        }
         CaptureHeader::Pcap(_) => (None, Endianness::Little),
     };
     let mut output = Writer::pcapng_with_section(destination, pcapng_options, section)?;
@@ -234,11 +240,22 @@ where
                 report.source_metadata_records += 1;
                 match block {
                     MetadataBlockKind::Section(header) => {
+                        header
+                            .options
+                            .iter()
+                            .try_for_each(|option| validate_copyable_option(option.code))?;
                         endianness = header.endianness;
                         output.start_section_with(Some(&header))?;
                     }
-                    MetadataBlockKind::InterfaceDescription { interface, .. } => {
+                    MetadataBlockKind::InterfaceDescription {
+                        interface,
+                        options: interface_options,
+                        ..
+                    } => {
                         reader.refuse_declared_fcs()?;
+                        interface_options
+                            .iter()
+                            .try_for_each(|option| validate_copyable_option(option.code))?;
                         output.copy_interface_block(interface, &record.raw)?;
                         report.interfaces += 1;
                     }
@@ -267,6 +284,7 @@ where
             RecordKind::Packet {
                 block,
                 interface_id,
+                options: packet_options,
                 ..
             } => {
                 let mut frame = record
@@ -321,10 +339,13 @@ where
                 frame.interface = Some(base + interface_id.unwrap_or(0));
                 match block {
                     PacketBlockKind::Simple => output.write_simple_frame(&frame)?,
-                    PacketBlockKind::Enhanced => {
+                    PacketBlockKind::Enhanced | PacketBlockKind::Obsolete => {
+                        packet_options
+                            .iter()
+                            .try_for_each(|option| validate_copyable_option(option.code))?;
                         output.write_mapped_frame(&frame, &frame, &record.raw, false)?;
                     }
-                    PacketBlockKind::Classic | PacketBlockKind::Obsolete => {
+                    PacketBlockKind::Classic => {
                         output.write_frame(&frame)?;
                     }
                 }

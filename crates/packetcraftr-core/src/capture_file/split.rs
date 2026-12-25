@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use serde::Serialize;
 
-use super::pcapng::validate_metadata_options;
+use super::pcapng::{validate_copyable_option, validate_metadata_options};
 use super::{
     Budget, CaptureHeader, Error, Interface, Limits, MetadataBlockKind, PacketBlockKind,
     PcapHeader, PcapNgOptions, PcapOptions, Reader, RecordKind, Section, Writer,
@@ -290,11 +290,17 @@ where
                 link_type,
             }
         }
-        CaptureHeader::PcapNg(section) => SourceLayout::PcapNg {
-            section: section.clone(),
-            interfaces: Vec::new(),
-            name_resolutions: Vec::new(),
-        },
+        CaptureHeader::PcapNg(section) => {
+            section
+                .options
+                .iter()
+                .try_for_each(|option| validate_copyable_option(option.code))?;
+            SourceLayout::PcapNg {
+                section: section.clone(),
+                interfaces: Vec::new(),
+                name_resolutions: Vec::new(),
+            }
+        }
     };
 
     let mut active: Option<ActiveChunk<W>> = None;
@@ -305,6 +311,10 @@ where
         match record.kind {
             RecordKind::Metadata(block) => match block {
                 MetadataBlockKind::Section(section) => {
+                    section
+                        .options
+                        .iter()
+                        .try_for_each(|option| validate_copyable_option(option.code))?;
                     if let SourceLayout::PcapNg {
                         section: current_section,
                         interfaces,
@@ -325,8 +335,15 @@ where
                         chunk.writer.start_section_with(Some(&section))?;
                     }
                 }
-                MetadataBlockKind::InterfaceDescription { interface, .. } => {
+                MetadataBlockKind::InterfaceDescription {
+                    interface,
+                    options: interface_options,
+                    ..
+                } => {
                     reader.refuse_declared_fcs()?;
+                    interface_options
+                        .iter()
+                        .try_for_each(|option| validate_copyable_option(option.code))?;
                     report.interfaces += 1;
                     if let SourceLayout::PcapNg { interfaces, .. } = &mut layout {
                         interfaces.push((interface.clone(), record.raw.clone()));
@@ -374,6 +391,7 @@ where
             RecordKind::Packet {
                 block,
                 interface_id,
+                options: packet_options,
                 ..
             } => {
                 let mut frame = record
@@ -477,12 +495,15 @@ where
                 }
                 match block {
                     PacketBlockKind::Simple => chunk.writer.write_simple_frame(&frame)?,
-                    PacketBlockKind::Enhanced => {
+                    PacketBlockKind::Enhanced | PacketBlockKind::Obsolete => {
+                        packet_options
+                            .iter()
+                            .try_for_each(|option| validate_copyable_option(option.code))?;
                         chunk
                             .writer
                             .write_mapped_frame(&frame, &frame, &record.raw, false)?;
                     }
-                    PacketBlockKind::Classic | PacketBlockKind::Obsolete => {
+                    PacketBlockKind::Classic => {
                         chunk.writer.write_frame(&frame)?;
                     }
                 }

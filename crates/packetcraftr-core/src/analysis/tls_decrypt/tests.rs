@@ -2062,6 +2062,7 @@ fn aggregate_decryptor_buffer_bounds_many_unkeyed_tls_flows() {
                 generation: 0,
                 direction_generation: 0,
                 decrypted_tls: false,
+                tls_client: None,
                 tls_alpn: None,
                 delivery_frame: None,
                 event: TcpEvent::Data {
@@ -2076,6 +2077,7 @@ fn aggregate_decryptor_buffer_bounds_many_unkeyed_tls_flows() {
                 generation: 0,
                 direction_generation: 0,
                 decrypted_tls: false,
+                tls_client: None,
                 tls_alpn: None,
                 delivery_frame: None,
                 event: TcpEvent::Data {
@@ -2197,6 +2199,7 @@ fn tcp_stream_filter_retires_per_generation_tls_admission_state() {
                 generation,
                 direction_generation: generation,
                 decrypted_tls: true,
+                tls_client: Some(true),
                 tls_alpn: Some(Bytes::from_static(b"http/1.1")),
                 delivery_frame: None,
                 event: TcpEvent::Closed {
@@ -2209,6 +2212,7 @@ fn tcp_stream_filter_retires_per_generation_tls_admission_state() {
                 generation,
                 direction_generation: generation,
                 decrypted_tls: true,
+                tls_client: Some(false),
                 tls_alpn: Some(Bytes::from_static(b"http/1.1")),
                 delivery_frame: None,
                 event: TcpEvent::Closed {
@@ -2228,6 +2232,7 @@ fn tcp_stream_filter_retires_per_generation_tls_admission_state() {
             generation: 0,
             direction_generation: 0,
             decrypted_tls: true,
+            tls_client: Some(true),
             tls_alpn: Some(Bytes::from_static(b"h2")),
             delivery_frame: None,
             event: TcpEvent::Data {
@@ -3653,4 +3658,264 @@ fn tls13_ech_session_resolves_inner_random_with_app_only_keylog() {
         &http_events[1],
         HttpEvent::Message(msg) if msg.header_wire.starts_with(b"HTTP/1.1 204 No Content")
     ));
+}
+
+#[test]
+fn server_first_http2_settings_before_client_preface_without_alpn_routes_correctly() {
+    let suite_code = 0x1301_u16;
+    let suite = Tls13Suite::from_cipher_suite(suite_code).unwrap();
+    let client_random = [0x91; 32];
+    let server_random = [0x92; 32];
+    let c_hs_secret = Secret(vec![0x71; 32]);
+    let s_hs_secret = Secret(vec![0x72; 32]);
+    let c_app_secret = Secret(vec![0x73; 32]);
+    let s_app_secret = Secret(vec![0x74; 32]);
+
+    let app_only_keylog = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&client_random),
+        hex(&c_app_secret.0),
+        hex(&client_random),
+        hex(&s_app_secret.0),
+    );
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut cap = TcpCaptureBuilder::new(55311, 443);
+    cap.client_data(&client_hello_wire(client_random, vec![suite_code], true));
+    let mut server_flight = server_hello_wire(server_random, suite_code, true);
+    let mut s_hs_plain = handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+    s_hs_plain.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]));
+    server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &s_hs_plain,
+        0,
+    )));
+    cap.server_data(&server_flight);
+    cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0x66; 32]),
+        0,
+    )));
+
+    // RFC 9113 §3.2 permits the server to send its initial SETTINGS before the client preface arrives.
+    let server_settings = b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64";
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        server_settings,
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"PRI * HTTP/2.0\r\n",
+        0,
+    )));
+    let server_window_update = b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00";
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        server_window_update,
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+        0,
+    )));
+    cap.fin();
+    let pcapng = cap.to_pcapng(Some(app_only_keylog.as_bytes()));
+
+    let http_collector = HttpCollector::new(AppLimits::default(), [80, 8080], 1024 * 1024).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        http_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut http_events = Vec::new();
+    let outcome = session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |event| {
+                http_events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.summary.messages, 0);
+    assert_eq!(outcome.summary.malformed_messages, 0);
+    assert!(http_events.is_empty());
+
+    let h2_collector =
+        Http2Collector::new(AppLimits::default(), [80, 8080], Http2Limits::default()).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        h2_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut h2_issues = Vec::new();
+    let outcome = session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |event| {
+                if let Http2Event::Issue(issue) = event {
+                    h2_issues.push(issue);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.summary.frames, 3);
+    assert!(
+        h2_issues.is_empty(),
+        "unexpected HTTP/2 issues for server-first SETTINGS connection: {h2_issues:?}"
+    );
+}
+
+#[test]
+fn tcp_stream_filter_bounds_and_flushes_server_first_unknown_alpn_streams() {
+    use crate::analysis::application::{DecryptedTlsPolicy, Event as AppEvent, TcpStreamFilter};
+    use crate::analysis::provenance::{SourceFrame, Tracker};
+    use crate::analysis::reassembly::tcp::{DataSources, Event as TcpEvent};
+    use crate::analysis::{FlowKey, ScopedFlowKey, TcpEventRecord, scope::Interner};
+    use std::time::UNIX_EPOCH;
+
+    let scope = Interner::default().intern(None, Vec::new()).unwrap();
+    let client = ScopedFlowKey {
+        scope,
+        flow: FlowKey {
+            source: std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            destination: std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)),
+            source_port: 54_322,
+            destination_port: 443,
+        },
+    };
+    let server = client.reverse();
+    let tracker = Tracker::new(1024 * 1024, 64).unwrap();
+    let src = |number| {
+        DataSources::Single(
+            tracker
+                .single(SourceFrame {
+                    number,
+                    timestamp: UNIX_EPOCH,
+                })
+                .unwrap(),
+        )
+    };
+
+    let server_only_event = |stream, bytes: &'static [u8]| TcpEventRecord {
+        stream,
+        generation: 0,
+        direction_generation: 0,
+        decrypted_tls: true,
+        tls_client: Some(false),
+        tls_alpn: None,
+        delivery_frame: Some(1),
+        event: TcpEvent::Data {
+            flow: server.clone(),
+            sequence: 1,
+            bytes: Bytes::from_static(bytes),
+            sources: src(1),
+        },
+    };
+
+    let mut h1_eof = TcpStreamFilter::with_decrypted_tls(
+        vec![80],
+        AppLimits::default(),
+        DecryptedTlsPolicy::Http1,
+    );
+    let mut h2_eof = TcpStreamFilter::with_decrypted_tls(
+        vec![80],
+        AppLimits::default(),
+        DecryptedTlsPolicy::Http2,
+    );
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let h1_out = h1_eof
+        .trailing(&[server_only_event(1, response)], 1)
+        .unwrap();
+    let h2_out = h2_eof
+        .trailing(&[server_only_event(1, response)], 1)
+        .unwrap();
+    assert_eq!(h1_out.len(), 1);
+    assert!(matches!(&h1_out[0], AppEvent::Data(d) if d.bytes.as_ref() == response));
+    assert!(h2_out.is_empty());
+    assert_eq!(h1_eof.undecided_buffered_bytes(), 0);
+    assert_eq!(h2_eof.undecided_buffered_bytes(), 0);
+    assert_eq!(h1_eof.decrypted_stream_entries(), 0);
+    assert_eq!(h2_eof.decrypted_stream_entries(), 0);
+
+    // Budget enforcement: server-first data exceeding max_buffer_bytes resolves immediately instead
+    // of buffering unboundedly.
+    let tight_limits = AppLimits {
+        max_buffer_bytes: 128,
+        ..AppLimits::default()
+    };
+    let mut h1_budget =
+        TcpStreamFilter::with_decrypted_tls(vec![80], tight_limits, DecryptedTlsPolicy::Http1);
+    let mut h2_budget =
+        TcpStreamFilter::with_decrypted_tls(vec![80], tight_limits, DecryptedTlsPolicy::Http2);
+    let chunk = Bytes::from(vec![b'A'; 96]);
+    let ev1 = TcpEventRecord {
+        stream: 2,
+        generation: 0,
+        direction_generation: 0,
+        decrypted_tls: true,
+        tls_client: Some(false),
+        tls_alpn: None,
+        delivery_frame: Some(1),
+        event: TcpEvent::Data {
+            flow: server.clone(),
+            sequence: 1,
+            bytes: chunk.clone(),
+            sources: src(1),
+        },
+    };
+    let ev2 = TcpEventRecord {
+        stream: 2,
+        generation: 0,
+        direction_generation: 0,
+        decrypted_tls: true,
+        tls_client: Some(false),
+        tls_alpn: None,
+        delivery_frame: Some(2),
+        event: TcpEvent::Data {
+            flow: server,
+            sequence: 97,
+            bytes: chunk,
+            sources: src(2),
+        },
+    };
+    let ev3 = TcpEventRecord {
+        stream: 2,
+        generation: 0,
+        direction_generation: 0,
+        decrypted_tls: true,
+        tls_client: Some(true),
+        tls_alpn: None,
+        delivery_frame: Some(3),
+        event: TcpEvent::Data {
+            flow: client,
+            sequence: 1,
+            bytes: Bytes::from_static(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+            sources: src(3),
+        },
+    };
+    let h1_flushed = h1_budget
+        .trailing(&[ev1.clone(), ev2.clone(), ev3.clone()], 3)
+        .unwrap();
+    let h2_flushed = h2_budget.trailing(&[ev1, ev2, ev3], 3).unwrap();
+    assert_eq!(h1_flushed.len(), 3);
+    assert!(h2_flushed.is_empty());
+    assert_eq!(h1_budget.undecided_buffered_bytes(), 0);
+    assert_eq!(h2_budget.undecided_buffered_bytes(), 0);
 }

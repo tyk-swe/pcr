@@ -116,6 +116,7 @@ struct QueuedDirectionEvent {
 #[derive(Debug)]
 pub(super) struct DecryptingState {
     first_flow: ScopedFlowKey,
+    client_side: Side,
     first: DecryptingDirection,
     reverse: DecryptingDirection,
     pending: Vec<PendingDecryptEvent>,
@@ -125,8 +126,13 @@ pub(super) struct DecryptingState {
 }
 
 impl DecryptingState {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "transitions all handshake state into active decryption without an intermediate wrapper"
+    )]
     pub(super) fn new(
         first_flow: ScopedFlowKey,
+        client_side: Side,
         first_detect: &mut DetectingDirection,
         reverse_detect: &mut DetectingDirection,
         first_cipher: DirectionCipher,
@@ -136,13 +142,29 @@ impl DecryptingState {
     ) -> Self {
         Self {
             first_flow,
-            first: DecryptingDirection::from_detecting(first_detect, first_cipher),
-            reverse: DecryptingDirection::from_detecting(reverse_detect, reverse_cipher),
+            client_side,
+            first: DecryptingDirection::from_detecting(
+                first_detect,
+                first_cipher,
+                client_side == Side::First,
+            ),
+            reverse: DecryptingDirection::from_detecting(
+                reverse_detect,
+                reverse_cipher,
+                client_side == Side::Reverse,
+            ),
             pending,
             alpn,
             next_order: 0,
             reset: false,
         }
+    }
+
+    const fn is_client(&self, side: Side) -> bool {
+        matches!(
+            (self.client_side, side),
+            (Side::First, Side::First) | (Side::Reverse, Side::Reverse)
+        )
     }
 
     fn alloc_order(&mut self) -> u64 {
@@ -276,8 +298,7 @@ impl DecryptingState {
                     if self.has_any_pending() {
                         self.queue_event_on(side, record, output);
                     } else {
-                        record.decrypted_tls = true;
-                        record.tls_alpn = self.alpn.clone();
+                        stamp_decrypted_event(&mut record, self.is_client(side), &self.alpn);
                         output.push(record);
                     }
                 }
@@ -319,8 +340,7 @@ impl DecryptingState {
                 if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
-                    record.decrypted_tls = true;
-                    record.tls_alpn = self.alpn.clone();
+                    stamp_decrypted_event(&mut record, self.is_client(side), &self.alpn);
                     output.push(record);
                 }
                 Ok(self.is_complete())
@@ -330,8 +350,7 @@ impl DecryptingState {
                 if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
-                    record.decrypted_tls = true;
-                    record.tls_alpn = self.alpn.clone();
+                    stamp_decrypted_event(&mut record, self.is_client(side), &self.alpn);
                     output.push(record);
                 }
                 Ok(self.is_complete())
@@ -342,8 +361,7 @@ impl DecryptingState {
                 }
                 let alpn = self.alpn.clone();
                 self.dir_by_side(side).drop_all_buffers(&alpn, output);
-                record.decrypted_tls = true;
-                record.tls_alpn = alpn;
+                stamp_decrypted_event(&mut record, self.is_client(side), &alpn);
                 output.push(record);
                 Ok(false)
             }
@@ -351,8 +369,7 @@ impl DecryptingState {
                 if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
-                    record.decrypted_tls = true;
-                    record.tls_alpn = self.alpn.clone();
+                    stamp_decrypted_event(&mut record, self.is_client(side), &self.alpn);
                     output.push(record);
                 }
                 Ok(false)
@@ -430,13 +447,14 @@ impl DecryptingState {
             self.queue_record_on(side, record, sources, meta, output);
             return;
         }
+        let is_client = self.is_client(side);
         let outcome = self.dir_by_side(side).cipher.decrypt(&record);
         match outcome {
             CipherOutput::ApplicationData(plaintext) => {
                 if self.alpn.is_none() {
                     self.alpn = self.dir_by_side(side).cipher.alpn();
                 }
-                emit_plaintext(plaintext, sources, &meta, &self.alpn, output);
+                emit_plaintext(plaintext, sources, &meta, is_client, &self.alpn, output);
             }
             CipherOutput::Control => {
                 if self.alpn.is_none() {
@@ -493,13 +511,14 @@ impl DecryptingState {
             else {
                 unreachable!("record variant matched");
             };
+            let is_client = self.is_client(side);
             let outcome = self.dir_by_side(side).cipher.decrypt(&record);
             match outcome {
                 CipherOutput::ApplicationData(plaintext) => {
                     if self.alpn.is_none() {
                         self.alpn = self.dir_by_side(side).cipher.alpn();
                     }
-                    emit_plaintext(plaintext, sources, &meta, &self.alpn, output);
+                    emit_plaintext(plaintext, sources, &meta, is_client, &self.alpn, output);
                     return;
                 }
                 CipherOutput::Control => {
@@ -547,8 +566,7 @@ impl DecryptingState {
             || self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER
         {
             if let PendingDirectionEvent::Event(mut ev) = item {
-                ev.decrypted_tls = true;
-                ev.tls_alpn = self.alpn.clone();
+                stamp_decrypted_event(&mut ev, self.is_client(side), &self.alpn);
                 output.push(ev);
             }
             return;
@@ -563,6 +581,7 @@ impl DecryptingState {
 #[derive(Debug)]
 struct DecryptingDirection {
     cipher: DirectionCipher,
+    is_client: bool,
     record_buf: BytesMut,
     sources: SourceSpanQueue,
     pending: VecDeque<QueuedDirectionEvent>,
@@ -572,9 +591,14 @@ struct DecryptingDirection {
 }
 
 impl DecryptingDirection {
-    fn from_detecting(detect: &mut DetectingDirection, cipher: DirectionCipher) -> Self {
+    fn from_detecting(
+        detect: &mut DetectingDirection,
+        cipher: DirectionCipher,
+        is_client: bool,
+    ) -> Self {
         Self {
             cipher,
+            is_client,
             record_buf: std::mem::take(&mut detect.record_buf),
             sources: std::mem::take(&mut detect.sources),
             pending: VecDeque::new(),
@@ -603,8 +627,7 @@ impl DecryptingDirection {
         if self.failed {
             self.pending_bytes = self.pending_bytes.saturating_sub(charge);
             if let PendingDirectionEvent::Event(mut ev) = queued.item {
-                ev.decrypted_tls = true;
-                ev.tls_alpn = alpn.clone();
+                stamp_decrypted_event(&mut ev, self.is_client, alpn);
                 output.push(ev);
             }
             return false;
@@ -620,7 +643,7 @@ impl DecryptingDirection {
                     if alpn.is_none() {
                         *alpn = self.cipher.alpn();
                     }
-                    emit_plaintext(plaintext, sources, &meta, alpn, output);
+                    emit_plaintext(plaintext, sources, &meta, self.is_client, alpn, output);
                     false
                 }
                 CipherOutput::Control => {
@@ -649,8 +672,7 @@ impl DecryptingDirection {
             },
             PendingDirectionEvent::Event(mut ev) => {
                 self.pending_bytes = self.pending_bytes.saturating_sub(charge);
-                ev.decrypted_tls = true;
-                ev.tls_alpn = alpn.clone();
+                stamp_decrypted_event(&mut ev, self.is_client, alpn);
                 output.push(ev);
                 false
             }
@@ -663,8 +685,7 @@ impl DecryptingDirection {
         }
         for queued in self.pending.drain(..) {
             if let PendingDirectionEvent::Event(mut ev) = queued.item {
-                ev.decrypted_tls = true;
-                ev.tls_alpn = alpn.clone();
+                stamp_decrypted_event(&mut ev, self.is_client, alpn);
                 output.push(ev);
             }
         }
@@ -680,10 +701,17 @@ impl DecryptingDirection {
     }
 }
 
+fn stamp_decrypted_event(record: &mut TcpEventRecord, is_client: bool, alpn: &Option<Bytes>) {
+    record.decrypted_tls = true;
+    record.tls_client = Some(is_client);
+    record.tls_alpn = alpn.clone();
+}
+
 fn emit_plaintext(
     plaintext: Vec<u8>,
     sources: Option<SourceSet>,
     meta: &TcpEventMeta,
+    is_client: bool,
     alpn: &Option<Bytes>,
     output: &mut Vec<TcpEventRecord>,
 ) {
@@ -699,6 +727,7 @@ fn emit_plaintext(
         generation: meta.generation,
         direction_generation: meta.direction_generation,
         decrypted_tls: true,
+        tls_client: Some(is_client),
         tls_alpn: alpn.clone(),
         delivery_frame: Some(meta.delivery_frame),
         event: TcpEvent::Data {

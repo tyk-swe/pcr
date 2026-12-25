@@ -137,6 +137,7 @@ impl ReassemblyDispatch {
             generation: meta.map_or(0, |meta| meta.generation),
             direction_generation: direction.map_or(0, |direction| direction.generation),
             decrypted_tls: false,
+            tls_client: None,
             tls_alpn: None,
             delivery_frame: None,
             event: event.clone(),

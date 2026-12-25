@@ -2171,6 +2171,115 @@ fn quic_decrypts_short_packets_from_embedded_pcapng_dsb() {
 }
 
 #[test]
+fn quic_session_decrypts_short_packets_from_trailing_eof_pcapng_dsb() {
+    use crate::analysis::{Session, SessionOptions};
+    use crate::build::Builder;
+    use crate::capture_file::{Format, PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, Reader, Writer};
+    use crate::frame::{Frame, LinkType};
+    use crate::layer::Raw;
+    use crate::packet::Packet;
+    use crate::protocol::builtin;
+    use crate::protocol::network::Ipv4;
+    use crate::protocol::transport::Udp;
+    use std::io::Cursor;
+    use std::time::UNIX_EPOCH;
+
+    let version = Version::V1;
+    let client_init = long_packet(
+        version,
+        PacketKind::Initial,
+        true,
+        0,
+        &crypto_frame(&hello(true, 0x1301), 0),
+        &Keys::initial(version, &ORIGINAL, true).unwrap(),
+    );
+    let server_init = long_packet(
+        version,
+        PacketKind::Initial,
+        false,
+        0,
+        &crypto_frame(&hello(false, 0x1301), 0),
+        &Keys::initial(version, &ORIGINAL, false).unwrap(),
+    );
+    let app_keys = Keys::new(Suite::Aes128, version, &traffic_secret(0x1301, 0x33)).unwrap();
+    let stream_payload = b"trailing-dsb-payload";
+    let client_app = short_packet(
+        true,
+        0,
+        false,
+        &stream_frame(0, stream_payload, true),
+        &app_keys,
+    );
+
+    let builder = Builder::new(builtin::registry());
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::IPV4).unwrap();
+    for (idx, (from_client, payload)) in [
+        (true, client_init),
+        (false, server_init),
+        (true, client_app),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (src, dst, sport, dport) = if from_client {
+            ("192.0.2.1", "192.0.2.2", 50000, 4433)
+        } else {
+            ("192.0.2.2", "192.0.2.1", 4433, 50000)
+        };
+        let mut packet = Packet::default();
+        packet
+            .push(Ipv4 {
+                source: src.parse().unwrap(),
+                destination: dst.parse().unwrap(),
+                ..Default::default()
+            })
+            .push(Udp {
+                source_port: sport,
+                destination_port: dport,
+                ..Default::default()
+            })
+            .push(Raw::new(payload));
+        let built = builder
+            .build(packet, Default::default(), Default::default())
+            .unwrap();
+        let ts = UNIX_EPOCH + Duration::from_secs(idx as u64 + 1);
+        writer
+            .write_frame(&Frame::new(Some(ts), LinkType::IPV4, built.bytes).unwrap())
+            .unwrap();
+    }
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, keylog(0x1301).as_bytes())
+        .unwrap();
+    let pcapng = writer.into_inner();
+
+    let collector = Collector::new(Limits::default()).unwrap();
+    let session = Session::new(builtin::registry(), SessionOptions::default(), collector);
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let mut connections = Vec::new();
+    let outcome = session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |event| {
+                let Event::Connection { connection } = event;
+                connections.push(connection);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.run.trailing_tls_secrets.len(), 1);
+    assert_eq!(outcome.summary.packets, 3);
+    assert_eq!(outcome.summary.decrypted_packets, 3);
+    assert_eq!(connections.len(), 1);
+    let stream = connections[0]
+        .streams
+        .iter()
+        .find(|s| s.id == 0 && s.direction == super::Direction::Client)
+        .expect("decrypted client stream from trailing EOF DSB");
+    assert_eq!(&stream.ranges[0].data[..], stream_payload);
+}
+
+#[test]
 fn quic_collector_keeps_tls12_client_random_out_of_key_budget() {
     let limits = Limits {
         max_buffered_bytes: 16 * 1024,

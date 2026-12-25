@@ -260,7 +260,8 @@ pub(crate) enum Event {
     },
 }
 const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const MAX_SNIFF_EVENTS: usize = 16;
+const MAX_SNIFF_EVENTS: usize = 64;
+const MAX_SNIFF_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecryptedTlsPolicy {
@@ -270,13 +271,30 @@ pub(crate) enum DecryptedTlsPolicy {
 }
 
 #[derive(Clone, Debug)]
+struct UndecidedSniff {
+    order: u64,
+    client_prefix: Vec<u8>,
+    buffered: Vec<TcpEventRecord>,
+    buffered_bytes: usize,
+    client_closed: bool,
+    has_data: bool,
+    pending_scope: Option<Definition>,
+}
+
+#[derive(Clone, Debug)]
 enum DecryptedDecision {
     Admitted,
     Rejected,
-    Undecided {
-        prefix: Vec<u8>,
-        buffered: Vec<TcpEventRecord>,
-    },
+    Undecided(Box<UndecidedSniff>),
+}
+
+impl DecryptedDecision {
+    fn buffered_bytes(&self) -> usize {
+        match self {
+            Self::Undecided(state) => state.buffered_bytes,
+            Self::Admitted | Self::Rejected => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +310,8 @@ pub(crate) struct TcpStreamFilter {
     decrypted_tls: DecryptedTlsPolicy,
     streams: HashSet<u64>,
     decrypted_streams: HashMap<u64, DecryptedStreamState>,
+    undecided_bytes: usize,
+    next_sniff_order: u64,
     scopes: BTreeMap<u32, Definition>,
     span_counts: HashMap<ScopedFlowKey, usize>,
     source_span_count: usize,
@@ -313,6 +333,8 @@ impl TcpStreamFilter {
             decrypted_tls,
             streams: HashSet::new(),
             decrypted_streams: HashMap::new(),
+            undecided_bytes: 0,
+            next_sniff_order: 0,
             scopes: BTreeMap::new(),
             span_counts: HashMap::new(),
             source_span_count: 0,
@@ -320,12 +342,29 @@ impl TcpStreamFilter {
     }
 
     pub(crate) fn scopes(&self) -> impl Iterator<Item = &Definition> {
-        self.scopes.values()
+        let mut extra = BTreeMap::new();
+        if self.decrypted_tls == DecryptedTlsPolicy::Http1 {
+            for state in self.decrypted_streams.values() {
+                if let DecryptedDecision::Undecided(undecided) = &state.decision
+                    && undecided.has_data
+                    && let Some(scope) = &undecided.pending_scope
+                    && !self.scopes.contains_key(&scope.id.get())
+                {
+                    extra.entry(scope.id.get()).or_insert(scope);
+                }
+            }
+        }
+        self.scopes.values().chain(extra.into_values())
     }
 
     #[cfg(test)]
     pub(crate) fn decrypted_stream_entries(&self) -> usize {
         self.decrypted_streams.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undecided_buffered_bytes(&self) -> usize {
+        self.undecided_bytes
     }
 
     pub(crate) fn observe(&mut self, record: &FrameRecord<'_>) -> Result<Vec<Event>, Error> {
@@ -342,19 +381,19 @@ impl TcpStreamFilter {
         }
         let output = self.project_many(record.tcp_events, record.number)?;
         for event in record.tcp_events {
-            if event.decrypted_tls && self.is_decrypted_admitted(event.stream, event.generation) {
-                let flow = match &event.event {
-                    TcpEvent::Data { flow, .. }
-                    | TcpEvent::Retransmission { flow, .. }
-                    | TcpEvent::Gap { flow, .. }
-                    | TcpEvent::Closed { flow, .. }
-                    | TcpEvent::Evicted { flow, .. } => flow,
-                };
-                if let Some(scope) = record.scope_definition(flow.scope) {
-                    self.scopes
-                        .entry(scope.id.get())
-                        .or_insert_with(|| scope.clone());
-                }
+            if !event.decrypted_tls {
+                continue;
+            }
+            let flow = event_flow(&event.event);
+            let Some(scope) = record.scope_definition(flow.scope) else {
+                continue;
+            };
+            if self.is_decrypted_admitted(event.stream, event.generation) {
+                self.scopes
+                    .entry(scope.id.get())
+                    .or_insert_with(|| scope.clone());
+            } else {
+                self.record_undecided_scope(event.stream, event.generation, scope);
             }
         }
         if let Some(view) = record.tcp
@@ -379,7 +418,9 @@ impl TcpStreamFilter {
         events: &[TcpEventRecord],
         number: u64,
     ) -> Result<Vec<Event>, Error> {
-        self.project_many(events, number)
+        let mut output = self.project_many(events, number)?;
+        self.flush_undecided_eof(number, &mut output)?;
+        Ok(output)
     }
 
     fn project_many(
@@ -486,6 +527,30 @@ impl TcpStreamFilter {
         })
     }
 
+    fn record_undecided_scope(&mut self, stream: u64, generation: u64, scope: &Definition) {
+        if let Some(state) = self.decrypted_streams.get_mut(&stream)
+            && state.generation == generation
+            && let DecryptedDecision::Undecided(undecided) = &mut state.decision
+            && undecided.pending_scope.is_none()
+        {
+            undecided.pending_scope = Some(scope.clone());
+        }
+    }
+
+    fn promote_pending_scope(&mut self, scope: Option<Definition>) {
+        if let Some(scope) = scope {
+            self.scopes.entry(scope.id.get()).or_insert(scope);
+        }
+    }
+
+    fn remove_decrypted_stream(&mut self, stream: u64) {
+        if let Some(removed) = self.decrypted_streams.remove(&stream) {
+            self.undecided_bytes = self
+                .undecided_bytes
+                .saturating_sub(removed.decision.buffered_bytes());
+        }
+    }
+
     fn retire_decrypted_direction(&mut self, stream: u64, generation: u64, flow: &ScopedFlowKey) {
         let remove = match self.decrypted_streams.get_mut(&stream) {
             Some(state) if state.generation == generation => match &state.closed_flow {
@@ -498,8 +563,43 @@ impl TcpStreamFilter {
             _ => false,
         };
         if remove {
-            self.decrypted_streams.remove(&stream);
+            self.remove_decrypted_stream(stream);
         }
+    }
+
+    fn flush_undecided_eof(&mut self, number: u64, output: &mut Vec<Event>) -> Result<(), Error> {
+        let undecided_keys: Vec<u64> = self
+            .decrypted_streams
+            .iter()
+            .filter_map(|(&stream, state)| {
+                matches!(state.decision, DecryptedDecision::Undecided(_)).then_some(stream)
+            })
+            .collect();
+        let mut pending = Vec::with_capacity(undecided_keys.len());
+        for stream in undecided_keys {
+            if let Some(state) = self.decrypted_streams.remove(&stream)
+                && let DecryptedDecision::Undecided(undecided) = state.decision
+            {
+                self.undecided_bytes = self
+                    .undecided_bytes
+                    .saturating_sub(undecided.buffered_bytes);
+                pending.push(undecided);
+            }
+        }
+        if self.decrypted_tls != DecryptedTlsPolicy::Http1 {
+            return Ok(());
+        }
+        pending.sort_unstable_by_key(|state| state.order);
+        for undecided in pending {
+            if !undecided.has_data {
+                continue;
+            }
+            self.promote_pending_scope(undecided.pending_scope);
+            for item in undecided.buffered {
+                self.emit_projected(&item, number, output)?;
+            }
+        }
+        Ok(())
     }
 
     fn resolve_decrypted(
@@ -523,12 +623,18 @@ impl TcpStreamFilter {
                 .get(&stream)
                 .is_some_and(|state| state.generation == generation)
             {
-                self.decrypted_streams.remove(&stream);
+                self.remove_decrypted_stream(stream);
             }
             return Vec::new();
         }
         if let Some(true) = alpn_decision {
-            let mut flushed = self.take_undecided_buffer(stream, generation);
+            let mut flushed = match self.take_undecided_state(stream, generation) {
+                Some(undecided) => {
+                    self.promote_pending_scope(undecided.pending_scope);
+                    undecided.buffered
+                }
+                None => Vec::new(),
+            };
             self.set_decrypted_decision(stream, generation, DecryptedDecision::Admitted);
             flushed.push(record.clone());
             return flushed;
@@ -539,56 +645,214 @@ impl TcpStreamFilter {
             match state.decision {
                 DecryptedDecision::Admitted => return vec![record.clone()],
                 DecryptedDecision::Rejected => return Vec::new(),
-                DecryptedDecision::Undecided { .. } => {}
+                DecryptedDecision::Undecided(_) => {}
             }
         }
-        // ALPN is unknown (e.g. app-only keylog or TLS 1.3 0-RTT before EncryptedExtensions):
-        // accumulate up to HTTP2_PREFACE bytes before routing to HTTP/1 or HTTP/2.
-        let (mut prefix, mut buffered) = self.take_undecided_state(stream, generation);
+        let is_client = record.tls_client.unwrap_or(true);
+        let other_closed = self
+            .decrypted_streams
+            .get(&stream)
+            .is_some_and(|state| state.generation == generation && state.closed_flow.is_some());
+        let existing = self.take_undecided_state(stream, generation);
+        let existed = existing.is_some();
+        let mut undecided = existing.unwrap_or_else(|| {
+            let order = self.next_sniff_order;
+            self.next_sniff_order = self.next_sniff_order.saturating_add(1);
+            UndecidedSniff {
+                order,
+                client_prefix: Vec::new(),
+                buffered: Vec::new(),
+                buffered_bytes: 0,
+                client_closed: false,
+                has_data: false,
+                pending_scope: None,
+            }
+        });
+
         match &record.event {
             TcpEvent::Data { bytes, .. } => {
                 if bytes.is_empty() {
+                    if existed {
+                        self.set_decrypted_decision(
+                            stream,
+                            generation,
+                            DecryptedDecision::Undecided(Box::new(undecided)),
+                        );
+                    }
+                    return Vec::new();
+                }
+                if !is_client {
+                    if undecided.client_closed {
+                        return self.finalize_sniffed(stream, generation, false, undecided, record);
+                    }
+                    undecided.has_data = true;
+                    return self.buffer_or_finalize_non_http2(
+                        stream,
+                        generation,
+                        undecided,
+                        record,
+                        bytes.len(),
+                    );
+                }
+                undecided.has_data = true;
+                let needed = HTTP2_PREFACE
+                    .len()
+                    .saturating_sub(undecided.client_prefix.len());
+                let take = needed.min(bytes.len());
+                undecided.client_prefix.extend_from_slice(&bytes[..take]);
+                if undecided.client_prefix == HTTP2_PREFACE {
+                    return self.finalize_sniffed(stream, generation, true, undecided, record);
+                }
+                if !HTTP2_PREFACE.starts_with(&undecided.client_prefix) {
+                    return self.finalize_sniffed(stream, generation, false, undecided, record);
+                }
+                self.buffer_or_finalize_non_http2(
+                    stream,
+                    generation,
+                    undecided,
+                    record,
+                    bytes.len(),
+                )
+            }
+            TcpEvent::Closed { .. } | TcpEvent::Evicted { .. } => {
+                if is_client {
+                    if undecided.has_data {
+                        return self.finalize_sniffed(stream, generation, false, undecided, record);
+                    }
+                    if other_closed {
+                        self.remove_decrypted_stream(stream);
+                        return Vec::new();
+                    }
+                    undecided.client_closed = true;
+                    self.store_undecided_if_room(stream, generation, undecided);
+                    return Vec::new();
+                }
+                if undecided.client_closed {
+                    if undecided.has_data {
+                        return self.finalize_sniffed(stream, generation, false, undecided, record);
+                    }
+                    self.remove_decrypted_stream(stream);
+                    return Vec::new();
+                }
+                if undecided.has_data {
+                    return self
+                        .buffer_or_finalize_non_http2(stream, generation, undecided, record, 0);
+                }
+                if existed {
                     self.set_decrypted_decision(
                         stream,
                         generation,
-                        DecryptedDecision::Undecided { prefix, buffered },
+                        DecryptedDecision::Undecided(Box::new(undecided)),
                     );
-                    return Vec::new();
                 }
-                let needed = HTTP2_PREFACE.len().saturating_sub(prefix.len());
-                let take = needed.min(bytes.len());
-                prefix.extend_from_slice(&bytes[..take]);
-                if prefix == HTTP2_PREFACE {
-                    return self.finalize_sniffed(stream, generation, true, buffered, record);
-                }
-                if !HTTP2_PREFACE.starts_with(&prefix) {
-                    return self.finalize_sniffed(stream, generation, false, buffered, record);
-                }
-                buffered.push(record.clone());
-                self.set_decrypted_decision(
-                    stream,
-                    generation,
-                    DecryptedDecision::Undecided { prefix, buffered },
-                );
                 Vec::new()
             }
-            TcpEvent::Closed { .. } | TcpEvent::Evicted { .. } => {
-                if prefix.is_empty() {
+            TcpEvent::Gap { .. } => {
+                if is_client {
+                    if undecided.has_data {
+                        return self.finalize_sniffed(stream, generation, false, undecided, record);
+                    }
+                    undecided.client_closed = true;
+                    if self.can_buffer_sniff(stream, &undecided, 0) {
+                        undecided.buffered.push(record.clone());
+                    }
+                    self.store_undecided_if_room(stream, generation, undecided);
                     return Vec::new();
                 }
-                self.finalize_sniffed(stream, generation, false, buffered, record)
-            }
-            TcpEvent::Retransmission { .. } | TcpEvent::Gap { .. } => {
-                if buffered.len() < MAX_SNIFF_EVENTS {
-                    buffered.push(record.clone());
+                if undecided.has_data {
+                    if undecided.client_closed {
+                        return self.finalize_sniffed(stream, generation, false, undecided, record);
+                    }
+                    return self
+                        .buffer_or_finalize_non_http2(stream, generation, undecided, record, 0);
                 }
-                self.set_decrypted_decision(
-                    stream,
-                    generation,
-                    DecryptedDecision::Undecided { prefix, buffered },
-                );
+                if self.can_buffer_sniff(stream, &undecided, 0) {
+                    undecided.buffered.push(record.clone());
+                    self.store_undecided_if_room(stream, generation, undecided);
+                } else if existed {
+                    self.set_decrypted_decision(
+                        stream,
+                        generation,
+                        DecryptedDecision::Undecided(Box::new(undecided)),
+                    );
+                }
                 Vec::new()
             }
+            TcpEvent::Retransmission { .. } => {
+                if undecided.has_data {
+                    return self
+                        .buffer_or_finalize_non_http2(stream, generation, undecided, record, 0);
+                }
+                if self.can_buffer_sniff(stream, &undecided, 0) {
+                    undecided.buffered.push(record.clone());
+                    self.store_undecided_if_room(stream, generation, undecided);
+                } else if existed {
+                    self.set_decrypted_decision(
+                        stream,
+                        generation,
+                        DecryptedDecision::Undecided(Box::new(undecided)),
+                    );
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn can_buffer_sniff(
+        &self,
+        stream: u64,
+        undecided: &UndecidedSniff,
+        extra_bytes: usize,
+    ) -> bool {
+        let existing_slot = self.decrypted_streams.contains_key(&stream);
+        if !existing_slot && self.decrypted_streams.len() >= self.limits.max_streams {
+            return false;
+        }
+        let replaced_bytes = self
+            .decrypted_streams
+            .get(&stream)
+            .map_or(0, |state| state.decision.buffered_bytes());
+        let next_events = undecided.buffered.len().saturating_add(1);
+        let next_stream_bytes = undecided.buffered_bytes.saturating_add(extra_bytes);
+        let next_total_bytes = self
+            .undecided_bytes
+            .saturating_sub(replaced_bytes)
+            .saturating_add(next_stream_bytes);
+        next_events <= MAX_SNIFF_EVENTS
+            && next_stream_bytes <= MAX_SNIFF_BYTES
+            && next_total_bytes <= self.limits.max_buffer_bytes
+    }
+
+    fn buffer_or_finalize_non_http2(
+        &mut self,
+        stream: u64,
+        generation: u64,
+        mut undecided: UndecidedSniff,
+        record: &TcpEventRecord,
+        extra_bytes: usize,
+    ) -> Vec<TcpEventRecord> {
+        if !self.can_buffer_sniff(stream, &undecided, extra_bytes) {
+            return self.finalize_sniffed(stream, generation, false, undecided, record);
+        }
+        undecided.buffered.push(record.clone());
+        undecided.buffered_bytes = undecided.buffered_bytes.saturating_add(extra_bytes);
+        self.set_decrypted_decision(
+            stream,
+            generation,
+            DecryptedDecision::Undecided(Box::new(undecided)),
+        );
+        Vec::new()
+    }
+
+    fn store_undecided_if_room(&mut self, stream: u64, generation: u64, undecided: UndecidedSniff) {
+        if self.decrypted_streams.contains_key(&stream)
+            || self.decrypted_streams.len() < self.limits.max_streams
+        {
+            self.set_decrypted_decision(
+                stream,
+                generation,
+                DecryptedDecision::Undecided(Box::new(undecided)),
+            );
         }
     }
 
@@ -597,7 +861,7 @@ impl TcpStreamFilter {
         stream: u64,
         generation: u64,
         is_http2: bool,
-        mut buffered: Vec<TcpEventRecord>,
+        mut undecided: UndecidedSniff,
         record: &TcpEventRecord,
     ) -> Vec<TcpEventRecord> {
         let admitted = match self.decrypted_tls {
@@ -606,31 +870,31 @@ impl TcpStreamFilter {
             DecryptedTlsPolicy::Ignore => false,
         };
         if admitted {
+            self.promote_pending_scope(undecided.pending_scope.take());
             self.set_decrypted_decision(stream, generation, DecryptedDecision::Admitted);
-            buffered.push(record.clone());
-            buffered
+            undecided.buffered.push(record.clone());
+            undecided.buffered
         } else {
             self.set_decrypted_decision(stream, generation, DecryptedDecision::Rejected);
             Vec::new()
         }
     }
 
-    fn take_undecided_buffer(&mut self, stream: u64, generation: u64) -> Vec<TcpEventRecord> {
-        self.take_undecided_state(stream, generation).1
-    }
-
-    fn take_undecided_state(
-        &mut self,
-        stream: u64,
-        generation: u64,
-    ) -> (Vec<u8>, Vec<TcpEventRecord>) {
-        if let Some(state) = self.decrypted_streams.get_mut(&stream)
-            && state.generation == generation
-            && let DecryptedDecision::Undecided { prefix, buffered } = &mut state.decision
+    fn take_undecided_state(&mut self, stream: u64, generation: u64) -> Option<UndecidedSniff> {
+        let state = self.decrypted_streams.get_mut(&stream)?;
+        if state.generation != generation
+            || !matches!(state.decision, DecryptedDecision::Undecided(_))
         {
-            return (std::mem::take(prefix), std::mem::take(buffered));
+            return None;
         }
-        (Vec::new(), Vec::new())
+        let previous = std::mem::replace(&mut state.decision, DecryptedDecision::Rejected);
+        let DecryptedDecision::Undecided(undecided) = previous else {
+            unreachable!("checked Undecided variant above");
+        };
+        self.undecided_bytes = self
+            .undecided_bytes
+            .saturating_sub(undecided.buffered_bytes);
+        Some(*undecided)
     }
 
     fn set_decrypted_decision(
@@ -639,22 +903,34 @@ impl TcpStreamFilter {
         generation: u64,
         decision: DecryptedDecision,
     ) {
+        let new_bytes = decision.buffered_bytes();
         if let Some(state) = self.decrypted_streams.get_mut(&stream)
             && state.generation == generation
         {
-            state.decision = decision;
+            let old = std::mem::replace(&mut state.decision, decision);
+            self.undecided_bytes = self
+                .undecided_bytes
+                .saturating_sub(old.buffered_bytes())
+                .saturating_add(new_bytes);
             return;
         }
         let is_admitted = matches!(decision, DecryptedDecision::Admitted);
-        if is_admitted || self.decrypted_streams.len() < self.limits.max_streams {
-            self.decrypted_streams.insert(
+        let has_slot = self.decrypted_streams.contains_key(&stream)
+            || self.decrypted_streams.len() < self.limits.max_streams;
+        if is_admitted || has_slot {
+            if let Some(previous) = self.decrypted_streams.insert(
                 stream,
                 DecryptedStreamState {
                     generation,
                     decision,
                     closed_flow: None,
                 },
-            );
+            ) {
+                self.undecided_bytes = self
+                    .undecided_bytes
+                    .saturating_sub(previous.decision.buffered_bytes());
+            }
+            self.undecided_bytes = self.undecided_bytes.saturating_add(new_bytes);
         }
     }
 

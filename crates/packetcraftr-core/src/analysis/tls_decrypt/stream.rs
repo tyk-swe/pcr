@@ -889,6 +889,7 @@ impl DetectingState {
         Some(DetectTransition::ToDecrypting(Box::new(
             DecryptingState::new(
                 self.first_flow.clone(),
+                client_side,
                 &mut self.first,
                 &mut self.reverse,
                 first_cipher,

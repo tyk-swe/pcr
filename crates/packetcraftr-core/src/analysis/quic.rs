@@ -931,6 +931,9 @@ impl session::Collector for Collector {
         deadline: &crate::budget::Deadline,
         sink: &mut dyn FnMut(Event) -> Result<(), BoundaryError>,
     ) -> Result<Summary, BoundaryError> {
+        for secrets in &run.trailing_tls_secrets {
+            self.append_keylog(secrets, true);
+        }
         if run.input_incomplete() {
             self.mark_capture_incomplete();
         }

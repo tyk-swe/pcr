@@ -39,6 +39,8 @@ pub struct TcpEventRecord {
     pub direction_generation: u64,
     /// True when this event belongs to a TCP stream decrypted by the shared TLS decryptor.
     pub decrypted_tls: bool,
+    /// True when this decrypted TLS event flows from the TLS client (`ClientHello` sender).
+    pub tls_client: Option<bool>,
     /// Negotiated TLS ALPN protocol observed during handshake decryption, when known.
     pub tls_alpn: Option<bytes::Bytes>,
     /// Physical capture frame number whose arrival delivered this TCP event, when delayed.

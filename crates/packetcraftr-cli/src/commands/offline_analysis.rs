@@ -62,10 +62,23 @@ impl AnalysisSetup {
         collector: C,
         stream: Option<StreamRef>,
     ) -> analysis::Session<'_, C> {
+        self.session_with_tls(invocation, collector, stream, None, false)
+    }
+
+    pub(super) fn session_with_tls<C: analysis::Collector>(
+        &self,
+        invocation: &crate::invocation::Invocation,
+        collector: C,
+        stream: Option<StreamRef>,
+        keylog: Option<analysis::keylog::KeyLog>,
+        decrypt_tls: bool,
+    ) -> analysis::Session<'_, C> {
         analysis::Session::new(
             self.registry.clone(),
             analysis::SessionOptions {
                 stream,
+                keylog,
+                decrypt_tls,
                 ..self.session_options(invocation)
             },
             collector,
@@ -90,9 +103,72 @@ impl AnalysisSetup {
             stream: None,
             time_bounds: self.time_bounds,
             ip_overlap: self.ip_overlap,
+            keylog: None,
+            decrypt_tls: false,
             limits: self.limits.clone(),
         }
     }
+}
+
+pub(super) fn read_keylog_bytes(
+    invocation: &crate::invocation::Invocation,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CliError> {
+    let mut file = crate::input::open_regular_file(&invocation.control, path, "TLS key log")?;
+    let deadline = invocation.control.io_control();
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        deadline.enforce().map_err(CliError::classified)?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| CliError::caused(Kind::Io, &error))?;
+        if read == 0 {
+            break;
+        }
+        if output.len().saturating_add(read) > max_bytes {
+            return Err(CliError::new(
+                Kind::Policy,
+                format!("TLS key log input exceeded {max_bytes} bytes"),
+            ));
+        }
+        output.extend_from_slice(&buffer[..read]);
+    }
+    Ok(output)
+}
+
+pub(super) fn load_keylog(
+    invocation: &crate::invocation::Invocation,
+    path: Option<&Path>,
+) -> Result<Option<analysis::keylog::KeyLog>, CliError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let mut file = crate::input::open_regular_file(&invocation.control, path, "TLS key log")?;
+    let deadline = invocation.control.io_control();
+    let mut keylog = analysis::keylog::KeyLog::new();
+    let mut buffer = [0_u8; 8192];
+    let mut total_read = 0_u64;
+    loop {
+        deadline.enforce().map_err(CliError::classified)?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| CliError::caused(Kind::Io, &error))?;
+        if read == 0 {
+            keylog.append(&[], true);
+            break;
+        }
+        total_read = total_read.saturating_add(read as u64);
+        if total_read > 64 * 1024 * 1024 {
+            return Err(CliError::new(
+                Kind::Policy,
+                "TLS key log input exceeded 64 MiB",
+            ));
+        }
+        keylog.append(&buffer[..read], false);
+    }
+    Ok(Some(keylog))
 }
 
 pub(super) fn prepare(
@@ -152,6 +228,8 @@ pub(super) struct Inspection<'a> {
     pub(super) application: crate::command_options::ApplicationLimits,
     pub(super) selector: Option<StreamRef>,
     pub(super) filter: Option<&'a str>,
+    pub(super) keylog: Option<&'a Path>,
+    pub(super) decrypt_tls: bool,
 }
 
 pub(super) fn inspect<C: analysis::Collector>(
@@ -179,10 +257,14 @@ pub(super) fn inspect_with_budget<C: analysis::Collector>(
         decode,
         selector,
         filter,
+        keylog,
+        decrypt_tls,
         ..
     } = inspection;
+    let loaded_keylog = load_keylog(invocation, keylog)?;
     let setup = prepare(limits, filter, decode)?;
-    let session = setup.session(invocation, collector, selector);
+    let session =
+        setup.session_with_tls(invocation, collector, selector, loaded_keylog, decrypt_tls);
     let mut reader = setup.open(invocation, path)?;
     let mut output = EventOutput::with_budget(invocation, budget);
     let outcome = session

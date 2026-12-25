@@ -72,7 +72,7 @@ impl Collector {
     }
 
     pub fn finish(self, summary: &RunSummary) -> Summary {
-        self.finalize(summary, || Ok(()))
+        self.finalize(summary, || Ok(()), |_| Ok(()))
             .expect("uncontrolled collection cannot fail")
     }
 
@@ -80,20 +80,41 @@ impl Collector {
         mut self,
         summary: &RunSummary,
         mut check: impl FnMut() -> Result<(), BoundaryError>,
+        mut emit: impl FnMut(Chunk) -> Result<(), BoundaryError>,
     ) -> Result<Summary, BoundaryError> {
         check()?;
         self.summary.clock = summary.clock.clone();
         if let Some(client) = self.client_flow.clone() {
             for event in &summary.trailing_tcp_events {
                 check()?;
-                if let TcpEvent::Evicted {
-                    flow,
-                    pending_bytes,
-                    ..
-                } = &event.event
-                    && direction_of(flow, &client).is_some()
-                {
-                    self.add_undelivered(*pending_bytes);
+                match &event.event {
+                    TcpEvent::Data {
+                        flow: sender,
+                        bytes,
+                        ..
+                    } => {
+                        let Some(direction) = direction_of(sender, &client) else {
+                            continue;
+                        };
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        self.tally(direction, bytes.len());
+                        emit(Chunk {
+                            direction,
+                            direction_generation: event.direction_generation,
+                            number: event.delivery_frame.unwrap_or(summary.frames_read),
+                            bytes: bytes.clone(),
+                        })?;
+                    }
+                    TcpEvent::Evicted {
+                        flow,
+                        pending_bytes,
+                        ..
+                    } if direction_of(flow, &client).is_some() => {
+                        self.add_undelivered(*pending_bytes);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -102,54 +123,49 @@ impl Collector {
     }
 
     fn observe_tcp(&mut self, record: &FrameRecord<'_>) -> Vec<Chunk> {
-        // Count evictions before matching this frame: expiry can be triggered
-        // by another flow.
-        if let Some(client) = self.client_flow.clone() {
-            for event in record.tcp_events {
-                if let TcpEvent::Evicted {
+        if let Some(conversation) = record
+            .tcp
+            .and_then(|view| view.conversation)
+            .filter(|stream| stream.index == self.selector.index)
+        {
+            self.claim_client(record, conversation.flow);
+            self.summary.frames = self.summary.frames.saturating_add(1);
+        }
+        let Some(client) = self.client_flow.clone() else {
+            return Vec::new();
+        };
+        let mut chunks = Vec::new();
+        // Route both evictions and delayed decrypted plaintext by each event's own
+        // stream identity: expiry or late DSB keylog updates can fire on another frame.
+        for event in record.tcp_events {
+            match &event.event {
+                TcpEvent::Evicted {
                     flow,
                     pending_bytes,
                     ..
-                } = &event.event
-                    && direction_of(flow, &client).is_some()
-                {
+                } if direction_of(flow, &client).is_some() => {
                     self.add_undelivered(*pending_bytes);
                 }
-            }
-        }
-        let Some(view) = record.tcp else {
-            return Vec::new();
-        };
-        let Some(conversation) = view
-            .conversation
-            .filter(|stream| stream.index == self.selector.index)
-        else {
-            return Vec::new();
-        };
-        let flow = conversation.flow;
-        let client = self.claim_client(record, flow);
-        self.summary.frames = self.summary.frames.saturating_add(1);
-        let mut chunks = Vec::new();
-        for event in record.tcp_events {
-            if let TcpEvent::Data {
-                flow: sender,
-                bytes,
-                ..
-            } = &event.event
-            {
-                let Some(direction) = direction_of(sender, &client) else {
-                    continue;
-                };
-                if bytes.is_empty() {
-                    continue;
+                TcpEvent::Data {
+                    flow: sender,
+                    bytes,
+                    ..
+                } if event.stream == self.selector.index => {
+                    let Some(direction) = direction_of(sender, &client) else {
+                        continue;
+                    };
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    self.tally(direction, bytes.len());
+                    chunks.push(Chunk {
+                        direction,
+                        direction_generation: event.direction_generation,
+                        number: event.delivery_frame.unwrap_or(record.number),
+                        bytes: bytes.clone(),
+                    });
                 }
-                self.tally(direction, bytes.len());
-                chunks.push(Chunk {
-                    direction,
-                    direction_generation: event.direction_generation,
-                    number: record.number,
-                    bytes: bytes.clone(),
-                });
+                _ => {}
             }
         }
         chunks
@@ -249,8 +265,15 @@ impl session::Collector for Collector {
         self,
         run: &RunSummary,
         deadline: &crate::budget::Deadline,
-        _event_sink: &mut dyn FnMut(Chunk) -> Result<(), BoundaryError>,
+        event_sink: &mut dyn FnMut(Chunk) -> Result<(), BoundaryError>,
     ) -> Result<Summary, BoundaryError> {
-        self.finalize(run, || session::check(deadline))
+        self.finalize(
+            run,
+            || session::check(deadline),
+            |chunk| {
+                session::check(deadline)?;
+                event_sink(chunk)
+            },
+        )
     }
 }

@@ -140,6 +140,8 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
             application,
             selector,
             filter: args.filter.as_deref(),
+            keylog: args.keylog.as_deref(),
+            decrypt_tls: true,
         },
         budget,
         collector,

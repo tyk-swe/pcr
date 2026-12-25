@@ -89,6 +89,8 @@ fn run(invocation: &crate::invocation::Invocation, args: Args) -> Result<(), Cli
                 .map(crate::command_options::Selector::get)
                 .transpose()?,
             filter: args.filter.as_deref(),
+            keylog: None,
+            decrypt_tls: false,
         },
         collector,
         |output, event| match event {

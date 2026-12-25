@@ -49,6 +49,9 @@ pub(crate) struct Args {
     /// --export-objects is set.
     #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..=256 * 1024 * 1024))]
     pub(crate) max_http_body_bytes: u64,
+    /// NSS TLS key log for decrypting HTTPS (TLS 1.2/1.3) TCP streams.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) keylog: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) application: ApplicationLimitsArgs,
     #[command(flatten)]

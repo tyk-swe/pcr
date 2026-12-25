@@ -153,6 +153,9 @@ fn finish(
     let snapshot = capture.clone();
     let result = (|| {
         let encoder = &invocation.output;
+        for trailing in &run.trailing_tls_secrets {
+            collector.append_keylog(trailing, true);
+        }
         secrets.poll(&mut collector, invocation, true)?;
         let deadline = invocation.control.io_control();
         let input_incomplete = run.input_incomplete()

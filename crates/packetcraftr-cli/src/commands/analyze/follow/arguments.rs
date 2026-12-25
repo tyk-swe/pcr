@@ -65,6 +65,9 @@ pub(crate) struct Args {
     /// Total payload bytes allowed across all direction files `--write` saves.
     #[arg(long, default_value_t = 64*1024*1024)]
     pub(crate) max_application_output_bytes: usize,
+    /// NSS TLS key log for decrypting TLS 1.2/1.3 TCP streams.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) keylog: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) limits: OfflineLimitsArgs,
     #[command(flatten)]

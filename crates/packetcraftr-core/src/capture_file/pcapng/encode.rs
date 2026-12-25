@@ -10,12 +10,12 @@ use crate::capture_file::{
     format::Endianness,
     header::Interface,
     wire::{
-        DEFAULT_TIMESTAMP_RESOLUTION, PCAPNG_BYTE_ORDER_MAGIC, PCAPNG_ENHANCED_PACKET_BLOCK,
-        PCAPNG_INTERFACE_DESCRIPTION_BLOCK, PCAPNG_OPTION_END, PCAPNG_OPTION_EPB_FLAGS,
-        PCAPNG_OPTION_IF_TSOFFSET, PCAPNG_OPTION_IF_TSRESOL, PCAPNG_SECTION_HEADER_BLOCK,
-        PCAPNG_SIMPLE_PACKET_BLOCK, WRITER_TIMESTAMP_RESOLUTION, usize_to_u32_limit,
-        validate_timestamp_resolution, write_all_parts, write_i64, write_padding, write_u16,
-        write_u32,
+        DEFAULT_TIMESTAMP_RESOLUTION, PCAPNG_BYTE_ORDER_MAGIC, PCAPNG_DECRYPTION_SECRETS_BLOCK,
+        PCAPNG_ENHANCED_PACKET_BLOCK, PCAPNG_INTERFACE_DESCRIPTION_BLOCK, PCAPNG_OPTION_END,
+        PCAPNG_OPTION_EPB_FLAGS, PCAPNG_OPTION_IF_TSOFFSET, PCAPNG_OPTION_IF_TSRESOL,
+        PCAPNG_SECTION_HEADER_BLOCK, PCAPNG_SIMPLE_PACKET_BLOCK, WRITER_TIMESTAMP_RESOLUTION,
+        align_to_u32, usize_to_u32_limit, validate_timestamp_resolution, write_all_parts,
+        write_i64, write_padding, write_u16, write_u32,
     },
 };
 
@@ -90,6 +90,50 @@ pub(in crate::capture_file) fn write_interface_description<W: Write>(
     write_u16(writer, endianness, PCAPNG_OPTION_END)?;
     write_u16(writer, endianness, 0)?;
     write_u32(writer, endianness, block_length)?;
+    Ok(())
+}
+
+pub(in crate::capture_file) fn decryption_secrets_block_length(
+    secrets_len: usize,
+) -> Result<u32, Error> {
+    let secrets_len = usize_to_u32_limit(secrets_len)?;
+    let padded_len = align_to_u32(secrets_len)?;
+    20_u32
+        .checked_add(padded_len)
+        .ok_or(Error::InvalidBlockLength { length: u32::MAX })
+}
+
+pub(in crate::capture_file) fn write_decryption_secrets_block<W: Write>(
+    writer: &mut W,
+    endianness: Endianness,
+    secrets_type: u32,
+    secrets: &[u8],
+    block_length: u32,
+) -> Result<(), Error> {
+    let secrets_length = usize_to_u32_limit(secrets.len())?;
+    let mut header = [0; 16];
+    let mut fields = header.as_mut_slice();
+    for value in [
+        PCAPNG_DECRYPTION_SECRETS_BLOCK,
+        block_length,
+        secrets_type,
+        secrets_length,
+    ] {
+        write_u32(&mut fields, endianness, value)?;
+    }
+    let mut tail = [0; 7];
+    let mut fields = tail.as_mut_slice();
+    write_padding(&mut fields, secrets_length)?;
+    write_u32(&mut fields, endianness, block_length)?;
+    let tail_length = 7 - fields.len();
+    write_all_parts(
+        writer,
+        &mut [
+            io::IoSlice::new(&header),
+            io::IoSlice::new(secrets),
+            io::IoSlice::new(&tail[..tail_length]),
+        ],
+    )?;
     Ok(())
 }
 

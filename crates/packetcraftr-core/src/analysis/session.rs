@@ -204,6 +204,8 @@ pub struct SessionOptions<'a> {
     pub stream: Option<StreamRef>,
     pub time_bounds: Option<crate::frame::TimeBounds>,
     pub ip_overlap: crate::analysis::reassembly::ip::OverlapPolicy,
+    pub keylog: Option<super::keylog::KeyLog>,
+    pub decrypt_tls: bool,
     pub limits: super::Limits,
 }
 
@@ -217,6 +219,8 @@ impl<'a> From<SessionOptions<'a>> for Options<'a> {
             stream,
             time_bounds,
             ip_overlap,
+            keylog,
+            decrypt_tls,
             limits,
         } = options;
         Self {
@@ -229,6 +233,8 @@ impl<'a> From<SessionOptions<'a>> for Options<'a> {
             stream,
             time_bounds,
             ip_overlap,
+            keylog,
+            decrypt_tls,
             limits,
         }
     }

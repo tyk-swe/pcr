@@ -60,18 +60,32 @@ impl CaptureOutput {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_stdout(
         self,
         reader: &mut Reader<impl Read>,
         limits: OfflineCaptureLimits,
         selection: Selection<'_>,
+        preserve_secrets: bool,
+        injected_secrets: Option<&[u8]>,
         compression: Compression,
         mut destination: impl Write,
         control: &Control,
     ) -> Result<(), CliError> {
-        if matches!(self, Self::Verbatim(_)) && selection.is_unrestricted() {
+        if matches!(self, Self::Verbatim(_))
+            && selection.is_unrestricted()
+            && injected_secrets.is_none()
+        {
             let mut output = compression.writer(destination)?;
-            let result = self.write(reader, limits, selection, &mut output, control);
+            let result = self.write(
+                reader,
+                limits,
+                selection,
+                preserve_secrets,
+                injected_secrets,
+                &mut output,
+                control,
+            );
             return finish_compressed_output(result, output);
         }
 
@@ -81,17 +95,28 @@ impl CaptureOutput {
             PUBLICATION_CHUNK_BYTES,
             &mut staged,
         ))?;
-        let result = self.write(reader, limits, selection, &mut output, control);
+        let result = self.write(
+            reader,
+            limits,
+            selection,
+            preserve_secrets,
+            injected_secrets,
+            &mut output,
+            control,
+        );
         finish_compressed_output(result, output)?;
         staged.rewind().map_err(io_error)?;
         publish_staged(&mut staged, &mut destination, control)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write(
         self,
         reader: &mut Reader<impl Read>,
         limits: OfflineCaptureLimits,
         selection: Selection<'_>,
+        preserve_secrets: bool,
+        injected_secrets: Option<&[u8]>,
         destination: &mut impl Write,
         control: &Control,
     ) -> Result<(), CliError> {
@@ -104,6 +129,8 @@ impl CaptureOutput {
                     limits,
                     selection,
                     (filter, registry),
+                    preserve_secrets,
+                    injected_secrets,
                     destination,
                     control,
                 );
@@ -117,11 +144,14 @@ impl CaptureOutput {
                 limits.stream_limits(),
                 selection,
                 decoder,
+                injected_secrets,
                 destination,
             ),
             Self::Normalized(format) => super::normalize::run_selected(
                 reader,
                 limits,
+                preserve_secrets,
+                injected_secrets,
                 format,
                 destination,
                 |number, frame| {
@@ -134,12 +164,15 @@ impl CaptureOutput {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_stream_selected(
         self,
         reader: &mut Reader<impl Read>,
         limits: OfflineCaptureLimits,
         selection: Selection<'_>,
         (filter, registry): (&Filter, &Arc<Registry>),
+        preserve_secrets: bool,
+        injected_secrets: Option<&[u8]>,
         destination: &mut impl Write,
         control: &Control,
     ) -> Result<(), CliError> {
@@ -148,11 +181,15 @@ impl CaptureOutput {
         let selected_frames =
             collect_stream_frames(&mut snapshot, limits, selection, filter, registry, control)?;
         snapshot.rewind().map_err(CliError::classified)?;
+        let inject =
+            injected_secrets.map(|payload| (capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, payload));
         match self {
-            Self::Verbatim(_) => capture::select(
+            Self::Verbatim(_) => capture::select_with_secrets(
                 &mut snapshot,
                 destination,
                 limits.stream_limits(),
+                inject,
+                |_, _| Ok(()),
                 |number, _| Ok(selected_frames.contains(number)),
             )
             .map(|_| ())
@@ -160,6 +197,8 @@ impl CaptureOutput {
             Self::Normalized(format) => super::normalize::run_selected(
                 &mut snapshot,
                 limits,
+                preserve_secrets,
+                injected_secrets,
                 format,
                 destination,
                 |number, _| Ok(selected_frames.contains(number)),
@@ -269,18 +308,28 @@ fn rewrite_capture(
     limits: capture::Limits,
     selection: Selection<'_>,
     decoder: Option<&FrameDecoder>,
+    injected_secrets: Option<&[u8]>,
     destination: &mut impl Write,
 ) -> Result<(), CliError> {
+    let inject =
+        injected_secrets.map(|payload| (capture::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, payload));
     if selection.is_unrestricted() {
-        return capture::rewrite(reader, destination, limits)
+        return capture::rewrite_with_secrets(reader, destination, limits, inject, |_, _| Ok(()))
             .map(|_| ())
             .map_err(CliError::classified);
     }
-    capture::select(reader, destination, limits, |number, frame| {
-        selection
-            .matches_frame(number, frame, decoder)
-            .map_err(CliError::into_boundary_error)
-    })
+    capture::select_with_secrets(
+        reader,
+        destination,
+        limits,
+        inject,
+        |_, _| Ok(()),
+        |number, frame| {
+            selection
+                .matches_frame(number, frame, decoder)
+                .map_err(CliError::into_boundary_error)
+        },
+    )
     .map(|_| ())
     .map_err(CliError::classified)
 }

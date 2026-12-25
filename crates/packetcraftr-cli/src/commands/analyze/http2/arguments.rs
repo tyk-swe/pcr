@@ -9,8 +9,9 @@ use crate::command_options::{
     ApplicationLimitsArgs, DecodeArgs, OfflineLimitsArgs, Selector, stream_selector,
 };
 
-pub(crate) const AFTER_LONG_HELP: &str = r"Offline cleartext HTTP/2 (prior-knowledge and h2c) inspection over reassembled
-TCP streams on ports 80, 8080, and each --http2-port (TLS is not decrypted).
+pub(crate) const AFTER_LONG_HELP: &str = r"Offline HTTP/2 (prior-knowledge, h2c, and decrypted TLS via --keylog or
+embedded PCAPNG Decryption Secrets Blocks) inspection over reassembled TCP
+streams on ports 80, 8080, decrypted TLS streams, and each --http2-port.
 DATA bodies are counted and discarded unless --export-objects DIR is given.
 
 --filter runs per frame before TCP reassembly and combines with --stream as
@@ -20,6 +21,7 @@ reassembly; use bidirectional expressions such as `ip.addr == 192.0.2.1`.
 
 Examples:
   packetcraftr analyze http2 capture.pcapng
+  packetcraftr analyze http2 capture.pcapng --keylog keys.log
   packetcraftr analyze http2 capture.pcapng --http2-port 8000 --stream tcp:1
   packetcraftr analyze http2 capture.pcapng --export-objects ./out --stream tcp:1
   packetcraftr analyze http2 capture.pcapng --filter 'ip.addr == 192.0.2.1'
@@ -46,9 +48,15 @@ pub(crate) struct Args {
         long = "http2-port",
         value_name = "PORT",
         value_parser = clap::value_parser!(u16).range(1..),
-        help = "Additional ports to inspect; repeat to add services. Ports 80 and 8080 are always inspected. Add 443 explicitly to classify encrypted HTTPS traffic as unsupported; TLS is not decrypted."
+        help = "Additional ports to inspect; repeat to add services. Ports 80 and 8080 are always inspected, and decrypted TLS streams are admitted automatically."
     )]
     pub(crate) http2_ports: Vec<u16>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "NSS TLS key log for decrypting HTTPS (TLS 1.2/1.3) TCP streams."
+    )]
+    pub(crate) keylog: Option<PathBuf>,
     #[arg(
         long,
         value_name = "DIR",

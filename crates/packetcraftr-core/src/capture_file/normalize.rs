@@ -18,6 +18,7 @@ pub struct NormalizeOptions {
     pub max_size: usize,
     pub max_interfaces: usize,
     pub stream_limits: Limits,
+    pub preserve_decryption_secrets: bool,
 }
 
 impl Default for NormalizeOptions {
@@ -26,6 +27,7 @@ impl Default for NormalizeOptions {
             max_size: DEFAULT_MAX_SIZE,
             max_interfaces: DEFAULT_MAX_INTERFACES_PER_SECTION,
             stream_limits: Limits::default(),
+            preserve_decryption_secrets: false,
         }
     }
 }
@@ -55,20 +57,62 @@ pub fn normalize<R: Read, W: Write, F>(
 where
     F: FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
 {
+    normalize_with_secrets(
+        reader,
+        destination,
+        format,
+        options,
+        None,
+        |_, _| Ok(()),
+        predicate,
+    )
+}
+
+/// [`normalize`], additionally injecting an optional PCAPNG Decryption Secrets Block
+/// `(secrets_type, data)` and notifying `on_secret` for every input DSB encountered.
+pub fn normalize_with_secrets<R: Read, W: Write, S, F>(
+    reader: &mut Reader<R>,
+    destination: W,
+    format: Format,
+    options: NormalizeOptions,
+    inject_secret: Option<(u32, &[u8])>,
+    on_secret: S,
+    predicate: F,
+) -> Result<(W, NormalizeReport), Error>
+where
+    S: FnMut(u32, &[u8]) -> Result<(), Error>,
+    F: FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
+{
     reader.refuse_declared_fcs()?;
     match format {
-        Format::PcapNg => normalize_to_pcapng(reader, destination, options, predicate),
-        Format::Pcap => normalize_to_pcap(reader, destination, options, predicate),
+        Format::PcapNg => normalize_to_pcapng(
+            reader,
+            destination,
+            options,
+            inject_secret,
+            on_secret,
+            predicate,
+        ),
+        Format::Pcap => {
+            if inject_secret.is_some() || options.preserve_decryption_secrets {
+                return Err(Error::WrongWriterFormat {
+                    expected: Format::PcapNg,
+                    actual: Format::Pcap,
+                });
+            }
+            normalize_to_pcap(reader, destination, options, on_secret, predicate)
+        }
     }
 }
 
 fn next_selected<R: Read>(
     reader: &mut Reader<R>,
     budget: &mut Budget,
+    on_secret: &mut impl FnMut(u32, &[u8]) -> Result<(), Error>,
     predicate: &mut impl FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
 ) -> Result<Option<(u64, Frame)>, Error> {
     loop {
-        let next = reader.next_exact_frame()?;
+        let next = reader.next_exact_frame_observing_secrets(&mut *on_secret)?;
         reader.refuse_declared_fcs()?;
         let Some(frame) = next else {
             return Ok(None);
@@ -98,6 +142,8 @@ fn normalize_to_pcapng<R: Read, W: Write>(
     reader: &mut Reader<R>,
     destination: W,
     options: NormalizeOptions,
+    inject_secret: Option<(u32, &[u8])>,
+    mut on_secret: impl FnMut(u32, &[u8]) -> Result<(), Error>,
     mut predicate: impl FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
 ) -> Result<(W, NormalizeReport), Error> {
     let mut writer = Writer::pcapng_with_options(
@@ -109,10 +155,25 @@ fn normalize_to_pcapng<R: Read, W: Write>(
             ..PcapNgOptions::default()
         },
     )?;
+    if let Some((secrets_type, data)) = inject_secret {
+        writer.write_decryption_secrets(secrets_type, data)?;
+    }
     let mut budget = Budget::new(options.stream_limits)?;
     let mut interface_map: BTreeMap<u32, u32> = BTreeMap::new();
     let mut interfaces = 0;
-    while let Some((_, mut frame)) = next_selected(reader, &mut budget, &mut predicate)? {
+    loop {
+        let mut handle_secret = |secrets_type: u32, data: &[u8]| -> Result<(), Error> {
+            on_secret(secrets_type, data)?;
+            if options.preserve_decryption_secrets {
+                writer.write_decryption_secrets(secrets_type, data)?;
+            }
+            Ok(())
+        };
+        let Some((_, mut frame)) =
+            next_selected(reader, &mut budget, &mut handle_secret, &mut predicate)?
+        else {
+            break;
+        };
         // Classic PCAP exposes its single interface at zero; PCAPNG frame IDs are global.
         let source_interface = frame.interface.unwrap_or(0);
         let simple = frame.timestamp.is_none();
@@ -154,12 +215,14 @@ fn normalize_to_pcap<R: Read, W: Write>(
     reader: &mut Reader<R>,
     destination: W,
     options: NormalizeOptions,
+    mut on_secret: impl FnMut(u32, &[u8]) -> Result<(), Error>,
     mut predicate: impl FnMut(u64, &Frame) -> Result<bool, BoundaryError>,
 ) -> Result<(W, NormalizeReport), Error> {
     let mut budget = Budget::new(options.stream_limits)?;
     let mut destination = Some(destination);
     let mut open: Option<(u32, Writer<W>)> = None;
-    while let Some((source_frame, mut frame)) = next_selected(reader, &mut budget, &mut predicate)?
+    while let Some((source_frame, mut frame)) =
+        next_selected(reader, &mut budget, &mut on_secret, &mut predicate)?
     {
         let source_interface = frame.interface.unwrap_or(0);
         if open.is_none() {
@@ -564,5 +627,29 @@ mod tests {
             err.classification().code,
             Code::PacketCaptureTransformMetadata
         );
+    }
+
+    #[test]
+    fn rejects_preserving_decryption_secrets_when_normalizing_to_pcap() {
+        let input = pcapng_capture(&[(0, LinkType::IPV4, None, TimestampResolution::Decimal(6))]);
+        let mut reader = Reader::with_limits(Cursor::new(input), Default::default()).unwrap();
+        let err = normalize(
+            &mut reader,
+            Vec::new(),
+            Format::Pcap,
+            NormalizeOptions {
+                preserve_decryption_secrets: true,
+                ..NormalizeOptions::default()
+            },
+            |_, _| Ok(true),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::WrongWriterFormat {
+                expected: Format::PcapNg,
+                actual: Format::Pcap,
+            }
+        ));
     }
 }

@@ -290,6 +290,9 @@ where
                             )?;
                             output.copy_metadata_block(raw)?;
                         }
+                        MetadataBlockKind::DecryptionSecrets { .. } => {
+                            output.copy_metadata_block(raw)?;
+                        }
                         MetadataBlockKind::Custom {
                             block_type: PCAPNG_CUSTOM_BLOCK,
                             ..

@@ -4,6 +4,7 @@
 //! The per-frame record the pipeline hands to a sink: one matched frame,
 //! its elected transport views, and the datagrams it completed.
 
+use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use crate::analysis::ScopedFlowKey;
@@ -36,11 +37,18 @@ pub struct TcpEventRecord {
     pub stream: u64,
     pub generation: u64,
     pub direction_generation: u64,
+    /// True when this event belongs to a TCP stream decrypted by the shared TLS decryptor.
+    pub decrypted_tls: bool,
+    /// True when this decrypted TLS event flows from the TLS client (`ClientHello` sender).
+    pub tls_client: Option<bool>,
+    /// Negotiated TLS ALPN protocol observed during handshake decryption, when known.
+    pub tls_alpn: Option<bytes::Bytes>,
+    /// Physical capture frame number whose arrival delivered this TCP event, when delayed.
+    pub delivery_frame: Option<u64>,
     pub event: crate::analysis::reassembly::tcp::Event,
 }
 
 /// One matched frame, dispatched in capture order.
-#[derive(Debug)]
 pub struct FrameRecord<'a, Timestamp = SystemTime> {
     /// 1-based position in the capture, counting unmatched frames too, so
     /// numbers agree with every other command reading the same file.
@@ -57,11 +65,35 @@ pub struct FrameRecord<'a, Timestamp = SystemTime> {
     pub udp: Option<UdpView<'a>>,
     /// Reassembly events in delivery order, including expiry of other flows.
     pub tcp_events: &'a [TcpEventRecord],
+    /// Raw TLS keylog payloads extracted from PCAPNG Decryption Secrets Blocks
+    /// observed before this frame.
+    pub tls_secrets: &'a [bytes::Bytes],
     /// The rollback this frame's timestamp showed against the capture's
     /// high-water mark, when it regressed. The shared capture clock detects
     /// the regression for every physical frame; matched frames carry it so
     /// downstream evidence can attribute it here.
     pub clock_regression: Option<Duration>,
+}
+
+impl<Timestamp: fmt::Debug> fmt::Debug for FrameRecord<'_, Timestamp> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameRecord")
+            .field("number", &self.number)
+            .field("timestamp", &self.timestamp)
+            .field("decoded", &self.decoded)
+            .field("derived_datagrams", &self.derived_datagrams)
+            .field("scopes", &self.scopes)
+            .field("physical_sources", &self.physical_sources)
+            .field("tcp", &self.tcp)
+            .field("udp", &self.udp)
+            .field("tcp_events", &self.tcp_events)
+            .field(
+                "tls_secrets",
+                &format_args!("[redacted; {} block(s)]", self.tls_secrets.len()),
+            )
+            .field("clock_regression", &self.clock_regression)
+            .finish()
+    }
 }
 
 /// A capture-global stream index and the scoped flow it identifies.

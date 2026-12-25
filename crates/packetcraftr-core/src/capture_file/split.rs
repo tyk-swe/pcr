@@ -138,7 +138,7 @@ enum SourceLayout {
     PcapNg {
         section: Section,
         interfaces: Vec<(Interface, Bytes)>,
-        name_resolutions: Vec<Bytes>,
+        section_metadata: Vec<Bytes>,
     },
 }
 
@@ -182,7 +182,7 @@ impl<W: Write> ActiveChunk<W> {
             SourceLayout::PcapNg {
                 section,
                 interfaces,
-                name_resolutions,
+                section_metadata,
             } => {
                 let mut writer = Writer::pcapng_with_section(
                     counted,
@@ -197,7 +197,7 @@ impl<W: Write> ActiveChunk<W> {
                 for (description, raw) in interfaces {
                     writer.copy_interface_block(description.clone(), raw)?;
                 }
-                for raw in name_resolutions {
+                for raw in section_metadata {
                     writer.copy_metadata_block(raw)?;
                 }
                 writer
@@ -219,14 +219,17 @@ impl<W: Write> ActiveChunk<W> {
         self.writer.get_ref().bytes
     }
 
+    fn exceeds_byte_limit(&self, options: &SplitOptions, block_bytes: u64) -> bool {
+        options
+            .max_bytes
+            .is_some_and(|limit| self.current_bytes().saturating_add(block_bytes) > limit)
+    }
+
     fn should_rotate_for_metadata(&self, options: &SplitOptions, block_bytes: u64) -> bool {
         let packet_boundary = options
             .max_packets
             .is_some_and(|limit| self.frames >= limit);
-        let byte_boundary = options
-            .max_bytes
-            .is_some_and(|limit| self.current_bytes().saturating_add(block_bytes) > limit);
-        self.frames > 0 && (packet_boundary || byte_boundary)
+        self.frames > 0 && (packet_boundary || self.exceeds_byte_limit(options, block_bytes))
     }
 
     fn finish<G>(mut self, finish_chunk: &mut G) -> Result<SplitChunk, Error>
@@ -298,13 +301,14 @@ where
             SourceLayout::PcapNg {
                 section: section.clone(),
                 interfaces: Vec::new(),
-                name_resolutions: Vec::new(),
+                section_metadata: Vec::new(),
             }
         }
     };
 
     let mut active: Option<ActiveChunk<W>> = None;
     let mut next_chunk_index = 0usize;
+    let mut section_chunks_closed = 0usize;
     let mut last_timestamp: Option<SystemTime> = None;
 
     while let Some(record) = reader.next_record()? {
@@ -318,12 +322,12 @@ where
                     if let SourceLayout::PcapNg {
                         section: current_section,
                         interfaces,
-                        name_resolutions,
+                        section_metadata,
                     } = &mut layout
                     {
                         *current_section = section.clone();
                         interfaces.clear();
-                        name_resolutions.clear();
+                        section_metadata.clear();
                     }
                     if active.as_ref().is_some_and(|chunk| {
                         chunk.should_rotate_for_metadata(&options, section.raw.len() as u64)
@@ -334,6 +338,7 @@ where
                     } else if let Some(chunk) = active.as_mut() {
                         chunk.writer.start_section_with(Some(&section))?;
                     }
+                    section_chunks_closed = 0;
                 }
                 MetadataBlockKind::InterfaceDescription {
                     interface,
@@ -353,6 +358,7 @@ where
                     }) {
                         if let Some(chunk) = active.take() {
                             report.chunks.push(chunk.finish(&mut finish_chunk)?);
+                            section_chunks_closed += 1;
                         }
                     } else if let Some(chunk) = active.as_mut() {
                         chunk.writer.copy_interface_block(interface, &record.raw)?;
@@ -361,21 +367,43 @@ where
                 MetadataBlockKind::NameResolution { .. } => {
                     let SourceLayout::PcapNg {
                         section,
-                        name_resolutions,
+                        section_metadata,
                         ..
                     } = &mut layout
                     else {
                         return Err(Error::TransformMetadata("unsupported PCAPNG block"));
                     };
                     validate_metadata_options(&record.raw, section.endianness, true)?;
-                    name_resolutions.push(record.raw.clone());
+                    section_metadata.push(record.raw.clone());
                     if active.as_ref().is_some_and(|chunk| {
                         chunk.should_rotate_for_metadata(&options, record.raw.len() as u64)
                     }) {
                         if let Some(chunk) = active.take() {
                             report.chunks.push(chunk.finish(&mut finish_chunk)?);
+                            section_chunks_closed += 1;
                         }
                     } else if let Some(chunk) = active.as_mut() {
+                        chunk.writer.copy_metadata_block(&record.raw)?;
+                    }
+                }
+                MetadataBlockKind::DecryptionSecrets { .. } => {
+                    let SourceLayout::PcapNg {
+                        section_metadata, ..
+                    } = &mut layout
+                    else {
+                        return Err(Error::TransformMetadata("unsupported PCAPNG block"));
+                    };
+                    if section_chunks_closed > 0
+                        || active.as_ref().is_some_and(|chunk| {
+                            chunk.exceeds_byte_limit(&options, record.raw.len() as u64)
+                        })
+                    {
+                        return Err(Error::TransformMetadata(
+                            "PCAPNG decryption secrets block cannot be preserved across split chunks",
+                        ));
+                    }
+                    section_metadata.push(record.raw.clone());
+                    if let Some(chunk) = active.as_mut() {
                         chunk.writer.copy_metadata_block(&record.raw)?;
                     }
                 }
@@ -431,13 +459,15 @@ where
                     SourceLayout::PcapNg {
                         section,
                         interfaces,
-                        name_resolutions,
+                        section_metadata,
                     } => {
                         let section_len = section.raw.len() as u64;
                         let idb_len: u64 = interfaces.iter().map(|(_, raw)| raw.len() as u64).sum();
-                        let nrb_len: u64 =
-                            name_resolutions.iter().map(|raw| raw.len() as u64).sum();
-                        section_len.saturating_add(idb_len).saturating_add(nrb_len)
+                        let metadata_len: u64 =
+                            section_metadata.iter().map(|raw| raw.len() as u64).sum();
+                        section_len
+                            .saturating_add(idb_len)
+                            .saturating_add(metadata_len)
                     }
                 };
 
@@ -467,6 +497,7 @@ where
                 if should_rotate && let Some(chunk) = active.take() {
                     let finished = chunk.finish(&mut finish_chunk)?;
                     report.chunks.push(finished);
+                    section_chunks_closed += 1;
                 }
 
                 if active.is_none() {

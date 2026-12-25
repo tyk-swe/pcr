@@ -3,6 +3,8 @@
 
 //! Bounded capture records and the kind metadata each retains.
 
+use std::fmt;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,9 @@ pub enum PacketBlockKind {
     Simple,
     Obsolete,
 }
+
+/// PCAPNG Decryption Secrets Block secrets type for NSS TLS Key Log (`"TLSK"`).
+pub const PCAPNG_SECRETS_TYPE_TLS_KEY_LOG: u32 = super::wire::PCAPNG_SECRETS_TYPE_TLS_KEY_LOG;
 
 /// Metadata-block representation retained by one [`CaptureRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +43,11 @@ pub enum MetadataBlockKind {
     InterfaceStatistics {
         section: u64,
         interface_id: u32,
+    },
+    DecryptionSecrets {
+        section: u64,
+        secrets_type: u32,
+        secrets_length: u32,
     },
     Custom {
         section: u64,
@@ -63,7 +73,7 @@ pub enum RecordKind {
 }
 
 /// One bounded source record, including its validated raw representation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CaptureRecord {
     pub kind: RecordKind,
     pub frame: Option<crate::frame::Frame>,
@@ -71,6 +81,26 @@ pub struct CaptureRecord {
     pub(super) packet_declares_fcs: bool,
     pub(super) format: Format,
     pub(super) raw: Bytes,
+}
+
+impl fmt::Debug for CaptureRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CaptureRecord");
+        s.field("kind", &self.kind)
+            .field("frame", &self.frame)
+            .field("timestamp", &self.timestamp)
+            .field("packet_declares_fcs", &self.packet_declares_fcs)
+            .field("format", &self.format);
+        if matches!(
+            self.kind,
+            RecordKind::Metadata(MetadataBlockKind::DecryptionSecrets { .. })
+        ) {
+            s.field("raw", &format_args!("[redacted; {} bytes]", self.raw.len()));
+        } else {
+            s.field("raw", &self.raw);
+        }
+        s.finish()
+    }
 }
 
 impl CaptureRecord {
@@ -81,9 +111,25 @@ impl CaptureRecord {
     pub fn raw_bytes(&self) -> &[u8] {
         &self.raw
     }
-
     /// Exact source packet timestamp at the interface's native tick resolution, if timestamped.
     pub fn source_timestamp(&self) -> Option<SourceTimestamp> {
         self.timestamp
+    }
+
+    /// Returns `(secrets_type, secrets_data)` when this record is a validated
+    /// PCAPNG Decryption Secrets Block.
+    #[must_use]
+    pub fn decryption_secrets(&self) -> Option<(u32, &[u8])> {
+        let RecordKind::Metadata(MetadataBlockKind::DecryptionSecrets {
+            secrets_type,
+            secrets_length,
+            ..
+        }) = self.kind
+        else {
+            return None;
+        };
+        let end = 16usize.checked_add(secrets_length as usize)?;
+        let data = self.raw.get(16..end)?;
+        Some((secrets_type, data))
     }
 }

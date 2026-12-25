@@ -10,6 +10,8 @@ use bytes::{Buf as _, BytesMut};
 
 use crate::analysis::Endpoint;
 use crate::analysis::ScopedFlowKey;
+use crate::analysis::keylog::KeyLog;
+use crate::analysis::tls_decrypt::crypto::TLS_VERSION_13;
 use crate::protocol::application::tls::{
     CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC,
     CONTENT_TYPE_HANDSHAKE, ClientHello, Handshake, Outcome, Record, ServerHello, parse_handshake,
@@ -20,8 +22,13 @@ use super::session::{
     ALERT_LEVEL_FATAL, Alert, ClientSummary, MAX_ALERTS, ServerSummary, Session, Status,
 };
 
+mod crypto;
+use crypto::LiveCrypto;
+
 /// Bytes one retained alert charges against the aggregate buffer budget.
 const ALERT_CHARGE: usize = size_of::<Alert>();
+/// Per-entry overhead one retained post-ServerHello record charges against the buffer budget.
+const PENDING_RECORD_OVERHEAD: usize = size_of::<(Side, Record)>();
 
 const REASON_RECORD_CEILING: &str = "one direction's record buffer reached its ceiling";
 const REASON_HANDSHAKE_CEILING: &str = "one direction's handshake buffer reached its ceiling";
@@ -120,9 +127,15 @@ pub(super) struct Live {
     last_frame: u64,
     frame_time: Option<SystemTime>,
     client: Option<ClientSummary>,
+    client_random: Option<[u8; 32]>,
     client_time: Option<SystemTime>,
     server: Option<ServerSummary>,
+    server_random: Option<[u8; 32]>,
     server_time: Option<SystemTime>,
+    crypto: Option<LiveCrypto>,
+    ech_probe_state: Option<(u64, usize, usize)>,
+    pending_post_hello: Vec<(Side, Record)>,
+    pending_post_hello_bytes: usize,
     hello_retry: bool,
     alerts: Vec<Alert>,
     alerts_dropped: u64,
@@ -146,9 +159,15 @@ impl Live {
             last_frame: 0,
             frame_time: None,
             client: None,
+            client_random: None,
             client_time: None,
             server: None,
+            server_random: None,
             server_time: None,
+            crypto: None,
+            ech_probe_state: None,
+            pending_post_hello: Vec::new(),
+            pending_post_hello_bytes: 0,
             hello_retry: false,
             alerts: Vec::new(),
             alerts_dropped: 0,
@@ -162,7 +181,12 @@ impl Live {
         self.first_direction
             .charged()
             .saturating_add(self.reverse_direction.charged())
+            .saturating_add(self.pending_post_hello_bytes)
             .saturating_add(self.alerts.len().saturating_mul(ALERT_CHARGE))
+    }
+
+    pub(super) fn has_pending_encrypted(&self) -> bool {
+        self.supports_decryption() && !self.pending_post_hello.is_empty()
     }
 
     /// How much of a `length`-byte delivery this direction can still retain,
@@ -268,6 +292,7 @@ impl Live {
         chunk: &[u8],
         ceiling: usize,
         limit_hits: &mut u64,
+        keylog: &KeyLog,
     ) -> Verdict {
         let mut offset = 0;
         loop {
@@ -284,7 +309,7 @@ impl Live {
                 match parse_record(rest) {
                     Outcome::Complete { consumed, value } => {
                         offset = offset.saturating_add(consumed);
-                        match self.apply_record(direction, value, ceiling, limit_hits) {
+                        match self.apply_record(direction, value, ceiling, limit_hits, keylog) {
                             Verdict::Open => {}
                             verdict => return verdict,
                         }
@@ -312,7 +337,7 @@ impl Live {
             match parse_record(&self.side_mut(direction).partial) {
                 Outcome::Complete { consumed, value } => {
                     self.side_mut(direction).partial.advance(consumed);
-                    match self.apply_record(direction, value, ceiling, limit_hits) {
+                    match self.apply_record(direction, value, ceiling, limit_hits, keylog) {
                         Verdict::Open => {}
                         verdict => return verdict,
                     }
@@ -358,7 +383,35 @@ impl Live {
         record: Record,
         ceiling: usize,
         limit_hits: &mut u64,
+        keylog: &KeyLog,
     ) -> Verdict {
+        if self.crypto.is_some() {
+            return self.apply_post_hello_record(direction, &record, ceiling, limit_hits, false);
+        }
+        if self.has_both_hellos() && self.supports_decryption() {
+            let cleartext_alert = record.content_type == CONTENT_TYPE_ALERT
+                && (self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.selected_version == TLS_VERSION_13)
+                    || !self.side(direction).change_cipher_spec_skipped);
+            if cleartext_alert {
+                return self.apply_alert_bytes(direction, &record.body, ceiling, limit_hits);
+            }
+            if record.content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                self.side_mut(direction).change_cipher_spec_skipped = true;
+            }
+            let is_app_data = record.content_type == CONTENT_TYPE_APPLICATION_DATA;
+            let verdict = self.buffer_post_hello_record(direction, record, ceiling);
+            if matches!(verdict, Verdict::Open)
+                && is_app_data
+                && self.client.as_ref().is_some_and(|c| c.ech)
+                && !keylog.is_empty()
+            {
+                return self.retry_activate_crypto(keylog, ceiling, limit_hits);
+            }
+            return verdict;
+        }
         match record.content_type {
             CONTENT_TYPE_HANDSHAKE => {
                 if let Some(verdict) = self.refuse_past_ceiling(
@@ -373,7 +426,7 @@ impl Live {
                 self.side_mut(direction)
                     .messages
                     .extend_from_slice(&record.body);
-                self.drain_messages(direction)
+                self.drain_messages(direction, keylog)
             }
             CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
                 // TLS 1.3 middlebox-compatibility mode sends one of these
@@ -388,48 +441,7 @@ impl Live {
                 Verdict::Open
             }
             CONTENT_TYPE_ALERT => {
-                let mut level = self.side_mut(direction).alert_level.take();
-                for &byte in &record.body {
-                    let Some(alert_level) = level.take() else {
-                        level = Some(byte);
-                        continue;
-                    };
-                    let alert = Alert {
-                        level: alert_level,
-                        description: byte,
-                    };
-                    if self.alerts.len() < MAX_ALERTS {
-                        self.alerts.push(alert);
-                    } else if alert.level == ALERT_LEVEL_FATAL {
-                        // The terminal alert displaces a warning when retention is full.
-                        self.alerts.pop();
-                        self.alerts.push(alert);
-                        self.alerts_dropped = self.alerts_dropped.saturating_add(1);
-                    } else {
-                        self.alerts_dropped = self.alerts_dropped.saturating_add(1);
-                    }
-                    if alert.level == ALERT_LEVEL_FATAL {
-                        self.first_direction.finish();
-                        self.reverse_direction.finish();
-                        return Verdict::Finished {
-                            status: Status::Alert,
-                            reason: None,
-                        };
-                    }
-                }
-                if level.is_some()
-                    && let Some(verdict) = self.refuse_past_ceiling(
-                        direction,
-                        1,
-                        ceiling,
-                        limit_hits,
-                        REASON_RECORD_CEILING,
-                    )
-                {
-                    return verdict;
-                }
-                self.side_mut(direction).alert_level = level;
-                Verdict::Open
+                self.apply_alert_bytes(direction, &record.body, ceiling, limit_hits)
             }
             CONTENT_TYPE_APPLICATION_DATA => {
                 // Encrypted traffic: nothing further in this direction is
@@ -443,13 +455,59 @@ impl Live {
         }
     }
 
-    fn drain_messages(&mut self, direction: Side) -> Verdict {
+    fn apply_alert_bytes(
+        &mut self,
+        direction: Side,
+        bytes: &[u8],
+        ceiling: usize,
+        limit_hits: &mut u64,
+    ) -> Verdict {
+        let mut level = self.side_mut(direction).alert_level.take();
+        for &byte in bytes {
+            let Some(alert_level) = level.take() else {
+                level = Some(byte);
+                continue;
+            };
+            let alert = Alert {
+                level: alert_level,
+                description: byte,
+            };
+            if self.alerts.len() < MAX_ALERTS {
+                self.alerts.push(alert);
+            } else if alert.level == ALERT_LEVEL_FATAL {
+                // The terminal alert displaces a warning when retention is full.
+                self.alerts.pop();
+                self.alerts.push(alert);
+                self.alerts_dropped = self.alerts_dropped.saturating_add(1);
+            } else {
+                self.alerts_dropped = self.alerts_dropped.saturating_add(1);
+            }
+            if alert.level == ALERT_LEVEL_FATAL {
+                self.first_direction.finish();
+                self.reverse_direction.finish();
+                return Verdict::Finished {
+                    status: Status::Alert,
+                    reason: None,
+                };
+            }
+        }
+        if level.is_some()
+            && let Some(verdict) =
+                self.refuse_past_ceiling(direction, 1, ceiling, limit_hits, REASON_RECORD_CEILING)
+        {
+            return verdict;
+        }
+        self.side_mut(direction).alert_level = level;
+        Verdict::Open
+    }
+
+    fn drain_messages(&mut self, direction: Side, keylog: &KeyLog) -> Verdict {
         loop {
             let outcome = parse_handshake(&self.side_mut(direction).messages);
             match outcome {
                 Outcome::Complete { consumed, value } => {
                     self.side_mut(direction).messages.advance(consumed);
-                    match self.apply_handshake(direction, value) {
+                    match self.apply_handshake(direction, value, keylog) {
                         Verdict::Open => {}
                         verdict => return verdict,
                     }
@@ -466,10 +524,10 @@ impl Live {
         }
     }
 
-    fn apply_handshake(&mut self, direction: Side, message: Handshake) -> Verdict {
+    fn apply_handshake(&mut self, direction: Side, message: Handshake, keylog: &KeyLog) -> Verdict {
         match message {
-            Handshake::ClientHello(hello) => self.apply_client_hello(direction, &hello),
-            Handshake::ServerHello(hello) => self.apply_server_hello(direction, &hello),
+            Handshake::ClientHello(hello) => self.apply_client_hello(direction, &hello, keylog),
+            Handshake::ServerHello(hello) => self.apply_server_hello(direction, &hello, keylog),
             // Certificates, key exchange, and the rest carry nothing this
             // record reports, so they are consumed and dropped.
             Handshake::Other { .. } => Verdict::Open,
@@ -484,7 +542,12 @@ impl Live {
         }
     }
 
-    fn apply_client_hello(&mut self, direction: Side, hello: &ClientHello) -> Verdict {
+    fn apply_client_hello(
+        &mut self,
+        direction: Side,
+        hello: &ClientHello,
+        keylog: &KeyLog,
+    ) -> Verdict {
         if self.role(direction) == Role::Server {
             // The capture began with a server frame, so the roles were
             // elected the wrong way round. A ClientHello settles it — once.
@@ -503,11 +566,17 @@ impl Live {
             return Verdict::Open;
         }
         self.client = Some(ClientSummary::new(hello));
+        self.client_random = Some(hello.random);
         self.client_time = self.frame_time;
-        self.hello_verdict()
+        self.hello_verdict(keylog)
     }
 
-    fn apply_server_hello(&mut self, direction: Side, hello: &ServerHello) -> Verdict {
+    fn apply_server_hello(
+        &mut self,
+        direction: Side,
+        hello: &ServerHello,
+        keylog: &KeyLog,
+    ) -> Verdict {
         if self.role(direction) == Role::Client {
             if self.client_side == Side::Reverse || self.client.is_some() {
                 return finished(
@@ -524,16 +593,21 @@ impl Live {
             return Verdict::Open;
         }
         self.server = Some(ServerSummary::new(hello));
+        self.server_random = Some(hello.random);
         self.server_time = self.frame_time;
-        // TLS 1.3 encrypts everything after this point and TLS 1.2 follows
-        // with a certificate chain this record does not carry; either way the
-        // server has nothing more to say in the clear.
-        self.side_mut(direction).finish();
-        self.hello_verdict()
+        let verdict = self.hello_verdict(keylog);
+        if self.crypto.is_none() && !self.supports_decryption() {
+            // Without a supported decryption suite, nothing further from the server is readable.
+            self.side_mut(direction).finish();
+        }
+        verdict
     }
 
-    fn hello_verdict(&self) -> Verdict {
+    fn hello_verdict(&mut self, keylog: &KeyLog) -> Verdict {
         if self.client.is_some() && self.server.is_some() {
+            if self.try_activate_crypto(keylog) || self.supports_decryption() {
+                return Verdict::Open;
+            }
             Verdict::Finished {
                 status: Status::Complete,
                 reason: None,
@@ -543,6 +617,10 @@ impl Live {
         }
     }
 
+    pub(super) fn has_both_hellos(&self) -> bool {
+        self.client.is_some() && self.server.is_some()
+    }
+
     pub(super) fn awaiting_client_hello(&self) -> bool {
         self.server.is_some() && self.client.is_none()
     }
@@ -550,6 +628,9 @@ impl Live {
     /// The status a connection close implies, or `None` when the close says
     /// nothing this collector should report.
     pub(super) fn close_status(&self) -> Option<Status> {
+        if self.has_both_hellos() {
+            return Some(Status::Complete);
+        }
         if self.awaiting_client_hello() {
             return Some(Status::Gap);
         }

@@ -267,6 +267,9 @@ where
                         validate_metadata_options(&record.raw, endianness, false)?;
                         output.copy_metadata_block(&record.raw)?;
                     }
+                    MetadataBlockKind::DecryptionSecrets { .. } => {
+                        output.copy_metadata_block(&record.raw)?;
+                    }
                     MetadataBlockKind::Custom {
                         block_type: PCAPNG_CUSTOM_BLOCK,
                         ..

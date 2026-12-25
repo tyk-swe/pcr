@@ -248,6 +248,31 @@ fn rendering_includes_completions_and_grouped_manuals() {
 }
 
 #[test]
+fn hidden_compatibility_aliases_do_not_duplicate_manuals_or_completions() {
+    let files = render(Cli::command(), Path::new("docs")).unwrap();
+    let unique: std::collections::BTreeSet<_> = files.iter().map(|(path, _)| path).collect();
+    assert_eq!(unique.len(), files.len());
+    assert!(files.iter().any(|(path, bytes)| {
+        path == Path::new("docs/man/packetcraftr-files-scrub.1") && !bytes.is_empty()
+    }));
+    assert!(
+        !files
+            .iter()
+            .any(|(path, _)| path == Path::new("docs/man/packetcraftr-analyze-scrub.1")),
+        "hidden alias analyze scrub should not emit a duplicate man page"
+    );
+    let analyze_man = files
+        .iter()
+        .find(|(path, _)| path == Path::new("docs/man/packetcraftr-analyze.1"))
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes))
+        .expect("analyze man page exists");
+    assert!(
+        !analyze_man.contains("packetcraftr-analyze-scrub"),
+        "analyze man page should not list hidden alias scrub"
+    );
+}
+
+#[test]
 fn replacement_rejects_directories_and_symlinks() {
     let temporary = tempfile::tempdir().unwrap();
     let destination = temporary.path().join("destination");

@@ -27,7 +27,7 @@ use crate::terminal::emit_stdout_document;
 pub(crate) const AFTER_LONG_HELP: &str = r"Write a share-oriented PCAPNG copy with consistently pseudonymized outer Ethernet and IP addresses. IPv4 pseudonyms are sequential private addresses starting at 10.0.0.1, IPv6 pseudonyms are in 2001:db8::/32, and MAC pseudonyms are locally administered. Unspecified, loopback, multicast, and broadcast addresses are preserved. Other Linux cooked hardware addresses and address padding are cleared. PCAPNG interface option metadata is dropped. Scrub refuses 802.3 LLC framing and outer IP headers with unsupported embedded addresses. Protocol payloads, including IP addresses inside PPPoE and MPLS, are retained unless --truncate caps captured bytes per frame, so review payload disclosures separately before sharing. Existing destinations are refused.
 
 Example:
-  packetcraftr analyze scrub capture.pcapng --write scrubbed.pcapng --truncate 128";
+  packetcraftr files scrub capture.pcapng --write scrubbed.pcapng --truncate 128";
 
 #[derive(Debug, Args)]
 pub(crate) struct Scrub {

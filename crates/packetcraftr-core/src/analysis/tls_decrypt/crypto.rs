@@ -23,6 +23,7 @@ pub(crate) const HANDSHAKE_KEY_UPDATE: u8 = 24;
 const AEAD_TAG_LEN: usize = 16;
 const TLS12_EXPLICIT_NONCE_LEN: usize = 8;
 pub(crate) const MAX_ECH_TRIAL_RECORDS_PER_SIDE: usize = 8;
+const MAX_ECH_TRIAL_ATTEMPTS: usize = 512;
 
 /// Resolves the RFC 9850 §2.1 ECH inner `client_random` from `keylog` by trial
 /// decrypting buffered TLS 1.3 encrypted records against candidate secrets.
@@ -48,15 +49,23 @@ pub(crate) fn resolve_tls13_ech_random(
         return None;
     }
 
-    let try_label = |label: Label, records: &[&Record]| -> Option<[u8; 32]> {
-        if records.is_empty() {
+    let mut attempts = 0usize;
+    let mut try_label = |label: Label, records: &[&Record]| -> Option<[u8; 32]> {
+        if records.is_empty() || attempts >= MAX_ECH_TRIAL_ATTEMPTS {
             return None;
         }
         for (random, secret) in keylog.entries_for_label(label) {
+            if attempts >= MAX_ECH_TRIAL_ATTEMPTS {
+                return None;
+            }
             let Ok(mut cipher) = Tls13Cipher::new(suite, secret) else {
                 continue;
             };
             for record in records {
+                if attempts >= MAX_ECH_TRIAL_ATTEMPTS {
+                    return None;
+                }
+                attempts += 1;
                 if cipher.decrypt_record(record).is_ok() {
                     return Some(*random);
                 }

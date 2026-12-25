@@ -140,7 +140,7 @@ impl fmt::Display for Command {
 pub(crate) const OUTPUT_FORMATS_HELP: &str = r"Output formats:
   text    Human-readable summaries and diagnostics.
   json    One aggregate JSON document.
-  csv     Flat statistics tables with a header (excluding overview/fragments).
+  csv     RFC 4180 CSV with a header for statistics tables (excluding overview/fragments) and --field projections.
   ndjson  One JSON record per streamed event.
   hex     Exact frame bytes as hexadecimal text.
   raw     Exact frame bytes without text framing.

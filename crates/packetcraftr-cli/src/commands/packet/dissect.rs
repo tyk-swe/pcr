@@ -82,7 +82,7 @@ pub(super) fn run(
     let stream = &invocation.output;
     arguments.tree.validate_format(format)?;
     let registry = arguments.decode.registry()?;
-    if arguments.fields.is_empty() && matches!(format, Format::Ndjson) {
+    if arguments.fields.is_empty() && matches!(format, Format::Ndjson | Format::Csv) {
         return Err(crate::field_projection::missing_fields_error());
     }
     let projector = crate::field_projection::Projector::prepare(
@@ -166,7 +166,7 @@ pub(super) fn run(
             crate::output::contract::Command::Dissect,
             crate::output::envelope::Published::<output::AggregateResult>::from((kept, decoded)),
         ),
-        Format::Ndjson => Err(CliError::new(
+        Format::Ndjson | Format::Csv => Err(CliError::new(
             Kind::Internal,
             "--field output returned before dissection rendering",
         )),

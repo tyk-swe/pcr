@@ -12,7 +12,7 @@ macro_rules! command_catalog {
             Build(packet::build::arguments::Args) = "build" [Text, Json, Ndjson, Hex, Raw, Pcap, PcapNg] => ("packet", "build"),
             /// Decode a frame with bounded, registry-driven dissection.
             #[command(after_long_help = packet::dissect::arguments::AFTER_LONG_HELP)]
-            Dissect(packet::dissect::arguments::Args) = "dissect" [Text, Json, Ndjson, Hex, Raw] => ("packet", "dissect"),
+            Dissect(packet::dissect::arguments::Args) = "dissect" [Text, Json, Csv, Ndjson, Hex, Raw] => ("packet", "dissect"),
             /// Explicitly split a complete IPv4/IPv6 recipe into bounded fragments.
             #[command(after_long_help = packet::fragment::arguments::AFTER_LONG_HELP)]
             Fragment(packet::fragment::arguments::Args) = "fragment" [Text, Json, Ndjson, Hex, Pcap, PcapNg] => ("packet", "fragment"),
@@ -21,7 +21,7 @@ macro_rules! command_catalog {
             Fuzz(packet::fuzz::arguments::Args) = "fuzz" [Text, Json, Ndjson] => ("packet", "fuzz"),
             /// Stream frames from a classic PCAP or PCAPNG file.
             #[command(after_long_help = files::read::arguments::AFTER_LONG_HELP)]
-            Read(files::read::arguments::Args) = "read" [Text, Json, Ndjson, Hex, Pcap, PcapNg] => ("files", "read"),
+            Read(files::read::arguments::Args) = "read" [Text, Json, Csv, Ndjson, Hex, Pcap, PcapNg] => ("files", "read"),
             /// Merge time-ordered captures into scoped PCAPNG.
             #[command(after_long_help = files::merge::arguments::AFTER_LONG_HELP)]
             Merge(files::merge::arguments::Args) = "merge" [Text, Json, Ndjson] => ("files", "merge"),
@@ -68,7 +68,7 @@ macro_rules! command_catalog {
             Plan(network::plan::Args) = "plan" [Text, Json] => ("network", "plan"),
             /// Stream live captured frames.
             #[command(after_long_help = network::capture::arguments::AFTER_LONG_HELP)]
-            Capture(network::capture::arguments::Args) = "capture" [Text, Json, Ndjson, Hex, Pcap, PcapNg] => ("network", "capture"),
+            Capture(network::capture::arguments::Args) = "capture" [Text, Json, Csv, Ndjson, Hex, Pcap, PcapNg] => ("network", "capture"),
             /// Transmit a packet under traffic policy.
             #[command(after_long_help = network::send::arguments::AFTER_LONG_HELP)]
             Send(network::send::arguments::Args) = "send" [Text, Json, Hex, Raw, Pcap, PcapNg] => ("network", "send"),

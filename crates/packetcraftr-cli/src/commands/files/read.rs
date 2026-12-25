@@ -85,7 +85,7 @@ pub(super) fn run(
     if !arguments.fields.is_empty() {
         return projection::run(invocation, arguments);
     }
-    if matches!(format, Format::Json) {
+    if matches!(format, Format::Json | Format::Csv) {
         return Err(crate::field_projection::missing_fields_error());
     }
     let Args {

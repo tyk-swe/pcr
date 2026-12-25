@@ -12,17 +12,19 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Reads raw bytes from stdin when none 
 Hex input accepts an optional 0x prefix and whitespace, colon, or dash separators.
 Inline, file, and stdin hex share the packet-size budget and a bounded text size.
 
-NDJSON requires at least one --field and streams field rows. JSON can return
+NDJSON requires at least one --field and streams field rows. CSV requires at
+least one --field and writes RFC 4180 rows with a header. JSON can return
 a full dissection without --field or a field projection with --field.
 On a filter miss without --field, JSON returns `matched: false, dissection: null`.
 Text, hex, and raw output leave stdout empty and report the miss on stderr.
 On a filter miss with --field, JSON returns `rows_written: 0` and `rows: []`,
-and NDJSON emits only a `complete` record.
+CSV emits only the header row, and NDJSON emits only a `complete` record.
 
 Examples:
   packetcraftr packet dissect --link-type 228 --hex '4500001c0000000040018eaac0000201c63364020800f7ff00000000'
   packetcraftr --output json packet dissect --file frame.bin --link-type 1
   packetcraftr --output ndjson packet dissect --file frame.bin --link-type 1 --field frame.number
+  packetcraftr --output csv packet dissect --file frame.bin --link-type 1 --field frame.number --field ip.src
   packetcraftr packet dissect --file frame.bin --filter 'icmpv4 && ip.dst == 198.51.100.2'
   packetcraftr --output hex packet build --packet 'ipv4()/icmpv4(identifier=1)' | packetcraftr packet dissect --link-type ipv4 --hex -
   packetcraftr packet dissect --hex-file frame.txt --link-type ipv4 --tree

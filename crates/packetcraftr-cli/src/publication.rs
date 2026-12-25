@@ -3,6 +3,7 @@
 
 mod bounded;
 mod bytes;
+pub(crate) mod csv;
 mod json;
 mod ndjson;
 

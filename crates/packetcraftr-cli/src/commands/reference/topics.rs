@@ -139,13 +139,15 @@ fn formats() -> String {
          (raw, pcap, pcapng) refuse an interactive terminal unless --force-binary-stdout is \
          given. --resource-diagnostics requires json or ndjson, and --output-timeout-ms \
          requires ndjson.\n\n\
-         files read: JSON requires at least one --field. NDJSON streams frame records\n\
-         without --field and field rows with --field.\n\
-         packet dissect: NDJSON requires at least one --field. JSON returns a full\n\
-         dissection without --field and a field projection with --field.\n\
+         files read: JSON requires at least one --field. CSV requires at least one\n\
+         --field. NDJSON streams frame records without --field and field rows with\n\
+         --field.\n\
+         packet dissect: NDJSON requires at least one --field. CSV requires at least\n\
+         one --field. JSON returns a full dissection without --field and a field\n\
+         projection with --field.\n\
          packet build: JSON and raw require a single packet.\n\
-         network capture: JSON requires --write, and --dissect or --field requires text\n\
-         or ndjson.\n\n\
+         network capture: JSON requires --write, --dissect requires text or ndjson,\n\
+         and --field requires text, csv, or ndjson (CSV requires at least one --field).\n\n\
          Formats by command:\n",
     );
     for command in commands {

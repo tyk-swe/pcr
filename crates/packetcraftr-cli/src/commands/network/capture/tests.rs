@@ -174,3 +174,152 @@ fn capture_keeps_primary_failure_when_finalization_fails() {
     );
     assert!(error.capture.is_some());
 }
+
+struct EmptyProvider;
+
+struct EmptySession(net::capture::Metadata);
+
+impl net::capture::Provider for EmptyProvider {
+    type Capture = EmptySession;
+
+    fn arm_capture(
+        &self,
+        request: &net::capture::Request,
+        _: &Deadline,
+    ) -> Result<Self::Capture, net::Error> {
+        Ok(EmptySession(net::capture::Metadata {
+            interface: request.interface.clone(),
+            link_type: LinkType::ETHERNET,
+            snap_length: request.settings.limits.snap_length,
+            native: Default::default(),
+        }))
+    }
+}
+
+impl net::capture::Session for EmptySession {
+    fn metadata(&self) -> &net::capture::Metadata {
+        &self.0
+    }
+
+    fn wait_ready(&mut self, _: &Deadline) -> Result<(), net::Error> {
+        Ok(())
+    }
+
+    fn next_captured_frame(
+        &mut self,
+        _: &Deadline,
+    ) -> Result<Option<net::capture::Captured>, net::Error> {
+        Ok(None)
+    }
+
+    fn stats(&self) -> net::capture::Stats {
+        net::capture::Stats::default()
+    }
+
+    fn shutdown(&mut self) -> Result<(), net::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn validate_output_enforces_csv_field_write_and_dissect_rules() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["capture", "--interface", "1"];
+        argv.extend_from_slice(extra);
+        Harness::try_parse_from(argv).unwrap().args
+    };
+
+    let missing_fields = validate_output(&parse(&[]), Format::Csv).unwrap_err();
+    assert_eq!(missing_fields.classification.kind, Kind::Usage);
+    assert_eq!(
+        missing_fields.message,
+        crate::field_projection::missing_fields_error().message
+    );
+
+    let write_without_fields =
+        validate_output(&parse(&["--write", "out.pcapng"]), Format::Csv).unwrap_err();
+    assert_eq!(write_without_fields.classification.kind, Kind::Usage);
+    assert_eq!(
+        write_without_fields.message,
+        crate::field_projection::missing_fields_error().message
+    );
+
+    let dissect_csv = validate_output(&parse(&["--dissect"]), Format::Csv).unwrap_err();
+    assert_eq!(dissect_csv.classification.kind, Kind::Usage);
+    assert_eq!(
+        dissect_csv.classification.code,
+        crate::code::CliCaptureDecodeFormat
+    );
+
+    assert!(validate_output(&parse(&["--field", "frame.number"]), Format::Csv).is_ok());
+    assert!(
+        validate_output(
+            &parse(&["--field", "frame.number", "--write", "out.pcapng"]),
+            Format::Csv,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn capture_csv_zero_match_emits_only_header_to_stdout() {
+    let registry = packetcraftr_core::protocol::builtin::registry();
+    let projector = crate::field_projection::Projector::prepare(
+        &["frame.number".to_owned(), "ip.src".to_owned()],
+        1024,
+        &registry,
+        Command::Capture,
+        Format::Csv,
+    )
+    .unwrap();
+    let invocation = Invocation::new(
+        Format::Csv,
+        StreamEncoder::new(Command::Capture, io::sink()),
+        None,
+        Cancellation::default(),
+        None,
+    )
+    .with_stdout_batch();
+    let client = Client::new(
+        registry,
+        Policy::default(),
+        ProviderSet::capture(net::interface::SystemProvider, EmptyProvider),
+    );
+    let request = workflow::Request::new(
+        net::capture::GroupRequest::new(
+            vec![net::interface::Id {
+                index: 1,
+                name: "empty".to_owned(),
+            }],
+            net::capture::Limits::default(),
+        ),
+        Duration::ZERO,
+    );
+    drive(
+        &invocation,
+        &client,
+        request,
+        Output {
+            binary: io::sink(),
+            format: Format::Csv,
+            compression: Compression::None,
+            selector: None,
+            decoding: None,
+            projector,
+            files: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        invocation.stdout_batch().unwrap().as_slice(),
+        b"frame.number,ip.src\r\n"
+    );
+}

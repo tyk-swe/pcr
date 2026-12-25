@@ -203,10 +203,13 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
 
 fn validate_output(args: &Args, format: Format) -> Result<Compression, CliError> {
     let compression = if args.write.is_some() {
-        if !matches!(format, Format::Text | Format::Json | Format::Ndjson) {
+        if !matches!(
+            format,
+            Format::Text | Format::Json | Format::Csv | Format::Ndjson
+        ) {
             return Err(CliError::new(
                 Kind::Usage,
-                "--write requires text, JSON, or NDJSON reporting",
+                "--write requires text, JSON, CSV, or NDJSON reporting",
             ));
         }
         args.compression.for_file()
@@ -242,15 +245,28 @@ fn validate_output(args: &Args, format: Format) -> Result<Compression, CliError>
         ));
     }
     args.tree.validate_format(format)?;
-    if (args.dissect || !args.fields.is_empty()) && !matches!(format, Format::Text | Format::Ndjson)
-    {
+    if args.dissect && !matches!(format, Format::Text | Format::Ndjson) {
         return Err(CliError::from_classification(
             packetcraftr_core::error::Classification::new(
                 crate::code::CliCaptureDecodeFormat,
                 Kind::Usage,
                 Some("use --output text or --output ndjson for decoded frame output"),
             ),
-            "--dissect and --field require text or NDJSON output",
+            "--dissect requires text or NDJSON output",
+            Vec::new(),
+        ));
+    }
+    if format == Format::Csv && args.fields.is_empty() {
+        return Err(crate::field_projection::missing_fields_error());
+    }
+    if !args.fields.is_empty() && !matches!(format, Format::Text | Format::Csv | Format::Ndjson) {
+        return Err(CliError::from_classification(
+            packetcraftr_core::error::Classification::new(
+                crate::code::CliCaptureDecodeFormat,
+                Kind::Usage,
+                Some("use --output text, --output csv, or --output ndjson for field projection"),
+            ),
+            "--field requires text, CSV, or NDJSON output",
             Vec::new(),
         ));
     }
@@ -367,8 +383,8 @@ fn drive<P: packetcraftr::CaptureProviders, W: io::Write + Send + 'static>(
     if let Some(error) = error {
         return Err(error.with_capture(snapshot));
     }
-    // A projection that never matched a frame still owes its text header.
-    if format == Format::Text
+    // A projection that never matched a frame still owes its header.
+    if matches!(format, Format::Text | Format::Csv)
         && let Some(projector) = projector
     {
         projector

@@ -3,22 +3,22 @@
 
 use std::time::Instant;
 
-use packetcraftr_core::budget::Deadline;
 use packetcraftr_core::error::BoundaryError;
 
 use crate::clock::Clock;
+use crate::neighbor::BatchOptions;
+use crate::probe::enforce_deadline;
+use crate::providers::PacketProviders;
+use crate::scan::Error;
+use crate::scan::discovery::{self, Composer};
+use crate::scan::executor::{NeighborTarget, NextHopBatchOutcome};
 use crate::target::SelectedAddress;
 
 use super::Prober;
 use super::Scheduler;
 use super::pipelined::add_stats;
-use crate::probe::enforce_deadline;
-use crate::providers::PacketProviders;
-use crate::scan::Error;
-use crate::scan::discovery::{self, Composer};
-use crate::scan::executor::ClientExecutor;
 
-/// Marks `host` started and returns `None` when it has already expired.
+/// Marks `host` started and returns `Err(())` when it has already expired.
 fn start_host(
     scheduler: &mut Scheduler,
     target: &SelectedAddress,
@@ -32,21 +32,14 @@ fn start_host(
     Ok(host)
 }
 
-fn host_deadline(
-    scheduler: &Scheduler,
-    host: Option<usize>,
-    deadline: &Deadline,
-    now: Instant,
-) -> Result<Option<Deadline>, Error> {
-    scheduler
-        .host_remaining(host, now)
-        .map(|remaining| deadline.for_wait(remaining).map_err(Error::from))
-        .transpose()
+fn host_deadline_at(scheduler: &Scheduler, host: Option<usize>, now: Instant) -> Option<Instant> {
+    let remaining = scheduler.host_remaining(host, now)?;
+    now.checked_add(remaining)
 }
 
-/// Resolves each target's link address in selection order. Each request is
-/// paced like a probe, and a silent neighbor is asked again until the
-/// request's attempts are spent.
+/// Resolves each target's link address in batched per-interface waves over one
+/// shared capture session per interface, then records outcomes in original
+/// target selection order.
 ///
 /// Returns the targets a frame can still be sent to: a target whose own
 /// resolution stayed silent accepts nothing, so later stages skip it.
@@ -59,75 +52,66 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
 ) -> Result<Vec<bool>, Error> {
     let request = prober.request;
     let mut sendable = vec![true; targets.len()];
+    let mut hosts: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut active_targets = Vec::with_capacity(targets.len());
+
     for (index, target) in targets.iter().enumerate() {
-        let Ok(host) = start_host(scheduler, target, prober.clock.now()) else {
+        let now = prober.clock.now();
+        let Ok(host) = start_host(scheduler, target, now) else {
             sendable[index] = false;
             continue;
         };
-        let mut attempts = 0;
-        let mut last: Option<discovery::Neighbor> = None;
-        let neighbor = loop {
-            if scheduler.host_expired(host, prober.clock.now()) {
-                break last;
+        hosts[index] = host;
+        active_targets.push(NeighborTarget {
+            index,
+            target,
+            host_deadline: host_deadline_at(scheduler, host, now),
+        });
+    }
+
+    if active_targets.is_empty() {
+        return Ok(sendable);
+    }
+
+    let prepared = prober
+        .executor
+        .prepare_neighbor_discovery(&active_targets, prober.deadline)
+        .map_err(|(address, source)| Error::Neighbor { address, source })?;
+
+    let mut outcomes: Vec<Option<discovery::Neighbor>> = vec![None; targets.len()];
+    for (index, neighbor) in prepared.immediate {
+        outcomes[index] = Some(neighbor);
+    }
+
+    let options = BatchOptions {
+        max_attempts: request.attempts,
+        max_in_flight: request.max_in_flight.max(1),
+        probes_per_second: request.probes_per_second,
+    };
+
+    for batch in prepared.batches {
+        prober.settle(stats)?;
+        enforce_deadline::<Error>(prober.deadline)?;
+        let executed = prober
+            .executor
+            .execute_neighbor_discovery_batch(batch, request.timeout, options, prober.deadline)
+            .map_err(|(address, source)| Error::Neighbor { address, source })?;
+        enforce_deadline::<Error>(prober.deadline)?;
+        add_stats(stats, &executed.stats, 0)?;
+        if executed.stats.packets_attempted > 0 {
+            prober.owed.owe(1, executed.last_sent_at);
+        }
+        let now = prober.clock.now();
+        for item in executed.outcomes {
+            if item.host_expired {
+                let _ = scheduler.host_expired(hosts[item.index], now);
             }
-            // A pause owed by an earlier request is waited out only before
-            // another; a target answered without one leaves it owed.
-            if requests_neighbor(prober.executor, target, true, prober.deadline)? {
-                prober.settle(stats)?;
-            }
-            enforce_deadline::<Error>(prober.deadline)?;
-            if scheduler.host_expired(host, prober.clock.now()) {
-                break last;
-            }
-            let timeout = scheduler
-                .host_remaining(host, prober.clock.now())
-                .map_or(request.timeout, |remaining| request.timeout.min(remaining));
-            let began = prober.clock.now();
-            let resolved = prober
-                .executor
-                .resolve_neighbor(target, timeout, prober.deadline);
-            let (neighbor, exchange) = match resolved {
-                Ok(resolved) => resolved,
-                Err(source) => {
-                    if scheduler.host_expired(host, prober.clock.now()) {
-                        break last;
-                    }
-                    return Err(Error::Neighbor {
-                        address: target.address,
-                        source,
-                    });
-                }
-            };
-            // A resolver stopped by the deadline reports silence; the deadline
-            // decides instead.
-            enforce_deadline::<Error>(prober.deadline)?;
-            if neighbor.attempts > 1 {
-                return Err(Error::InvalidEvidence {
-                    sequence: 0,
-                    message: format!(
-                        "neighbor discovery of {} sent {} requests in one attempt",
-                        target.address, neighbor.attempts
-                    ),
-                });
-            }
-            add_stats(stats, &exchange, 0)?;
-            let sent = neighbor.attempts > 0;
-            prober.owed.owe(usize::from(sent), Some(began));
-            attempts += neighbor.attempts;
-            let silent = matches!(neighbor.outcome, discovery::NeighborOutcome::Silent);
-            if silent && scheduler.host_expired(host, prober.clock.now()) {
-                break last;
-            }
-            let neighbor = discovery::Neighbor {
-                attempts,
-                ..neighbor
-            };
-            if !silent || !sent || attempts >= request.attempts {
-                break Some(neighbor);
-            }
-            last = Some(neighbor);
-        };
-        match neighbor {
+            outcomes[item.index] = item.neighbor;
+        }
+    }
+
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
             Some(neighbor) => {
                 sendable[index] = !matches!(neighbor.outcome, discovery::NeighborOutcome::Silent);
                 composer.neighbor(index, neighbor);
@@ -135,22 +119,8 @@ pub(super) fn discover_neighbors<P: PacketProviders, K: Clock>(
             None => sendable[index] = false,
         }
     }
-    Ok(sendable)
-}
 
-/// Whether resolving `target`'s neighbor would send a request.
-pub(super) fn requests_neighbor<P: PacketProviders, K: Clock>(
-    executor: &mut ClientExecutor<'_, P, K>,
-    target: &SelectedAddress,
-    explicit: bool,
-    deadline: &Deadline,
-) -> Result<bool, Error> {
-    executor
-        .requests_neighbor(target, explicit, deadline)
-        .map_err(|source| Error::Neighbor {
-            address: target.address,
-            source,
-        })
+    Ok(sendable)
 }
 
 pub(super) enum ReachOutcome {
@@ -159,65 +129,87 @@ pub(super) enum ReachOutcome {
     HostExpired,
 }
 
-/// Resolves `target`'s next hop before its stage arms any capture, so no
-/// resolution's capture overlaps a probe's and each request joins `stats`.
-/// Returns why the target is unreachable when its next hop stayed silent.
-pub(super) fn reach_next_hop<P: PacketProviders, K: Clock>(
+/// Resolves the next hops of `targets` in batched per-interface waves,
+/// deduplicating shared gateways by neighbor cache key, before the stage arms
+/// any probe capture. Returns one outcome per target in input order.
+pub(super) fn reach_next_hops<P: PacketProviders, K: Clock>(
     prober: &mut Prober<'_, '_, P, K>,
-    target: &SelectedAddress,
+    targets: &[SelectedAddress],
     stats: &mut crate::Stats,
     sequence: u64,
     scheduler: &mut Scheduler,
-) -> Result<ReachOutcome, Error> {
-    let Ok(host) = start_host(scheduler, target, prober.clock.now()) else {
-        return Ok(ReachOutcome::HostExpired);
-    };
-    let scoped = host_deadline(scheduler, host, prober.deadline, prober.clock.now())?;
-    let needs_request = requests_neighbor(
-        prober.executor,
-        target,
-        false,
-        scoped.as_ref().unwrap_or(prober.deadline),
-    )?;
-    if needs_request {
-        prober.settle(stats)?;
+) -> Result<Vec<ReachOutcome>, Error> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
     }
-    enforce_deadline::<Error>(prober.deadline)?;
-    if scheduler.host_expired(host, prober.clock.now()) {
-        return Ok(ReachOutcome::HostExpired);
+
+    let mut outcomes: Vec<Option<ReachOutcome>> = (0..targets.len()).map(|_| None).collect();
+    let mut hosts: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut active_targets = Vec::with_capacity(targets.len());
+
+    for (index, target) in targets.iter().enumerate() {
+        let now = prober.clock.now();
+        let Ok(host) = start_host(scheduler, target, now) else {
+            outcomes[index] = Some(ReachOutcome::HostExpired);
+            continue;
+        };
+        hosts[index] = host;
+        active_targets.push(NeighborTarget {
+            index,
+            target,
+            host_deadline: host_deadline_at(scheduler, host, now),
+        });
     }
-    let began = prober.clock.now();
-    let scoped = host_deadline(scheduler, host, prober.deadline, began)?;
-    let resolved = prober
-        .executor
-        .resolve_next_hop(target, scoped.as_ref().unwrap_or(prober.deadline));
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(source) => {
-            if scheduler.host_expired(host, prober.clock.now()) {
-                return Ok(ReachOutcome::HostExpired);
-            }
-            return Err(Error::Neighbor {
-                address: target.address,
-                source,
+
+    if !active_targets.is_empty() {
+        let prepared = prober
+            .executor
+            .prepare_next_hops(&active_targets, prober.deadline)
+            .map_err(|(address, source)| Error::Neighbor { address, source })?;
+
+        let now = prober.clock.now();
+        for (index, outcome) in prepared.immediate {
+            outcomes[index] = Some(match outcome {
+                NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
+                NextHopBatchOutcome::Silent(source) => ReachOutcome::Silent(source),
+                NextHopBatchOutcome::HostExpired => {
+                    let _ = scheduler.host_expired(hosts[index], now);
+                    ReachOutcome::HostExpired
+                }
             });
         }
-    };
-    // A resolver stopped by the deadline reports silence; the deadline
-    // decides instead.
-    enforce_deadline::<Error>(prober.deadline)?;
-    add_stats(stats, &resolved.stats, sequence)?;
-    // A request spends the rate like a probe, so it is spaced from the next
-    // request or the stage's first probe.
-    let requests = usize::try_from(resolved.stats.packets_attempted).unwrap_or(usize::MAX);
-    prober.owed.owe(requests, Some(began));
-    Ok(match resolved.silence {
-        Some(source) => {
-            if scheduler.host_expired(host, prober.clock.now()) {
-                return Ok(ReachOutcome::HostExpired);
+
+        let max_in_flight = prober.request.max_in_flight.max(1);
+        let probes_per_second = prober.request.probes_per_second;
+
+        for batch in prepared.batches {
+            prober.settle(stats)?;
+            enforce_deadline::<Error>(prober.deadline)?;
+            let executed = prober
+                .executor
+                .execute_next_hop_batch(batch, max_in_flight, probes_per_second, prober.deadline)
+                .map_err(|(address, source)| Error::Neighbor { address, source })?;
+            enforce_deadline::<Error>(prober.deadline)?;
+            add_stats(stats, &executed.stats, sequence)?;
+            if executed.stats.packets_attempted > 0 {
+                prober.owed.owe(1, executed.last_sent_at);
             }
-            ReachOutcome::Silent(source)
+            let now = prober.clock.now();
+            for (index, outcome) in executed.outcomes {
+                outcomes[index] = Some(match outcome {
+                    NextHopBatchOutcome::Resolved => ReachOutcome::Resolved,
+                    NextHopBatchOutcome::Silent(source) => ReachOutcome::Silent(source),
+                    NextHopBatchOutcome::HostExpired => {
+                        let _ = scheduler.host_expired(hosts[index], now);
+                        ReachOutcome::HostExpired
+                    }
+                });
+            }
         }
-        None => ReachOutcome::Resolved,
-    })
+    }
+
+    Ok(outcomes
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or(ReachOutcome::Resolved))
+        .collect())
 }

@@ -28,7 +28,7 @@ fn cache_now() -> Instant {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct NeighborCacheKey {
+pub(crate) struct NeighborCacheKey {
     interface: InterfaceId,
     interface_source: IpAddr,
     interface_mac: MacAddress,

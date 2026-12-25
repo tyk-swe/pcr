@@ -81,12 +81,3 @@ pub(crate) trait PipelineFeed {
     ) -> Result<PipelinePoll, BoundaryError>;
     fn event(&mut self, event: PipelineEvent) -> Result<(), BoundaryError>;
 }
-
-/// What resolving a target's next hop found.
-#[derive(Debug, Default)]
-pub(crate) struct NextHopResolution {
-    /// The requests it sent.
-    pub(crate) stats: Stats,
-    /// Why no frame can reach the target: its next hop stayed silent.
-    pub(crate) silence: Option<BoundaryError>,
-}

@@ -2,20 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod contract;
+mod neighbors;
 mod pipeline;
 mod registry;
 mod reply_history;
 
 pub(crate) use contract::{
-    NextHopResolution, PipelineBatch, PipelineEvent, PipelineFeed, PipelineOptions, PipelinePoll,
+    PipelineBatch, PipelineEvent, PipelineFeed, PipelineOptions, PipelinePoll,
 };
+pub(crate) use neighbors::{NeighborTarget, NextHopBatchOutcome};
 pub(super) use pipeline::AdaptiveAdmission;
 pub(super) use pipeline::limit;
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use packetcraftr_core::registry::Registry;
 
@@ -30,7 +31,7 @@ use packetcraftr_core::error::BoundaryError;
 
 use super::Probe;
 use super::Request;
-use super::discovery::{Link, Neighbor, NeighborOutcome, NextHop};
+use super::discovery::{Link, NeighborOutcome, NextHop};
 use super::evidence::classify_response;
 use super::plan::packet::sent_probe_matches;
 use crate::target::SelectedAddress;
@@ -52,9 +53,6 @@ pub(crate) struct ClientExecutor<'c, P, K> {
     send: crate::send::Options,
     collection: crate::exchange::Collection,
     neighbors: NeighborBounds,
-    /// The route [`Self::requests_neighbor`] last found, which the
-    /// resolution after it reuses instead of routing the target again.
-    routed: Option<(IpAddr, Option<interface::Id>, bool, Pending)>,
     /// The targets a neighbor request was already sent for, explicitly or
     /// before a stage. The plan budgets no second, so a later stage whose
     /// route needs another neighbor fails instead of sending it.
@@ -142,7 +140,6 @@ impl<'c, P: PacketProviders, K: Clock> ClientExecutor<'c, P, K> {
             },
             collection: request.collection.clone(),
             neighbors: NeighborBounds::of(request),
-            routed: None,
             requested: HashSet::new(),
         }
     }
@@ -209,12 +206,6 @@ impl<'c, P: PacketProviders, K: Clock> ClientExecutor<'c, P, K> {
         explicit: bool,
         deadline: &Deadline,
     ) -> Result<Pending, BoundaryError> {
-        let scope = target.interface().cloned();
-        if let Some((address, routed_scope, routed_explicit, pending)) = self.routed.take()
-            && (address, &routed_scope, routed_explicit) == (target.address, &scope, explicit)
-        {
-            return Ok(pending);
-        }
         let base = self.send.clone();
         let services = self.client;
         let client = self.configured()?;
@@ -275,65 +266,6 @@ impl<'c, P: PacketProviders, K: Clock> ClientExecutor<'c, P, K> {
         }
         Ok(Pending::Request(request, Box::new(plan.clone())))
     }
-
-    fn exchange_neighbor(
-        &mut self,
-        target: &SelectedAddress,
-        request: crate::neighbor::Request,
-        plan: &crate::route::Plan,
-        state: NeighborState,
-        deadline: &Deadline,
-    ) -> Result<NeighborExchange, BoundaryError> {
-        let services = self.client;
-        let client = self.configured()?;
-        crate::engine::preparation::authorize_neighbor_request(
-            &client.policy(&services.policy),
-            &request,
-            plan,
-        )
-        .map_err(BoundaryError::from_error)?;
-        let state = match state {
-            NeighborState::SingleAttempt(bounds) => client
-                .neighbors
-                .single_attempt(bounds)
-                .map_err(BoundaryError::from_error)?,
-            NeighborState::Shared => client.neighbors.clone(),
-        };
-        let providers = &services.providers;
-        let started = services.now();
-        let resolved = state
-            .over_with_clock(providers.transmit(), providers.capture(), &services.clock)
-            .resolve(&request, deadline);
-        let elapsed = services.now().saturating_duration_since(started);
-        let (attempts, stats, outcome) = match resolved {
-            Ok(resolution) => {
-                let stats = resolution.stats(elapsed);
-                (
-                    resolution.attempts,
-                    stats,
-                    ExchangeOutcome::Resolved(resolution),
-                )
-            }
-            Err(error) => {
-                let crate::neighbor::Error::NotFound { attempts, .. } = &error else {
-                    return Err(BoundaryError::from_error(error));
-                };
-                let attempts = *attempts;
-                let stats = error.exchange_stats(elapsed).unwrap_or_default();
-                (attempts, stats, ExchangeOutcome::Silent(error))
-            }
-        };
-        self.operation.spend.record_neighbors(&stats);
-        if attempts > 0 {
-            self.requested.insert(target.key());
-        }
-        Ok(NeighborExchange {
-            request,
-            attempts,
-            stats,
-            outcome,
-        })
-    }
 }
 
 /// Where a target's neighbor resolution stands once its route is known.
@@ -343,23 +275,6 @@ enum Pending {
     Unsent(NeighborOutcome, interface::Id),
     /// This request would be sent over this plan, unless already answered.
     Request(crate::neighbor::Request, Box<crate::route::Plan>),
-}
-
-enum NeighborState {
-    SingleAttempt(Bounds),
-    Shared,
-}
-
-struct NeighborExchange {
-    request: crate::neighbor::Request,
-    attempts: u32,
-    stats: Stats,
-    outcome: ExchangeOutcome,
-}
-
-enum ExchangeOutcome {
-    Resolved(crate::neighbor::Resolution),
-    Silent(crate::neighbor::Error),
 }
 
 /// A probe that routes like any of `target`'s, for finding its neighbor.
@@ -458,134 +373,6 @@ impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
         summary: &mut AdaptiveAdmission,
     ) -> Result<(), BoundaryError> {
         pipeline::admit_adaptive(&self.exchange()?, batches, options, summary)
-    }
-
-    pub(crate) fn resolve_neighbor(
-        &mut self,
-        target: &SelectedAddress,
-        timeout: Duration,
-        deadline: &Deadline,
-    ) -> Result<(Neighbor, Stats), BoundaryError> {
-        let (request, plan) = match self.pending(target, true, deadline)? {
-            Pending::Request(request, plan) => (request, plan),
-            Pending::Unsent(outcome, interface) => {
-                let neighbor = Neighbor {
-                    outcome,
-                    interface,
-                    attempts: 0,
-                    observed_at: Some(self.client.wall_now()),
-                };
-                return Ok((neighbor, Stats::default()));
-            }
-        };
-        let bounds = Bounds {
-            attempt_timeout: timeout,
-            ..self.neighbors.bounds
-        };
-        let exchange = self.exchange_neighbor(
-            target,
-            request,
-            &plan,
-            NeighborState::SingleAttempt(bounds),
-            deadline,
-        )?;
-        let (link, observed_at) = match &exchange.outcome {
-            ExchangeOutcome::Resolved(resolution) => {
-                // A fresh reply was observed when it was captured, which a
-                // capture without wall-clock time leaves unknown. The
-                // resolver retains the matching reply last whenever it
-                // retains it at all.
-                let observed_at = if resolution.cache_hit {
-                    Some(self.client.wall_now())
-                } else {
-                    resolution.captured.last().and_then(|frame| frame.timestamp)
-                };
-                (
-                    Some(Link {
-                        address: resolution.mac_address,
-                        cached: resolution.cache_hit,
-                    }),
-                    observed_at,
-                )
-            }
-            ExchangeOutcome::Silent(_) => (None, Some(self.client.wall_now())),
-        };
-        let neighbor = Neighbor {
-            outcome: link.map_or(NeighborOutcome::Silent, NeighborOutcome::Resolved),
-            interface: exchange.request.interface.clone(),
-            attempts: exchange.attempts,
-            observed_at,
-        };
-        Ok((neighbor, exchange.stats))
-    }
-
-    pub(crate) fn resolve_next_hop(
-        &mut self,
-        target: &SelectedAddress,
-        deadline: &Deadline,
-    ) -> Result<NextHopResolution, BoundaryError> {
-        if self.send.plan.link_mode == Mode::Layer3 {
-            return Ok(NextHopResolution::default());
-        }
-        let Pending::Request(request, plan) = self.pending(target, false, deadline)? else {
-            return Ok(NextHopResolution::default());
-        };
-        if self
-            .configured()?
-            .neighbors
-            .cached(&request)
-            .map_err(BoundaryError::from_error)?
-            .is_some()
-        {
-            return Ok(NextHopResolution::default());
-        }
-        if self.requested.contains(&target.key()) {
-            return Err(BoundaryError::from_error(
-                crate::Error::UnresolvedNeighbor {
-                    target: request.target,
-                    interface: request.interface.name.clone(),
-                },
-            ));
-        }
-        let exchange =
-            self.exchange_neighbor(target, request, &plan, NeighborState::Shared, deadline)?;
-        let silence = match exchange.outcome {
-            ExchangeOutcome::Resolved(_) => None,
-            ExchangeOutcome::Silent(error) => Some(BoundaryError::from_error(error)),
-        };
-        Ok(NextHopResolution {
-            stats: exchange.stats,
-            silence,
-        })
-    }
-
-    pub(crate) fn requests_neighbor(
-        &mut self,
-        target: &SelectedAddress,
-        explicit: bool,
-        deadline: &Deadline,
-    ) -> Result<bool, BoundaryError> {
-        if !explicit && self.send.plan.link_mode == Mode::Layer3 {
-            return Ok(false);
-        }
-        let pending = self.pending(target, explicit, deadline)?;
-        self.routed = Some((
-            target.address,
-            target.interface().cloned(),
-            explicit,
-            pending.clone(),
-        ));
-        let Pending::Request(request, _) = pending else {
-            return Ok(false);
-        };
-        // An answer the operation already holds is reported without a request.
-        let _services = self.client;
-        let client = self.configured()?;
-        Ok(client
-            .neighbors
-            .cached(&request)
-            .map_err(BoundaryError::from_error)?
-            .is_none())
     }
 
     pub(crate) fn resolves_neighbors(&mut self, resolves: bool) {

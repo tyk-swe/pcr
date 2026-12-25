@@ -1085,3 +1085,541 @@ fn active_resolver_honors_injected_virtual_clock_for_attempt_expiry() {
     assert_eq!(transmitter.0.load(Ordering::SeqCst), 1);
     assert!(millis.load(Ordering::SeqCst) >= 60);
 }
+
+#[derive(Clone)]
+struct VirtualClock {
+    base: Instant,
+    nanos: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl VirtualClock {
+    fn new() -> Self {
+        Self {
+            base: SystemClock.now(),
+            nanos: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn advance(&self, duration: Duration) {
+        self.nanos
+            .fetch_add(duration.as_nanos() as u64, Ordering::SeqCst);
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::from_nanos(self.nanos.load(Ordering::SeqCst))
+    }
+}
+
+impl Clock for VirtualClock {
+    type Error = std::convert::Infallible;
+
+    fn now(&self) -> Instant {
+        self.base + Duration::from_nanos(self.nanos.load(Ordering::SeqCst))
+    }
+
+    fn wall_now(&self) -> std::time::SystemTime {
+        SystemClock.wall_now()
+    }
+
+    fn sleep(&self, delay: Duration, _: &Deadline) -> Result<(), Self::Error> {
+        self.advance(delay);
+        Ok(())
+    }
+}
+
+fn arp_reply_frame_at(
+    request: &Request,
+    responder: MacAddress,
+    timestamp: Option<std::time::SystemTime>,
+) -> Frame {
+    let mut frame = arp_reply_frame(request, responder);
+    frame.timestamp = timestamp;
+    frame
+}
+
+#[test]
+fn batched_silent_hosts_use_one_capture_and_bounded_wave_time() {
+    struct CountingTx {
+        clock: VirtualClock,
+        send_times: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl transmit::Provider for CountingTx {
+        fn send(
+            &self,
+            outbound: transmit::Outbound<'_>,
+        ) -> Result<transmit::Report, packetcraftr_netio::Error> {
+            self.send_times.lock().unwrap().push(self.clock.elapsed());
+            let bytes = match outbound {
+                transmit::Outbound::Layer2(frame) => frame.bytes().clone(),
+                _ => unreachable!(),
+            };
+            Ok(transmit::Report::committed(bytes.len(), bytes))
+        }
+    }
+
+    struct WaitAdvancingSession {
+        metadata: capture::Metadata,
+        clock: VirtualClock,
+    }
+
+    impl capture::Session for WaitAdvancingSession {
+        fn metadata(&self) -> &capture::Metadata {
+            &self.metadata
+        }
+        fn wait_ready(&mut self, _: &Deadline) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn next_captured_frame(
+            &mut self,
+            deadline: &Deadline,
+        ) -> Result<Option<capture::Captured>, packetcraftr_netio::Error> {
+            let wait = deadline.limit();
+            if !wait.is_zero() {
+                self.clock.advance(wait);
+            }
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> capture::Stats {
+            capture::Stats::default()
+        }
+    }
+
+    struct CountingCapture {
+        clock: VirtualClock,
+        armed: AtomicUsize,
+    }
+
+    impl capture::Provider for CountingCapture {
+        type Capture = WaitAdvancingSession;
+        fn arm_capture(
+            &self,
+            request: &capture::Request,
+            _: &Deadline,
+        ) -> Result<Self::Capture, packetcraftr_netio::Error> {
+            assert_eq!(
+                request.settings.limits.overflow_policy,
+                capture::OverflowPolicy::Fail
+            );
+            self.armed.fetch_add(1, Ordering::SeqCst);
+            Ok(WaitAdvancingSession {
+                metadata: capture::Metadata {
+                    interface: request.interface.clone(),
+                    link_type: packetcraftr_core::frame::LinkType::ETHERNET,
+                    snap_length: request.settings.limits.snap_length,
+                    native: Default::default(),
+                },
+                clock: self.clock.clone(),
+            })
+        }
+    }
+
+    let clock = VirtualClock::new();
+    let tx = CountingTx {
+        clock: clock.clone(),
+        send_times: std::sync::Mutex::new(Vec::new()),
+    };
+    let capture = CountingCapture {
+        clock: clock.clone(),
+        armed: AtomicUsize::new(0),
+    };
+    let items: Vec<BatchItem> = (1_u16..=200)
+        .map(|index| BatchItem {
+            request: neighbor(index),
+            host_deadline: None,
+        })
+        .collect();
+
+    let state = State::try_new(Options {
+        max_attempts: 1,
+        attempt_timeout: Duration::from_secs(1),
+        ..Options::default()
+    })
+    .unwrap();
+    let deadline_clock = clock.clone();
+    let deadline =
+        Deadline::with_time_source(Duration::from_secs(600), move || deadline_clock.now());
+    let resolution = state
+        .over_with_clock(&tx, &capture, &clock)
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 2,
+                max_in_flight: 64,
+                probes_per_second: None,
+            },
+            &deadline,
+        )
+        .unwrap();
+
+    assert_eq!(capture.armed.load(Ordering::SeqCst), 1);
+    assert_eq!(resolution.outcomes.len(), 200);
+    assert_eq!(resolution.stats.packets_attempted, 400);
+    assert!(
+        resolution
+            .outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, BatchOutcome::Silent { attempts: 2, .. }))
+    );
+
+    // 200 targets with max_in_flight=64 -> ceil(200/64) = 4 waves per round * 2 rounds * 1s = 8s.
+    // Sequential resolution would take 400s and fail this regression check.
+    assert_eq!(clock.elapsed(), Duration::from_secs(8));
+    assert!(resolution.stats.elapsed < Duration::from_secs(15));
+
+    let send_times = tx.send_times.lock().unwrap();
+    assert_eq!(send_times.len(), 400);
+    for window in send_times.windows(65) {
+        assert!(
+            window[64] >= window[0] + Duration::from_secs(1),
+            "more than 64 frames were in flight simultaneously"
+        );
+    }
+}
+
+#[test]
+fn batched_resolution_paces_sends_and_honors_freshness_cache_and_host_deadline() {
+    use std::collections::VecDeque;
+
+    struct RecordingTx {
+        clock: VirtualClock,
+        send_times: std::sync::Mutex<Vec<Duration>>,
+        sends_by_target: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, u32>>,
+    }
+
+    impl transmit::Provider for RecordingTx {
+        fn send(
+            &self,
+            outbound: transmit::Outbound<'_>,
+        ) -> Result<transmit::Report, packetcraftr_netio::Error> {
+            let now = self.clock.elapsed();
+            self.send_times.lock().unwrap().push(now);
+            let bytes = match outbound {
+                transmit::Outbound::Layer2(frame) => frame.bytes().clone(),
+                _ => unreachable!(),
+            };
+            // Extract ARP target IPv4 (offset 38..42 in untagged Ethernet+ARP).
+            let target_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                bytes[38], bytes[39], bytes[40], bytes[41],
+            ));
+            *self
+                .sends_by_target
+                .lock()
+                .unwrap()
+                .entry(target_ip)
+                .or_default() += 1;
+            Ok(transmit::Report::committed(bytes.len(), bytes))
+        }
+    }
+
+    struct ScriptedSession {
+        metadata: capture::Metadata,
+        clock: VirtualClock,
+        queued: VecDeque<(Duration, capture::Captured)>,
+    }
+
+    impl capture::Session for ScriptedSession {
+        fn metadata(&self) -> &capture::Metadata {
+            &self.metadata
+        }
+        fn wait_ready(&mut self, _: &Deadline) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn next_captured_frame(
+            &mut self,
+            deadline: &Deadline,
+        ) -> Result<Option<capture::Captured>, packetcraftr_netio::Error> {
+            let now = self.clock.elapsed();
+            let limit = deadline.limit();
+            if let Some((deliver_at, _)) = self.queued.front()
+                && *deliver_at <= now + limit
+            {
+                let (deliver_at, frame) = self.queued.pop_front().unwrap();
+                if deliver_at > now {
+                    self.clock.advance(deliver_at - now);
+                }
+                return Ok(Some(frame));
+            }
+            if !limit.is_zero() {
+                self.clock.advance(limit);
+            }
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> capture::Stats {
+            capture::Stats::default()
+        }
+    }
+
+    struct ScriptedCapture {
+        session: std::sync::Mutex<Option<ScriptedSession>>,
+    }
+
+    impl capture::Provider for ScriptedCapture {
+        type Capture = ScriptedSession;
+        fn arm_capture(
+            &self,
+            _: &capture::Request,
+            _: &Deadline,
+        ) -> Result<Self::Capture, packetcraftr_netio::Error> {
+            Ok(self.session.lock().unwrap().take().unwrap())
+        }
+    }
+
+    let clock = VirtualClock::new();
+    let req1 = neighbor(1);
+    let req2 = neighbor(2);
+    let req3 = neighbor(3);
+    let req4 = neighbor(4);
+    let mac1 = MacAddress([2, 0, 0, 0, 0, 0x11]);
+    let mac2 = MacAddress([2, 0, 0, 0, 0, 0x22]);
+    let observed1 = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+    let observed2 = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_002);
+
+    let mut queued = VecDeque::new();
+    // Stale reply for req1 (received_at before freshness_marker) must be ignored.
+    queued.push_back((
+        Duration::from_millis(5),
+        capture::Captured::new(
+            arp_reply_frame_at(&req1, MacAddress([2, 0, 0, 0, 0, 0x99]), Some(observed1)),
+            Some(clock.base.checked_sub(Duration::from_secs(1)).unwrap()),
+        ),
+    ));
+    // Valid reply for req1 on attempt 1 at t=15ms.
+    queued.push_back((
+        Duration::from_millis(15),
+        capture::Captured::new(
+            arp_reply_frame_at(&req1, mac1, Some(observed1)),
+            Some(clock.base + Duration::from_millis(15)),
+        ),
+    ));
+    // Late reply for req3 (received_at after attempt 1 deadline of 220ms) must be ignored.
+    queued.push_back((
+        Duration::from_millis(25),
+        capture::Captured::new(
+            arp_reply_frame_at(&req3, MacAddress([2, 0, 0, 0, 0, 0x88]), None),
+            Some(clock.base + Duration::from_secs(5)),
+        ),
+    ));
+    // Valid reply for req2 on attempt 2 (sent after round 1 expires around 220ms).
+    queued.push_back((
+        Duration::from_millis(260),
+        capture::Captured::new(
+            arp_reply_frame_at(&req2, mac2, Some(observed2)),
+            Some(clock.base + Duration::from_millis(260)),
+        ),
+    ));
+
+    let capture = ScriptedCapture {
+        session: std::sync::Mutex::new(Some(ScriptedSession {
+            metadata: capture::Metadata {
+                interface: req1.interface.clone(),
+                link_type: req1.link_type,
+                snap_length: 1500,
+                native: Default::default(),
+            },
+            clock: clock.clone(),
+            queued,
+        })),
+    };
+    let tx = RecordingTx {
+        clock: clock.clone(),
+        send_times: std::sync::Mutex::new(Vec::new()),
+        sends_by_target: std::sync::Mutex::new(Default::default()),
+    };
+
+    let items = vec![
+        BatchItem {
+            request: req1.clone(),
+            host_deadline: None,
+        },
+        BatchItem {
+            request: req2.clone(),
+            host_deadline: None,
+        },
+        BatchItem {
+            request: req3.clone(),
+            host_deadline: None,
+        },
+        BatchItem {
+            request: req4.clone(),
+            // Expires after 80ms (during round 1), so req4 is excluded from round 2.
+            host_deadline: Some(clock.now() + Duration::from_millis(80)),
+        },
+    ];
+
+    let state = State::try_new(Options {
+        max_attempts: 1,
+        attempt_timeout: Duration::from_millis(200),
+        ..Options::default()
+    })
+    .unwrap();
+    let deadline_clock = clock.clone();
+    let deadline =
+        Deadline::with_time_source(Duration::from_secs(10), move || deadline_clock.now());
+    let resolution = state
+        .over_with_clock(&tx, &capture, &clock)
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 2,
+                max_in_flight: 4,
+                probes_per_second: Some(100), // 10ms per frame
+            },
+            &deadline,
+        )
+        .unwrap();
+
+    // Target 1 resolved on round 1 with exact observed_at and cached immediately.
+    assert!(matches!(
+        resolution.outcomes[0],
+        BatchOutcome::Resolved {
+            mac_address,
+            attempts: 1,
+            cache_hit: false,
+            observed_at,
+        } if mac_address == mac1 && observed_at == Some(observed1)
+    ));
+    assert_eq!(state.cached_with_clock(&req1, &clock).unwrap(), Some(mac1));
+
+    // Target 2 resolved on round 2.
+    assert!(matches!(
+        resolution.outcomes[1],
+        BatchOutcome::Resolved {
+            mac_address,
+            attempts: 2,
+            cache_hit: false,
+            observed_at,
+        } if mac_address == mac2 && observed_at == Some(observed2)
+    ));
+    assert_eq!(state.cached_with_clock(&req2, &clock).unwrap(), Some(mac2));
+
+    // Target 3 stayed silent across both rounds.
+    assert!(matches!(
+        resolution.outcomes[2],
+        BatchOutcome::Silent { attempts: 2, .. }
+    ));
+
+    // Target 4 expired on its adaptive host deadline during round 1 and skipped round 2.
+    assert!(matches!(
+        resolution.outcomes[3],
+        BatchOutcome::HostExpired {
+            completed_attempts: 0
+        }
+    ));
+
+    // Verify resolved target 1 and host-expired target 4 were excluded from round 2.
+    let sends_by_target = tx.sends_by_target.lock().unwrap();
+    assert_eq!(sends_by_target.get(&req1.target), Some(&1));
+    assert_eq!(sends_by_target.get(&req2.target), Some(&2));
+    assert_eq!(sends_by_target.get(&req3.target), Some(&2));
+    assert_eq!(sends_by_target.get(&req4.target), Some(&1));
+
+    // Verify every consecutive send honored probes_per_second = 100 (>= 10ms spacing).
+    let send_times = tx.send_times.lock().unwrap();
+    assert_eq!(send_times.len(), 6);
+    for pair in send_times.windows(2) {
+        assert!(
+            pair[1] >= pair[0] + Duration::from_millis(10),
+            "pacing violated: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+#[test]
+fn batched_resolution_fails_on_capture_overflow() {
+    struct OverflowSession {
+        metadata: capture::Metadata,
+    }
+
+    impl capture::Session for OverflowSession {
+        fn metadata(&self) -> &capture::Metadata {
+            &self.metadata
+        }
+        fn wait_ready(&mut self, _: &Deadline) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn next_captured_frame(
+            &mut self,
+            _: &Deadline,
+        ) -> Result<Option<capture::Captured>, packetcraftr_netio::Error> {
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<(), packetcraftr_netio::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> capture::Stats {
+            capture::Stats {
+                dropped_frames: 1,
+                overflow_events: 1,
+                ..capture::Stats::default()
+            }
+        }
+    }
+
+    struct OverflowCapture;
+
+    impl capture::Provider for OverflowCapture {
+        type Capture = OverflowSession;
+        fn arm_capture(
+            &self,
+            request: &capture::Request,
+            _: &Deadline,
+        ) -> Result<Self::Capture, packetcraftr_netio::Error> {
+            assert_eq!(
+                request.settings.limits.overflow_policy,
+                capture::OverflowPolicy::Fail
+            );
+            Ok(OverflowSession {
+                metadata: capture::Metadata {
+                    interface: request.interface.clone(),
+                    link_type: packetcraftr_core::frame::LinkType::ETHERNET,
+                    snap_length: request.settings.limits.snap_length,
+                    native: Default::default(),
+                },
+            })
+        }
+    }
+
+    let items = vec![
+        BatchItem {
+            request: neighbor(1),
+            host_deadline: None,
+        },
+        BatchItem {
+            request: neighbor(2),
+            host_deadline: None,
+        },
+    ];
+    let transmitter = Transmitter(AtomicUsize::new(0));
+    let state = State::default();
+    let error = state
+        .over(&transmitter, &OverflowCapture)
+        .resolve_batch(
+            &items,
+            BatchOptions {
+                max_attempts: 1,
+                max_in_flight: 4,
+                probes_per_second: None,
+            },
+            &Deadline::new(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Io {
+                operation: "checking capture completeness",
+                ..
+            }
+        ),
+        "expected capture evidence loss error, got {error:?}"
+    );
+}

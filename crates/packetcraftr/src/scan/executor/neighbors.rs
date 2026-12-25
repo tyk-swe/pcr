@@ -1,0 +1,525 @@
+// Copyright (C) 2026 tyk-swe
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use packetcraftr_core::budget::Deadline;
+use packetcraftr_core::error::BoundaryError;
+use packetcraftr_netio::interface;
+use packetcraftr_netio::link::Mode;
+
+use super::{ClientExecutor, Pending};
+use crate::Stats;
+use crate::clock::Clock;
+use crate::neighbor::{BatchItem, BatchOptions, BatchOutcome, Bounds, NeighborCacheKey};
+use crate::providers::PacketProviders;
+use crate::scan::discovery::{Link, Neighbor, NeighborOutcome};
+use crate::target::SelectedAddress;
+
+pub(crate) struct NeighborTarget<'a> {
+    pub(crate) index: usize,
+    pub(crate) target: &'a SelectedAddress,
+    pub(crate) host_deadline: Option<Instant>,
+}
+
+struct BatchMember {
+    index: usize,
+    target: SelectedAddress,
+    host_deadline: Option<Instant>,
+}
+
+struct NeighborBatchEntry {
+    request: crate::neighbor::Request,
+    host_deadline: Option<Instant>,
+    members: Vec<BatchMember>,
+}
+
+pub(crate) struct NeighborInterfaceBatch {
+    entries: Vec<NeighborBatchEntry>,
+}
+
+impl NeighborInterfaceBatch {
+    fn anchor_address(&self) -> IpAddr {
+        self.entries[0].members[0].target.address
+    }
+}
+
+pub(crate) struct PreparedNeighborDiscovery {
+    pub(crate) immediate: Vec<(usize, Neighbor)>,
+    pub(crate) batches: Vec<NeighborInterfaceBatch>,
+}
+
+pub(crate) struct DiscoveryBatchOutcome {
+    pub(crate) index: usize,
+    pub(crate) neighbor: Option<Neighbor>,
+    pub(crate) host_expired: bool,
+}
+
+pub(crate) struct ExecutedNeighborDiscoveryBatch {
+    pub(crate) outcomes: Vec<DiscoveryBatchOutcome>,
+    pub(crate) stats: Stats,
+    pub(crate) last_sent_at: Option<Instant>,
+}
+
+pub(crate) enum NextHopBatchOutcome {
+    Resolved,
+    Silent(BoundaryError),
+    HostExpired,
+}
+
+pub(crate) struct PreparedNextHops {
+    pub(crate) immediate: Vec<(usize, NextHopBatchOutcome)>,
+    pub(crate) batches: Vec<NeighborInterfaceBatch>,
+}
+
+pub(crate) struct ExecutedNextHopBatch {
+    pub(crate) outcomes: Vec<(usize, NextHopBatchOutcome)>,
+    pub(crate) stats: Stats,
+    pub(crate) last_sent_at: Option<Instant>,
+}
+
+struct InterfaceGrouper {
+    interface_order: HashMap<interface::Id, usize>,
+    key_index: HashMap<NeighborCacheKey, (usize, usize)>,
+    batches: Vec<NeighborInterfaceBatch>,
+}
+
+impl InterfaceGrouper {
+    fn new() -> Self {
+        Self {
+            interface_order: HashMap::new(),
+            key_index: HashMap::new(),
+            batches: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, request: crate::neighbor::Request, member: BatchMember) {
+        let key = NeighborCacheKey::from(&request);
+        if let Some(&(batch_idx, entry_idx)) = self.key_index.get(&key) {
+            let entry = &mut self.batches[batch_idx].entries[entry_idx];
+            entry.host_deadline = match (entry.host_deadline, member.host_deadline) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            entry.members.push(member);
+            return;
+        }
+        let batch_idx = match self.interface_order.get(&request.interface).copied() {
+            Some(idx) => idx,
+            None => {
+                let idx = self.batches.len();
+                self.interface_order.insert(request.interface.clone(), idx);
+                self.batches.push(NeighborInterfaceBatch {
+                    entries: Vec::new(),
+                });
+                idx
+            }
+        };
+        let entry_idx = self.batches[batch_idx].entries.len();
+        self.key_index.insert(key, (batch_idx, entry_idx));
+        self.batches[batch_idx].entries.push(NeighborBatchEntry {
+            request,
+            host_deadline: member.host_deadline,
+            members: vec![member],
+        });
+    }
+
+    fn finish(self) -> Vec<NeighborInterfaceBatch> {
+        self.batches
+    }
+}
+
+impl<P: PacketProviders, K: Clock> ClientExecutor<'_, P, K> {
+    pub(crate) fn prepare_neighbor_discovery(
+        &mut self,
+        targets: &[NeighborTarget<'_>],
+        deadline: &Deadline,
+    ) -> Result<PreparedNeighborDiscovery, (IpAddr, BoundaryError)> {
+        let mut immediate = Vec::new();
+        let mut grouper = InterfaceGrouper::new();
+
+        for item in targets {
+            let pending = self
+                .pending(item.target, true, deadline)
+                .map_err(|error| (item.target.address, error))?;
+            let (request, plan) = match pending {
+                Pending::Request(request, plan) => (request, plan),
+                Pending::Unsent(outcome, interface) => {
+                    immediate.push((
+                        item.index,
+                        Neighbor {
+                            outcome,
+                            interface,
+                            attempts: 0,
+                            observed_at: Some(self.client.wall_now()),
+                        },
+                    ));
+                    continue;
+                }
+            };
+            let services = self.client;
+            let client = self
+                .configured()
+                .map_err(|error| (item.target.address, error))?;
+            if let Some(mac_address) = client
+                .neighbors
+                .cached_with_clock(&request, &services.clock)
+                .map_err(|error| (item.target.address, BoundaryError::from_error(error)))?
+            {
+                immediate.push((
+                    item.index,
+                    Neighbor {
+                        outcome: NeighborOutcome::Resolved(Link {
+                            address: mac_address,
+                            cached: true,
+                        }),
+                        interface: request.interface,
+                        attempts: 0,
+                        observed_at: Some(services.wall_now()),
+                    },
+                ));
+                continue;
+            }
+            crate::engine::preparation::authorize_neighbor_request(
+                &client.policy(&services.policy),
+                &request,
+                &plan,
+            )
+            .map_err(|error| (item.target.address, BoundaryError::from_error(error)))?;
+
+            grouper.push(
+                request,
+                BatchMember {
+                    index: item.index,
+                    target: item.target.clone(),
+                    host_deadline: item.host_deadline,
+                },
+            );
+        }
+
+        Ok(PreparedNeighborDiscovery {
+            immediate,
+            batches: grouper.finish(),
+        })
+    }
+
+    pub(crate) fn execute_neighbor_discovery_batch(
+        &mut self,
+        batch: NeighborInterfaceBatch,
+        timeout: Duration,
+        options: BatchOptions,
+        deadline: &Deadline,
+    ) -> Result<ExecutedNeighborDiscoveryBatch, (IpAddr, BoundaryError)> {
+        let anchor_address = batch.anchor_address();
+        let services = self.client;
+        let bounds = Bounds {
+            attempt_timeout: timeout,
+            ..self.neighbors.bounds
+        };
+        let client = self.configured().map_err(|error| (anchor_address, error))?;
+        let state = client
+            .neighbors
+            .single_attempt(bounds)
+            .map_err(|error| (anchor_address, BoundaryError::from_error(error)))?;
+
+        let items: Vec<BatchItem> = batch
+            .entries
+            .iter()
+            .map(|entry| BatchItem {
+                request: entry.request.clone(),
+                host_deadline: entry.host_deadline,
+            })
+            .collect();
+
+        let providers = &services.providers;
+        let resolution = state
+            .over_with_clock(providers.transmit(), providers.capture(), &services.clock)
+            .resolve_batch(&items, options, deadline)
+            .map_err(|error| (anchor_address, BoundaryError::from_error(error)))?;
+
+        self.operation.spend.record_neighbors(&resolution.stats);
+
+        let now = services.now();
+        let mut outcomes = Vec::new();
+        for (entry, outcome) in batch.entries.into_iter().zip(resolution.outcomes) {
+            match outcome {
+                BatchOutcome::Resolved {
+                    mac_address,
+                    attempts,
+                    cache_hit,
+                    observed_at,
+                } => {
+                    if attempts > 0
+                        && let Some(first) = entry.members.first()
+                    {
+                        self.requested.insert(first.target.key());
+                    }
+                    let observed_at = if cache_hit {
+                        Some(services.wall_now())
+                    } else {
+                        observed_at
+                    };
+                    for member in entry.members {
+                        outcomes.push(DiscoveryBatchOutcome {
+                            index: member.index,
+                            neighbor: Some(Neighbor {
+                                outcome: NeighborOutcome::Resolved(Link {
+                                    address: mac_address,
+                                    cached: cache_hit,
+                                }),
+                                interface: entry.request.interface.clone(),
+                                attempts,
+                                observed_at,
+                            }),
+                            host_expired: false,
+                        });
+                    }
+                }
+                BatchOutcome::Silent { attempts, .. } => {
+                    if attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
+                    }
+                    for member in entry.members {
+                        let expired = member.host_deadline.is_some_and(|hd| now >= hd);
+                        outcomes.push(DiscoveryBatchOutcome {
+                            index: member.index,
+                            neighbor: Some(Neighbor {
+                                outcome: NeighborOutcome::Silent,
+                                interface: entry.request.interface.clone(),
+                                attempts,
+                                observed_at: Some(services.wall_now()),
+                            }),
+                            host_expired: expired,
+                        });
+                    }
+                }
+                BatchOutcome::HostExpired {
+                    completed_attempts, ..
+                } => {
+                    if completed_attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
+                    }
+                    for member in entry.members {
+                        let neighbor = (completed_attempts > 0).then(|| Neighbor {
+                            outcome: NeighborOutcome::Silent,
+                            interface: entry.request.interface.clone(),
+                            attempts: completed_attempts,
+                            observed_at: Some(services.wall_now()),
+                        });
+                        outcomes.push(DiscoveryBatchOutcome {
+                            index: member.index,
+                            neighbor,
+                            host_expired: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(ExecutedNeighborDiscoveryBatch {
+            outcomes,
+            stats: resolution.stats,
+            last_sent_at: resolution.last_sent_at,
+        })
+    }
+
+    pub(crate) fn prepare_next_hops(
+        &mut self,
+        targets: &[NeighborTarget<'_>],
+        deadline: &Deadline,
+    ) -> Result<PreparedNextHops, (IpAddr, BoundaryError)> {
+        if self.send.plan.link_mode == Mode::Layer3 {
+            return Ok(PreparedNextHops {
+                immediate: targets
+                    .iter()
+                    .map(|item| (item.index, NextHopBatchOutcome::Resolved))
+                    .collect(),
+                batches: Vec::new(),
+            });
+        }
+
+        let mut immediate = Vec::new();
+        let mut grouper = InterfaceGrouper::new();
+
+        for item in targets {
+            let now = self.client.now();
+            if item.host_deadline.is_some_and(|hd| now >= hd) {
+                immediate.push((item.index, NextHopBatchOutcome::HostExpired));
+                continue;
+            }
+            let scoped = item
+                .host_deadline
+                .map(|hd| {
+                    deadline
+                        .for_wait(hd.saturating_duration_since(now))
+                        .map_err(|error| (item.target.address, BoundaryError::from_error(error)))
+                })
+                .transpose()?;
+            let pending =
+                match self.pending(item.target, false, scoped.as_ref().unwrap_or(deadline)) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        if item.host_deadline.is_some_and(|hd| self.client.now() >= hd) {
+                            immediate.push((item.index, NextHopBatchOutcome::HostExpired));
+                            continue;
+                        }
+                        return Err((item.target.address, error));
+                    }
+                };
+            let Pending::Request(request, plan) = pending else {
+                immediate.push((item.index, NextHopBatchOutcome::Resolved));
+                continue;
+            };
+            let already_requested = self.requested.contains(&item.target.key());
+            let services = self.client;
+            let client = self
+                .configured()
+                .map_err(|error| (item.target.address, error))?;
+            if client
+                .neighbors
+                .cached_with_clock(&request, &services.clock)
+                .map_err(|error| (item.target.address, BoundaryError::from_error(error)))?
+                .is_some()
+            {
+                immediate.push((item.index, NextHopBatchOutcome::Resolved));
+                continue;
+            }
+            if already_requested {
+                return Err((
+                    item.target.address,
+                    BoundaryError::from_error(crate::Error::UnresolvedNeighbor {
+                        target: request.target,
+                        interface: request.interface.name,
+                    }),
+                ));
+            }
+            crate::engine::preparation::authorize_neighbor_request(
+                &client.policy(&services.policy),
+                &request,
+                &plan,
+            )
+            .map_err(|error| (item.target.address, BoundaryError::from_error(error)))?;
+
+            grouper.push(
+                request,
+                BatchMember {
+                    index: item.index,
+                    target: item.target.clone(),
+                    host_deadline: item.host_deadline,
+                },
+            );
+        }
+
+        Ok(PreparedNextHops {
+            immediate,
+            batches: grouper.finish(),
+        })
+    }
+
+    pub(crate) fn execute_next_hop_batch(
+        &mut self,
+        batch: NeighborInterfaceBatch,
+        max_in_flight: usize,
+        probes_per_second: Option<u32>,
+        deadline: &Deadline,
+    ) -> Result<ExecutedNextHopBatch, (IpAddr, BoundaryError)> {
+        let anchor_address = batch.anchor_address();
+        let services = self.client;
+        let client = self.configured().map_err(|error| (anchor_address, error))?;
+        let state = client.neighbors.clone();
+        let options = BatchOptions {
+            max_attempts: state.max_attempts(),
+            max_in_flight,
+            probes_per_second,
+        };
+        let items: Vec<BatchItem> = batch
+            .entries
+            .iter()
+            .map(|entry| BatchItem {
+                request: entry.request.clone(),
+                host_deadline: entry.host_deadline,
+            })
+            .collect();
+
+        let providers = &services.providers;
+        let resolution = state
+            .over_with_clock(providers.transmit(), providers.capture(), &services.clock)
+            .resolve_batch(&items, options, deadline)
+            .map_err(|error| (anchor_address, BoundaryError::from_error(error)))?;
+
+        self.operation.spend.record_neighbors(&resolution.stats);
+
+        let now = services.now();
+        let mut outcomes = Vec::new();
+        for (entry, outcome) in batch.entries.into_iter().zip(resolution.outcomes) {
+            match outcome {
+                BatchOutcome::Resolved { attempts, .. } => {
+                    if attempts > 0
+                        && let Some(first) = entry.members.first()
+                    {
+                        self.requested.insert(first.target.key());
+                    }
+                    for member in entry.members {
+                        let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
+                            NextHopBatchOutcome::HostExpired
+                        } else {
+                            NextHopBatchOutcome::Resolved
+                        };
+                        outcomes.push((member.index, outcome));
+                    }
+                }
+                BatchOutcome::Silent {
+                    attempts,
+                    request_bytes,
+                } => {
+                    if attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
+                    }
+                    let error = crate::neighbor::Error::NotFound {
+                        interface: entry.request.interface.name.clone(),
+                        target: entry.request.target,
+                        attempts,
+                        request_bytes,
+                        captured: Vec::new(),
+                        evidence_truncated: false,
+                        capture_statistics: Default::default(),
+                    };
+                    for member in entry.members {
+                        let outcome = if member.host_deadline.is_some_and(|hd| now >= hd) {
+                            NextHopBatchOutcome::HostExpired
+                        } else {
+                            NextHopBatchOutcome::Silent(BoundaryError::from_error(error.clone()))
+                        };
+                        outcomes.push((member.index, outcome));
+                    }
+                }
+                BatchOutcome::HostExpired {
+                    completed_attempts, ..
+                } => {
+                    if completed_attempts > 0 {
+                        for member in &entry.members {
+                            self.requested.insert(member.target.key());
+                        }
+                    }
+                    for member in entry.members {
+                        outcomes.push((member.index, NextHopBatchOutcome::HostExpired));
+                    }
+                }
+            }
+        }
+
+        Ok(ExecutedNextHopBatch {
+            outcomes,
+            stats: resolution.stats,
+            last_sent_at: resolution.last_sent_at,
+        })
+    }
+}

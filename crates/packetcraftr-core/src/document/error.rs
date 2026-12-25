@@ -122,7 +122,9 @@ impl Classified for Error {
             Self::Layer { .. } | Self::Field { .. } => Classification::new(
                 crate::error::Code::CliDocumentField,
                 Kind::Usage,
-                Some("correct the layer's field names and values against its reflective schema"),
+                Some(
+                    "correct the layer's field names and values; run `packetcraftr reference protocols <PROTOCOL>` to list fields",
+                ),
             ),
         }
     }

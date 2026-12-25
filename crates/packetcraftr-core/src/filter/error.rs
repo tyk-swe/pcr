@@ -96,7 +96,7 @@ pub enum Error {
         path: String,
         found: String,
     },
-    #[error("protocol {protocol} has no reflective schema, so {path} cannot be resolved")]
+    #[error("protocol {protocol} defines no protocol fields, so {path} cannot be resolved")]
     UnresolvableProtocol {
         path: String,
         protocol: crate::layer::Id,
@@ -172,7 +172,7 @@ impl Classified for Error {
                 cli_filter("simplify the filter to fit the stable bounds")
             }
             Self::Empty | Self::Syntax { .. } => cli_filter(
-                "check the filter syntax; see `packetcraftr files read --help` for examples",
+                "check the filter syntax; see `packetcraftr reference topics filters` for syntax and examples",
             ),
         }
     }

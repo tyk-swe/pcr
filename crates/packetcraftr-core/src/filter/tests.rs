@@ -242,3 +242,39 @@ fn an_empty_selected_list_projects_as_an_empty_list_and_a_missing_one_as_absent(
         vec![None]
     );
 }
+
+#[test]
+fn filter_error_hints_direct_users_to_reference_topics_without_reflective_jargon() {
+    use crate::error::{Classified, Code};
+
+    let registry = builtin::registry();
+    for source in ["", "tcp port 80"] {
+        let error = Filter::compile(source, &registry, Default::default()).unwrap_err();
+        let classification = error.classification();
+        assert_eq!(classification.code, Code::CliFilter, "{source}: {error}");
+        let remediation = classification.remediation.expect("filter remediation");
+        assert!(
+            remediation.contains("packetcraftr reference topics filters"),
+            "{source}: {remediation}"
+        );
+        assert!(
+            !remediation.contains("files read --help"),
+            "{source}: {remediation}"
+        );
+    }
+
+    let unresolvable = Error::UnresolvableProtocol {
+        path: "custom.field".to_owned(),
+        protocol: crate::layer::Id::new("custom"),
+    };
+    let rendered = unresolvable.to_string().to_ascii_lowercase();
+    assert!(!rendered.contains("reflective schema"), "{rendered}");
+    let remediation = unresolvable
+        .classification()
+        .remediation
+        .expect("unresolvable protocol remediation");
+    assert!(
+        remediation.contains("packetcraftr reference protocols <PROTOCOL>"),
+        "{remediation}"
+    );
+}

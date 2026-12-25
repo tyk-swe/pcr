@@ -18,7 +18,7 @@ use crate::workers::{RootLease, Task, Waited};
 
 use crate::{
     Error,
-    capture::{Captured, Limits, Metadata, Session, Stats},
+    capture::{Captured, Limits, Metadata, Session, Stats, WakeupSignal},
     workers::reaper::ReaperClient,
 };
 
@@ -265,6 +265,10 @@ impl Session for NativeCaptureSession {
             crate::capture::ObservationQuality::Unknown
         };
         quality.with_statistics(state.statistics)
+    }
+
+    fn attach_group_wakeup(&mut self, signal: Arc<WakeupSignal>) -> bool {
+        self.shared.attach_group_wakeup(signal)
     }
 }
 

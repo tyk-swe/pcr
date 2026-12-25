@@ -9,13 +9,69 @@ use crate::{Error, interface::Id};
 use packetcraftr_core::clock::{Clock, SystemClock};
 use packetcraftr_core::{budget::Deadline, frame::LinkType};
 use source::Owned;
-use std::{collections::HashSet, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
 
 mod source;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WaitObservations {
+    pub(crate) count: usize,
+    pub(crate) min_timeout: Option<Duration>,
+    pub(crate) max_timeout: Option<Duration>,
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WakeupSignal {
+    generation: Mutex<u64>,
+    changed: Condvar,
+    #[cfg(test)]
+    waits: Mutex<WaitObservations>,
+}
+
+impl WakeupSignal {
+    pub(crate) fn snapshot(&self) -> u64 {
+        *crate::workers::lock(&self.generation)
+    }
+
+    #[cfg(any(native_layer2, test))]
+    pub(crate) fn notify(&self) {
+        let mut generation = crate::workers::lock(&self.generation);
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait_timeout(&self, observed: u64, timeout: Duration) {
+        #[cfg(test)]
+        {
+            let mut waits = crate::workers::lock(&self.waits);
+            waits.count = waits.count.saturating_add(1);
+            waits.min_timeout = Some(waits.min_timeout.map_or(timeout, |min| min.min(timeout)));
+            waits.max_timeout = Some(waits.max_timeout.map_or(timeout, |max| max.max(timeout)));
+        }
+        let generation = crate::workers::lock(&self.generation);
+        let _ = self
+            .changed
+            .wait_timeout_while(generation, timeout, |current| *current == observed)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_observations(&self) -> WaitObservations {
+        *crate::workers::lock(&self.waits)
+    }
+}
+
 /// Sources one group arms at once, leaving one native worker slot for other work.
 pub const MAX_SOURCES: usize = crate::resources::WORKER_CAPACITY - 1;
-/// Longest wait on one source before the group checks the others.
+/// Longest wait before the group rechecks cancellation or polls another source.
 const POLL_SLICE: Duration = Duration::from_millis(5);
 const MAX_INTERFACE_NAME_BYTES: usize = 4096;
 
@@ -163,6 +219,10 @@ pub struct Group<C: Session> {
     shutdown_attempted: bool,
     cursor: usize,
     lifecycle: Lifecycle,
+    wakeup: Arc<WakeupSignal>,
+    shared_wakeup: bool,
+    #[cfg(test)]
+    poll_slice: Duration,
 }
 
 impl<C: Session> Group<C> {
@@ -176,7 +236,17 @@ impl<C: Session> Group<C> {
             shutdown_attempted: false,
             cursor: 0,
             lifecycle: Lifecycle::New,
+            wakeup: Arc::new(WakeupSignal::default()),
+            shared_wakeup: true,
+            #[cfg(test)]
+            poll_slice: POLL_SLICE,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_poll_slice(mut self, poll_slice: Duration) -> Self {
+        self.poll_slice = poll_slice;
+        self
     }
 
     pub fn arm<P: Provider<Capture = C>>(
@@ -202,7 +272,7 @@ impl<C: Session> Group<C> {
         for index in 0..self.requests.len() {
             admit(&deadline, ARMING)?;
             let request = &self.requests[index];
-            let capture = provider.arm_capture(request, &deadline).map_err(|source| {
+            let mut capture = provider.arm_capture(request, &deadline).map_err(|source| {
                 Error::CaptureSource {
                     index,
                     interface: request.interface.clone(),
@@ -210,6 +280,9 @@ impl<C: Session> Group<C> {
                     source: Box::new(source),
                 }
             })?;
+            if !capture.attach_group_wakeup(Arc::clone(&self.wakeup)) {
+                self.shared_wakeup = false;
+            }
             let owned = Owned::new(index, request, capture);
             let valid = owned.source.metadata_valid;
             self.sources.push(owned);
@@ -261,6 +334,10 @@ impl<C: Session> Group<C> {
         let immediate = Deadline::new(Duration::ZERO).with_parent(Some(Arc::new(caller.clone())));
         loop {
             caller.check_cancelled()?;
+            // Snapshot before scanning all sources so updates racing with the
+            // empty pass advance the generation and skip sleeping.
+            let generation =
+                (self.shared_wakeup && deadline.is_some()).then(|| self.wakeup.snapshot());
             for _ in 0..self.sources.len() {
                 let index = self.cursor;
                 self.cursor = (self.cursor + 1) % self.sources.len();
@@ -274,9 +351,18 @@ impl<C: Session> Group<C> {
             let Some(remaining) = deadline.and_then(crate::deadline::remaining_before) else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            let poll_slice = self.poll_slice;
+            #[cfg(not(test))]
+            let poll_slice = POLL_SLICE;
+            if let Some(observed) = generation {
+                self.wakeup
+                    .wait_timeout(observed, remaining.min(poll_slice));
+                continue;
+            }
             let index = self.cursor;
             self.cursor = (self.cursor + 1) % self.sources.len();
-            let wait = remaining.min(POLL_SLICE);
+            let wait = remaining.min(poll_slice);
             let slice = Deadline::new(wait).with_parent(Some(Arc::new(caller.clone())));
             let started = SystemClock.now();
             if let Some(captured) = self.sources[index].poll(&slice, caller)? {

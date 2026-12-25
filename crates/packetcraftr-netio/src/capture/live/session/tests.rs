@@ -455,3 +455,283 @@ fn zero_duration_poll_respects_cancellation() {
     assert_eq!(retained.active, 1);
     assert_eq!(retained.cleanup_retaining_capacity, 1);
 }
+
+enum ControlledEvent {
+    Packet(u8),
+    Error,
+    UnexpectedClose,
+    Stop,
+}
+
+struct EventSource {
+    events: mpsc::Receiver<ControlledEvent>,
+    entered: Arc<AtomicUsize>,
+}
+
+impl NativeCaptureSource for EventSource {
+    fn next_event(&mut self) -> Result<NativeCaptureEvent, Error> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        match self.events.recv() {
+            Ok(ControlledEvent::Packet(byte)) => Ok(NativeCaptureEvent::Packet(
+                crate::capture::live::NativeCapturedPacket {
+                    timestamp: std::time::SystemTime::now(),
+                    received_at: Some(Instant::now()),
+                    captured_length: 1,
+                    original_length: 1,
+                    bytes: bytes::Bytes::from(vec![byte]),
+                },
+            )),
+            Ok(ControlledEvent::Error) => Err(Error::Capture {
+                message: "controlled worker read error".into(),
+                source: None,
+            }),
+            Ok(ControlledEvent::UnexpectedClose | ControlledEvent::Stop) | Err(_) => {
+                Ok(NativeCaptureEvent::Closed)
+            }
+        }
+    }
+
+    fn stats(&mut self) -> Result<NativeCaptureStats, Error> {
+        Ok(NativeCaptureStats::default())
+    }
+}
+
+struct EventInterrupt(mpsc::Sender<ControlledEvent>);
+
+impl CaptureInterrupt for EventInterrupt {
+    fn interrupt(&self) {
+        let _ = self.0.send(ControlledEvent::Stop);
+    }
+}
+
+struct BoxedEventProvider {
+    pool: Arc<Pool>,
+    senders: Mutex<Vec<mpsc::Sender<ControlledEvent>>>,
+    entered: Arc<AtomicUsize>,
+}
+
+impl BoxedEventProvider {
+    fn new(pool: Arc<Pool>) -> (Self, Arc<AtomicUsize>) {
+        let entered = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                pool,
+                senders: Mutex::new(Vec::new()),
+                entered: Arc::clone(&entered),
+            },
+            entered,
+        )
+    }
+
+    fn senders(&self) -> Vec<mpsc::Sender<ControlledEvent>> {
+        self.senders.lock().unwrap().clone()
+    }
+}
+
+impl Provider for BoxedEventProvider {
+    type Capture = Box<dyn Session>;
+
+    fn arm_capture(
+        &self,
+        request: &capture::Request,
+        _: &Deadline,
+    ) -> Result<Self::Capture, Error> {
+        let (tx, rx) = mpsc::channel();
+        self.senders.lock().unwrap().push(tx.clone());
+        let parts = NativeCaptureParts {
+            source: Box::new(EventSource {
+                events: rx,
+                entered: Arc::clone(&self.entered),
+            }),
+            interrupt: Arc::new(EventInterrupt(tx)),
+            metadata: Metadata {
+                interface: request.interface.clone(),
+                link_type: LinkType(1),
+                snap_length: request.settings.limits.snap_length,
+                native: Default::default(),
+            },
+        };
+        let (started, reader) = NativeCaptureSession::prepare(parts, request.settings.limits);
+        let permit = self.pool.admit().unwrap();
+        let lease = permit.lease();
+        let task = permit.spawn(move || reader.run()).unwrap();
+        Ok(Box::new(NativeCaptureSession::attach(
+            started,
+            task,
+            lease,
+            self.pool.reaper().unwrap(),
+        )))
+    }
+}
+
+fn two_interface_event_group(
+    pool: &Arc<Pool>,
+) -> (Group<Box<dyn Session>>, Vec<mpsc::Sender<ControlledEvent>>) {
+    let (provider, entered) = BoxedEventProvider::new(Arc::clone(pool));
+    let mut group = Group::new(&GroupRequest::new(
+        vec![
+            Id {
+                index: 1,
+                name: "idle0".into(),
+            },
+            Id {
+                index: 2,
+                name: "active1".into(),
+            },
+        ],
+        capture::Limits {
+            snap_length: 64,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let deadline = Deadline::new(Duration::from_secs(5));
+    group.arm(&provider, &deadline).unwrap();
+    group.wait_ready(&deadline).unwrap();
+    until(|| entered.load(Ordering::SeqCst) >= 2);
+    (group, provider.senders())
+}
+
+#[test]
+fn multi_interface_group_wakes_before_poll_slice_when_second_source_enqueues() {
+    const SAMPLES: usize = 5;
+    const SLOW_POLL_SLICE: Duration = Duration::from_millis(500);
+    const MAX_WAKEUP_MEDIAN: Duration = Duration::from_millis(200);
+    let pool = Arc::new(Pool::new(4));
+    let (group, senders) = two_interface_event_group(&pool);
+    let mut group = group.with_poll_slice(SLOW_POLL_SLICE);
+    let source1 = senders[1].clone();
+
+    let (prompt_tx, prompt_rx) = mpsc::sync_channel::<()>(1);
+    let (sample_tx, sample_rx) = mpsc::sync_channel::<(usize, u8, Instant)>(1);
+    let consumer = std::thread::spawn(move || {
+        for _ in 0..SAMPLES {
+            prompt_tx.send(()).unwrap();
+            let captured = group
+                .next_captured_frame(&Deadline::new(Duration::from_secs(5)))
+                .unwrap()
+                .unwrap();
+            sample_tx
+                .send((captured.source, captured.frame.bytes()[0], Instant::now()))
+                .unwrap();
+        }
+        group.shutdown().unwrap();
+    });
+
+    let mut latencies = Vec::with_capacity(SAMPLES);
+    for seq in 0..SAMPLES {
+        prompt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let sent_at = Instant::now();
+        source1.send(ControlledEvent::Packet(seq as u8)).unwrap();
+        let (source, byte, received_at) = sample_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(source, 1);
+        assert_eq!(byte, seq as u8);
+        latencies.push(received_at.saturating_duration_since(sent_at));
+    }
+    consumer.join().unwrap();
+    until(|| pool.snapshot().active == 0);
+
+    latencies.sort();
+    let median = latencies[SAMPLES / 2];
+    assert!(
+        median < MAX_WAKEUP_MEDIAN,
+        "expected cross-interface wakeup well below poll slice ({SLOW_POLL_SLICE:?}), got median {median:?} (all: {latencies:?})"
+    );
+}
+
+#[test]
+fn worker_error_and_unexpected_close_wake_blocked_group_immediately() {
+    const SLOW_POLL_SLICE: Duration = Duration::from_millis(500);
+    const MAX_WAKEUP_LATENCY: Duration = Duration::from_millis(200);
+    for (event, expected_cause) in [
+        (ControlledEvent::Error, "controlled worker read error"),
+        (ControlledEvent::UnexpectedClose, "closed unexpectedly"),
+    ] {
+        let pool = Arc::new(Pool::new(4));
+        let (group, senders) = two_interface_event_group(&pool);
+        let mut group = group.with_poll_slice(SLOW_POLL_SLICE);
+        let source1 = senders[1].clone();
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let consumer = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = group.next_captured_frame(&Deadline::new(Duration::from_secs(5)));
+            done_tx.send((result, Instant::now())).unwrap();
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let sent_at = Instant::now();
+        source1.send(event).unwrap();
+        let (result, received_at) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        consumer.join().unwrap();
+        until(|| pool.snapshot().active == 0);
+
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .causes()
+                .iter()
+                .any(|cause| cause.contains(expected_cause)),
+            "unexpected error causes: {:?}",
+            error.causes()
+        );
+        let wakeup_latency = received_at.saturating_duration_since(sent_at);
+        assert!(
+            wakeup_latency < MAX_WAKEUP_LATENCY,
+            "error/close wakeup stalled for {wakeup_latency:?}, expected well below poll slice ({SLOW_POLL_SLICE:?}) (cause: {expected_cause})"
+        );
+    }
+}
+
+#[test]
+fn cancellation_and_deadline_interrupt_blocked_shared_wakeup_group() {
+    let pool = Arc::new(Pool::new(4));
+    let (mut group, _senders) = two_interface_event_group(&pool);
+
+    let started = Instant::now();
+    let short = group
+        .next_captured_frame(&Deadline::new(Duration::from_millis(20)))
+        .unwrap();
+    assert!(short.is_none());
+    let deadline_elapsed = started.elapsed();
+    assert!(
+        deadline_elapsed < Duration::from_millis(500),
+        "short deadline took too long: {deadline_elapsed:?}"
+    );
+
+    let cancellation = packetcraftr_core::budget::Cancellation::default();
+    let caller =
+        Deadline::new(Duration::from_secs(5)).with_cancellation(Some(cancellation.clone()));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let consumer = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        let result = group.next_captured_frame(&caller);
+        done_tx.send((result, Instant::now())).unwrap();
+    });
+
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let cancelled_at = Instant::now();
+    cancellation.cancel();
+    let (result, returned_at) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    consumer.join().unwrap();
+    until(|| pool.snapshot().active == 0);
+
+    assert!(
+        matches!(&result, Err(Error::Cancelled(_)))
+            || matches!(
+                &result,
+                Err(Error::CaptureSource { source, .. }) if matches!(**source, Error::Cancelled(_))
+            ),
+        "{result:?}"
+    );
+    let cancel_latency = returned_at.saturating_duration_since(cancelled_at);
+    assert!(
+        cancel_latency < Duration::from_millis(500),
+        "cancellation took {cancel_latency:?}, expected prompt wakeup well before the 5s deadline"
+    );
+}

@@ -493,7 +493,9 @@ mod tests {
         let actual = section_commands(&long, "Commands");
         assert_eq!(
             actual,
-            vec!["read", "merge", "rewrite", "scrub", "export", "help"]
+            vec![
+                "read", "merge", "rewrite", "scrub", "export", "split", "dedup", "help"
+            ]
         );
     }
 

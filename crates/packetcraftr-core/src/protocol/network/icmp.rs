@@ -15,7 +15,7 @@ use crate::{
     protocol::{ICMPV4_CHECKSUM, ICMPV6_CHECKSUM},
 };
 
-use super::ip_protocol;
+use super::ip_protocol::ICMPV6;
 use crate::protocol::common::{
     ValueExpectation, checksum_parts, ensure_encode_budget, invalid, out_of_range,
     payload_without_padding, resolve_u16, transport_checksum_parts, truncated, typed_layer,
@@ -313,6 +313,69 @@ fn icmpv6_layout(body_len: usize) -> Vec<FieldLayout> {
     finish_layout(fields, body_len)
 }
 
+fn encode_icmp<L: Layer + 'static>(
+    name: &'static str,
+    (icmp_type, code, checksum, body): (u8, u8, &WireValue<u16>, &Bytes),
+    payload: &[u8],
+    context: &EncodeContext<'_>,
+    layout: fn(usize) -> Vec<FieldLayout>,
+    expected_checksum: impl FnOnce(&[&[u8]]) -> Result<u16, crate::codec::Error>,
+    materialize: impl FnOnce(WireValue<u16>) -> L,
+) -> Result<Encoded, crate::codec::Error> {
+    let contribution = ICMP_MIN_LEN
+        .checked_add(body.len())
+        .ok_or_else(|| invalid(name, "message length overflow"))?;
+    ensure_encode_budget(name, contribution, context)?;
+    let covered_payload = payload_without_padding(name, payload, context)?;
+    let mut prefix = Vec::with_capacity(contribution);
+    prefix.extend_from_slice(&[icmp_type, code, 0, 0]);
+    prefix.extend_from_slice(body);
+    let expected = expected_checksum(&[&prefix, covered_payload])?;
+    let mut diagnostics = Vec::new();
+    let (wire_checksum, materialized) = resolve_u16(
+        name,
+        "checksum",
+        checksum,
+        ValueExpectation::Required(expected),
+        context.mode,
+        &mut diagnostics,
+    )?;
+    prefix[2..4].copy_from_slice(&wire_checksum.to_be_bytes());
+    Ok(Encoded::header(prefix, Box::new(materialize(materialized)))
+        .with_fields(layout(body.len()))
+        .with_diagnostics(diagnostics))
+}
+
+fn decode_icmp<L: Layer + 'static>(
+    name: &'static str,
+    input: Bytes,
+    (code, message): (&'static str, &'static str),
+    checksum_mismatch: impl FnOnce(&[u8]) -> Result<bool, crate::codec::Error>,
+    layout: fn(usize) -> Vec<FieldLayout>,
+    make_layer: impl FnOnce(u8, u8, WireValue<u16>, Bytes) -> L,
+) -> Result<Decoded, crate::codec::Error> {
+    let Some(header) = input.first_chunk::<ICMP_MIN_LEN>() else {
+        return Err(truncated(name, ICMP_MIN_LEN, input.len()));
+    };
+    let body = input.slice(ICMP_MIN_LEN..);
+    let fields = layout(body.len());
+    let diagnostics = checksum_mismatch(&input)?
+        .then(|| Diagnostic::new(Severity::Warning, code, message).at_field("checksum"))
+        .into_iter()
+        .collect();
+    let checksum = WireValue::Exact(u16::from_be_bytes([header[2], header[3]]));
+    Ok(Decoded {
+        layer: Box::new(make_layer(header[0], header[1], checksum, body)),
+        consumed: input.len(),
+        payload_len: 0,
+        next: Vec::new(),
+        fields,
+        diagnostics,
+        stop: true,
+        network: None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Icmpv4Codec;
 
@@ -328,32 +391,18 @@ impl Codec for Icmpv4Codec {
         context: &EncodeContext<'_>,
     ) -> Result<Encoded, crate::codec::Error> {
         let layer = typed_layer::<Icmpv4>(V4_NAME, layer)?;
-        let contribution = ICMP_MIN_LEN
-            .checked_add(layer.body.len())
-            .ok_or_else(|| invalid(V4_NAME, "message length overflow"))?;
-        ensure_encode_budget(V4_NAME, contribution, context)?;
-        let covered_payload = payload_without_padding(V4_NAME, payload, context)?;
-        let mut prefix = Vec::with_capacity(contribution);
-        prefix.extend_from_slice(&[layer.icmp_type, layer.code, 0, 0]);
-        prefix.extend_from_slice(&layer.body);
-        let expected = checksum_parts(&[&prefix, covered_payload]);
-        let mut diagnostics = Vec::new();
-        let (checksum, materialized_checksum) = resolve_u16(
+        encode_icmp(
             V4_NAME,
-            "checksum",
-            &layer.checksum,
-            ValueExpectation::Required(expected),
-            context.mode,
-            &mut diagnostics,
-        )?;
-        {
-            prefix[2..4].copy_from_slice(&checksum.to_be_bytes());
-        }
-        let mut materialized = layer.clone();
-        materialized.checksum = materialized_checksum;
-        Ok(Encoded::header(prefix, Box::new(materialized))
-            .with_fields(icmpv4_layout(layer.body.len()))
-            .with_diagnostics(diagnostics))
+            (layer.icmp_type, layer.code, &layer.checksum, &layer.body),
+            payload,
+            context,
+            icmpv4_layout,
+            |parts| Ok(checksum_parts(parts)),
+            |checksum| Icmpv4 {
+                checksum,
+                ..layer.clone()
+            },
+        )
     }
 
     fn decode(
@@ -361,37 +410,19 @@ impl Codec for Icmpv4Codec {
         input: Bytes,
         _context: &DecodeContext<'_>,
     ) -> Result<Decoded, crate::codec::Error> {
-        let Some(header) = input.first_chunk::<ICMP_MIN_LEN>() else {
-            return Err(truncated(V4_NAME, ICMP_MIN_LEN, input.len()));
-        };
-        let body = input.slice(ICMP_MIN_LEN..);
-        let body_len = body.len();
-        let mut diagnostics = Vec::new();
-        if checksum_parts(&[&input]) != 0 {
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Warning,
-                    ICMPV4_CHECKSUM,
-                    "ICMPv4 checksum mismatch",
-                )
-                .at_field("checksum"),
-            );
-        }
-        Ok(Decoded {
-            layer: Box::new(Icmpv4 {
-                icmp_type: header[0],
-                code: header[1],
-                checksum: WireValue::Exact(u16::from_be_bytes([header[2], header[3]])),
+        decode_icmp(
+            V4_NAME,
+            input,
+            (ICMPV4_CHECKSUM, "ICMPv4 checksum mismatch"),
+            |bytes| Ok(checksum_parts(&[bytes]) != 0),
+            icmpv4_layout,
+            |icmp_type, code, checksum, body| Icmpv4 {
+                icmp_type,
+                code,
+                checksum,
                 body,
-            }),
-            consumed: input.len(),
-            payload_len: 0,
-            next: Vec::new(),
-            fields: icmpv4_layout(body_len),
-            diagnostics,
-            stop: true,
-            network: None,
-        })
+            },
+        )
     }
 
     fn schema(&self) -> Option<&'static crate::layer::Schema> {
@@ -418,37 +449,18 @@ impl Codec for Icmpv6Codec {
         context: &EncodeContext<'_>,
     ) -> Result<Encoded, crate::codec::Error> {
         let layer = typed_layer::<Icmpv6>(V6_NAME, layer)?;
-        let contribution = ICMP_MIN_LEN
-            .checked_add(layer.body.len())
-            .ok_or_else(|| invalid(V6_NAME, "message length overflow"))?;
-        ensure_encode_budget(V6_NAME, contribution, context)?;
-        let covered_payload = payload_without_padding(V6_NAME, payload, context)?;
-        let mut prefix = Vec::with_capacity(contribution);
-        prefix.extend_from_slice(&[layer.icmp_type, layer.code, 0, 0]);
-        prefix.extend_from_slice(&layer.body);
-        let expected = transport_checksum_parts(
+        encode_icmp(
             V6_NAME,
-            context.network_envelope()?,
-            ip_protocol::ICMPV6,
-            &[&prefix, covered_payload],
-        )?;
-        let mut diagnostics = Vec::new();
-        let (checksum, materialized_checksum) = resolve_u16(
-            V6_NAME,
-            "checksum",
-            &layer.checksum,
-            ValueExpectation::Required(expected),
-            context.mode,
-            &mut diagnostics,
-        )?;
-        {
-            prefix[2..4].copy_from_slice(&checksum.to_be_bytes());
-        }
-        let mut materialized = layer.clone();
-        materialized.checksum = materialized_checksum;
-        Ok(Encoded::header(prefix, Box::new(materialized))
-            .with_fields(icmpv6_layout(layer.body.len()))
-            .with_diagnostics(diagnostics))
+            (layer.icmp_type, layer.code, &layer.checksum, &layer.body),
+            payload,
+            context,
+            icmpv6_layout,
+            |parts| transport_checksum_parts(V6_NAME, context.network_envelope()?, ICMPV6, parts),
+            |checksum| Icmpv6 {
+                checksum,
+                ..layer.clone()
+            },
+        )
     }
 
     fn decode(
@@ -456,39 +468,23 @@ impl Codec for Icmpv6Codec {
         input: Bytes,
         context: &DecodeContext<'_>,
     ) -> Result<Decoded, crate::codec::Error> {
-        let Some(header) = input.first_chunk::<ICMP_MIN_LEN>() else {
-            return Err(truncated(V6_NAME, ICMP_MIN_LEN, input.len()));
-        };
-        let body = input.slice(ICMP_MIN_LEN..);
-        let body_len = body.len();
-        let mut diagnostics = Vec::new();
-        if let Some(network) = context.network
-            && transport_checksum_parts(V6_NAME, network, ip_protocol::ICMPV6, &[&input])? != 0
-        {
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Warning,
-                    ICMPV6_CHECKSUM,
-                    "ICMPv6 checksum mismatch",
-                )
-                .at_field("checksum"),
-            );
-        }
-        Ok(Decoded {
-            layer: Box::new(Icmpv6 {
-                icmp_type: header[0],
-                code: header[1],
-                checksum: WireValue::Exact(u16::from_be_bytes([header[2], header[3]])),
+        decode_icmp(
+            V6_NAME,
+            input,
+            (ICMPV6_CHECKSUM, "ICMPv6 checksum mismatch"),
+            |bytes| {
+                context.network.map_or(Ok(false), |net| {
+                    Ok(transport_checksum_parts(V6_NAME, net, ICMPV6, &[bytes])? != 0)
+                })
+            },
+            icmpv6_layout,
+            |icmp_type, code, checksum, body| Icmpv6 {
+                icmp_type,
+                code,
+                checksum,
                 body,
-            }),
-            consumed: input.len(),
-            payload_len: 0,
-            next: Vec::new(),
-            fields: icmpv6_layout(body_len),
-            diagnostics,
-            stop: true,
-            network: None,
-        })
+            },
+        )
     }
 
     fn schema(&self) -> Option<&'static crate::layer::Schema> {

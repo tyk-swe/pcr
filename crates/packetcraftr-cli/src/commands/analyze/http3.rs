@@ -154,13 +154,16 @@ fn run(args: &Args, invocation: &Invocation) -> Result<(), CliError> {
         .finish(&deadline, |event| state.observe(event))
         .map_err(CliError::classified)?;
 
-    if (args.connection.is_some() || args.stream.is_some()) && state.summary.connections == 0 {
+    let truncation = reader.truncation_notice();
+    if (args.connection.is_some() || args.stream.is_some())
+        && state.summary.connections == 0
+        && truncation.is_none()
+    {
         return Err(CliError::new(
             Kind::Usage,
             "selected HTTP/3 connection or stream is not present",
         ));
     }
-    let truncation = reader.truncation_notice();
     state.summary.frames_read = run.frames_read;
     state.summary.input_incomplete = run.input_incomplete() || truncation.is_some();
     state.summary.quic_limit_hits = transport.buffer_limit_hits;

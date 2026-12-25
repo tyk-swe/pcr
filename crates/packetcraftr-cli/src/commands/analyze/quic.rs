@@ -176,7 +176,10 @@ fn finish(
                     .map_err(CliError::into_boundary_error)
             })
             .map_err(CliError::classified)?;
-        if (args.connection.is_some() || args.stream.is_some()) && state.selected == 0 {
+        if (args.connection.is_some() || args.stream.is_some())
+            && state.selected == 0
+            && truncation.is_none()
+        {
             return Err(CliError::from_classification(
                 Classification::new(
                     crate::code::CliStreamNotPresent,

@@ -286,13 +286,15 @@ impl Collection<'_> {
         })
         .map_err(CliError::classified)?;
         invocation.check()?;
+        let truncation = reader.truncation_notice();
         Ok((
             forwarding::SideInput {
                 frames_read: summary.frames_read,
                 observations: collector.into_observations(),
+                input_truncated: truncation.is_some(),
             },
             fingerprint.finish(),
-            reader.truncation_notice(),
+            truncation,
         ))
     }
 }

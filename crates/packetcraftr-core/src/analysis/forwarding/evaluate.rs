@@ -19,6 +19,7 @@ use crate::field;
 pub struct SideInput {
     pub frames_read: u64,
     pub observations: Vec<Observation>,
+    pub input_truncated: bool,
 }
 
 pub fn verify(
@@ -76,6 +77,7 @@ pub fn verify_with_limits(
             .saturating_add(egress.observations.len())
             .saturating_mul(192),
     )?;
+    let input_truncated = ingress.input_truncated || egress.input_truncated;
     let sides = Sided {
         ingress: census(&ingress.observations, ingress.frames_read, check)?,
         egress: census(&egress.observations, egress.frames_read, check)?,
@@ -256,7 +258,7 @@ pub fn verify_with_limits(
     check()?;
     omitted.violations = sink.omitted;
     Ok(Report {
-        verdict: verdict(&sides, &summary),
+        verdict: verdict(&sides, &summary, input_truncated),
         rules: RequestedRules::from_rules(rules),
         assumptions: ASSUMPTIONS,
         sides,
@@ -631,11 +633,12 @@ fn push_bounded<T>(
 }
 
 /// The verdict from complete counters; detail omissions never change it.
-fn verdict(sides: &Sided<SideSummary>, summary: &Summary) -> Verdict {
+fn verdict(sides: &Sided<SideSummary>, summary: &Summary, input_truncated: bool) -> Verdict {
     if summary.checks_violated > 0 {
         return Verdict::Fail;
     }
-    let incomplete = summary.ingress_only > 0
+    let incomplete = input_truncated
+        || summary.ingress_only > 0
         || summary.egress_only > 0
         || summary.ambiguous_groups > 0
         || summary.checks_unevaluable > 0
@@ -686,6 +689,7 @@ mod tests {
             SideInput {
                 frames_read: summary.frames_read,
                 observations: collector.into_observations(),
+                ..SideInput::default()
             },
             0,
             None,
@@ -697,5 +701,103 @@ mod tests {
             .map(|violation| (violation.check.value.as_deref(), violation.count))
             .collect();
         assert_eq!(counts, [(Some("1"), 1), (Some("2"), 1)]);
+    }
+
+    #[test]
+    fn truncated_input_prevents_pass_without_erasing_failures() {
+        let registry = crate::protocol::builtin::registry();
+        let bytes = include_bytes!("../../../../../examples/captures/dns-response.pcap");
+        let collect = |rules: &Rules, side: Side| {
+            let mut reader = Reader::with_limits(bytes.as_slice(), Default::default()).unwrap();
+            let mut collector = super::super::Collector::new(rules, side, 4096);
+            let summary = run(
+                &mut reader,
+                registry.clone(),
+                &Options::default(),
+                |record| {
+                    collector.observe(&record).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (summary.frames_read, collector.into_observations())
+        };
+
+        let pass_rules = Rules::compile(
+            &["udp.destination_port".into()],
+            &["udp.source_port".into()],
+            &[],
+            &registry,
+            1024,
+        )
+        .unwrap();
+        let (in_frames, in_obs) = collect(&pass_rules, Side::Ingress);
+        let (eg_frames, eg_obs) = collect(&pass_rules, Side::Egress);
+
+        let clean = verify(
+            &pass_rules,
+            SideInput {
+                frames_read: in_frames,
+                observations: in_obs.clone(),
+                input_truncated: false,
+            },
+            SideInput {
+                frames_read: eg_frames,
+                observations: eg_obs.clone(),
+                input_truncated: false,
+            },
+            8,
+            None,
+        )
+        .unwrap();
+        assert_eq!(clean.verdict, Verdict::Pass);
+
+        for (ingress_truncated, egress_truncated) in [(true, false), (false, true)] {
+            let recovered = verify(
+                &pass_rules,
+                SideInput {
+                    frames_read: in_frames,
+                    observations: in_obs.clone(),
+                    input_truncated: ingress_truncated,
+                },
+                SideInput {
+                    frames_read: eg_frames,
+                    observations: eg_obs.clone(),
+                    input_truncated: egress_truncated,
+                },
+                8,
+                None,
+            )
+            .unwrap();
+            assert_eq!(recovered.verdict, Verdict::Inconclusive);
+        }
+
+        let fail_rules = Rules::compile(
+            &["udp.destination_port".into()],
+            &[],
+            &["udp.destination_port=1".into()],
+            &registry,
+            1024,
+        )
+        .unwrap();
+        let (in_frames, in_obs) = collect(&fail_rules, Side::Ingress);
+        let (eg_frames, eg_obs) = collect(&fail_rules, Side::Egress);
+        let failed = verify(
+            &fail_rules,
+            SideInput {
+                frames_read: in_frames,
+                observations: in_obs,
+                input_truncated: true,
+            },
+            SideInput {
+                frames_read: eg_frames,
+                observations: eg_obs,
+                input_truncated: false,
+            },
+            8,
+            None,
+        )
+        .unwrap();
+        assert_eq!(failed.verdict, Verdict::Fail);
     }
 }

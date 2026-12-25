@@ -131,8 +131,9 @@ pub(super) fn run(
             &mut sink,
         )
         .map_err(CliError::classified)?;
+    let truncation = reader.truncation_notice();
     // Stream indices are assigned before filtering, including frames without payload.
-    if pass.selected_absent() {
+    if pass.selected_absent() && truncation.is_none() {
         return Err(CliError::stream_not_present(format!(
             "--stream {}:{} is not present",
             selector.transport.as_str(),
@@ -147,7 +148,6 @@ pub(super) fn run(
         .transpose()?
         .unwrap_or_default();
 
-    let truncation = reader.truncation_notice();
     let diagnostics = crate::input::truncation_diagnostics(truncation);
     match format {
         Format::Text => {

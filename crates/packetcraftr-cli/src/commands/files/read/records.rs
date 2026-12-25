@@ -146,8 +146,10 @@ fn run_stream(
                 frames_matched,
                 captured_bytes_read: summary.bytes_read,
             }),
-            Vec::new(),
+            truncation_diagnostics(reader.truncation_notice()),
         ))?;
+    } else {
+        emit_truncation_warning_stderr(reader.truncation_notice())?;
     }
     Ok(())
 }

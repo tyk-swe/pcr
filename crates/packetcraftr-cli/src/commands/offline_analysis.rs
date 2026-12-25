@@ -192,12 +192,13 @@ pub(super) fn inspect_with_budget<C: analysis::Collector>(
             |event| publish(&mut output, event).map_err(CliError::into_boundary_error),
         )
         .map_err(CliError::classified)?;
-    if outcome.selected_absent() {
+    let truncation = reader.truncation_notice();
+    if outcome.selected_absent() && truncation.is_none() {
         return Err(CliError::stream_not_present(
             "selected stream is not present",
         ));
     }
-    Ok((outcome, reader.truncation_notice()))
+    Ok((outcome, truncation))
 }
 
 pub(super) fn require_tcp_stream(

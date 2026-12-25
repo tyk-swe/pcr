@@ -136,8 +136,10 @@ pub(super) fn run(
         )
         .map_err(CliError::classified)?;
 
+    let truncation = reader.truncation_notice();
     if let Some(index) = selected_stream
         && outcome.selected_absent()
+        && truncation.is_none()
     {
         return Err(CliError::stream_not_present(format!(
             "--stream tcp:{index} is not present"
@@ -146,7 +148,6 @@ pub(super) fn run(
 
     let (selected, omitted) = state.counts();
     let summary = output::Summary::from((outcome.summary, &outcome.run, selected, omitted));
-    let truncation = reader.truncation_notice();
     let diagnostics = crate::input::truncation_diagnostics(truncation);
     match format {
         Format::Text => {

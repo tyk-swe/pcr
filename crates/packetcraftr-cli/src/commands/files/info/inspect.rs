@@ -8,6 +8,7 @@ use packetcraftr_core::capture_file::{
     self, Budget, CaptureHeader, Endianness as CoreEndianness, MetadataBlockKind,
     PcapNgOption as CoreOption, RecordKind, Section as CoreSection, SourceTimestamp,
 };
+use packetcraftr_core::error::{Classification, Code, Kind};
 
 use super::output::{
     CaptureFormat, Endianness, EntryStatus, FileEntry, Interface, PcapNgOption, Section,
@@ -19,6 +20,8 @@ use crate::input::{CaptureInfoInput, open_capture_for_info};
 use crate::output::capture::Compression;
 use crate::output::frame::Timestamp;
 use crate::output::hex::compact_hex;
+
+pub(super) const MAX_RETAINED_SECTIONS: usize = 4_096;
 
 pub(super) struct InspectOptions {
     pub header_only: bool,
@@ -142,6 +145,21 @@ pub(super) fn inspect_path(
         let source_timestamp = record.source_timestamp();
         match record.kind {
             RecordKind::Metadata(MetadataBlockKind::Section(section)) => {
+                if sections.len() >= MAX_RETAINED_SECTIONS {
+                    return Err(CliError::from_classification(
+                        Classification::new(
+                            Code::PolicyCaptureStreamLimit,
+                            Kind::Policy,
+                            Some(
+                                "reduce the number of PCAPNG sections or inspect with --header-only",
+                            ),
+                        ),
+                        format!(
+                            "pcapng stream exceeds the retained-section limit of {MAX_RETAINED_SECTIONS}"
+                        ),
+                        Vec::new(),
+                    ));
+                }
                 section_endianness = section.endianness;
                 sections.push(build_section(&section));
             }

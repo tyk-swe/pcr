@@ -47,8 +47,10 @@ impl Generate for CaptureFidelity {
                 "operator and sensor captures cannot both read stdin",
             ));
         }
-        let operator = super::frames::read_frames(invocation, &self.operator, self.limits)?;
-        let sensor = super::frames::read_frames(invocation, &self.sensor, self.limits)?;
+        let operator =
+            super::frames::read_frames(invocation, &self.operator, self.limits, Some("operator"))?;
+        let sensor =
+            super::frames::read_frames(invocation, &self.sensor, self.limits, Some("sensor"))?;
         let report = fidelity::compare(&operator, &sensor);
         let visibility = report
             .visibility_percent()

@@ -7135,8 +7135,12 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 &["analyze", "capture-fidelity", "--allow-truncated"],
             );
             assert!(stdout(&fidelity_recovered).contains("operator_frames=1 sensor_frames=1"));
+            let fidelity_stderr = String::from_utf8_lossy(&fidelity_recovered.stderr);
             assert!(
-                String::from_utf8_lossy(&fidelity_recovered.stderr).contains("capture.truncated")
+                fidelity_stderr.contains("capture.truncated")
+                    && fidelity_stderr.contains("operator: ")
+                    && fidelity_stderr.contains("sensor: "),
+                "expected operator and sensor truncation warnings, got: {fidelity_stderr}"
             );
         }
     }

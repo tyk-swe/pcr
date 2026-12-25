@@ -13,6 +13,7 @@ pub(crate) fn read_frames(
     invocation: &crate::invocation::Invocation,
     path: &Path,
     arguments: OfflineCaptureLimitsArgs,
+    label: Option<&str>,
 ) -> Result<Vec<Frame>, CliError> {
     let max_frames = arguments.max_frames;
     let max_bytes = arguments.max_bytes;
@@ -41,6 +42,13 @@ pub(crate) fn read_frames(
             ));
         }
     }
-    crate::input::emit_truncation_warning_stderr(reader.truncation_notice())?;
+    if let Some(notice) = reader.truncation_notice() {
+        match label {
+            Some(label) => crate::terminal::render_diagnostics_stderr(&[
+                crate::input::labeled_truncation_diagnostic(label, notice),
+            ])?,
+            None => crate::input::emit_truncation_warning_stderr(Some(notice))?,
+        }
+    }
     Ok(frames)
 }

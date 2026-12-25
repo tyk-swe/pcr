@@ -3115,3 +3115,154 @@ fn repeated_no_key_tuple_reuse_evicts_completed_detectors_for_later_keyed_genera
         "expected follow stream to contain decrypted request after repeated no-key tuple reuse"
     );
 }
+
+#[test]
+fn one_sided_keylog_preserves_cross_direction_order_in_follow_after_late_dsb() {
+    let suite_code = 0x1301_u16;
+    let suite = Tls13Suite::from_cipher_suite(suite_code).unwrap();
+    let client_random = [0x91; 32];
+    let server_random = [0x92; 32];
+    let c_hs_secret = Secret(vec![0x51; 32]);
+    let s_hs_secret = Secret(vec![0x52; 32]);
+    let c_app_secret = Secret(vec![0x53; 32]);
+    let s_app_secret = Secret(vec![0x54; 32]);
+
+    let server_keylog = format!(
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&client_random),
+        hex(&s_hs_secret.0),
+        hex(&client_random),
+        hex(&s_app_secret.0),
+    );
+    let client_keylog = format!(
+        "CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}\nCLIENT_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&client_random),
+        hex(&c_hs_secret.0),
+        hex(&client_random),
+        hex(&c_app_secret.0),
+    );
+
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut cap = TcpCaptureBuilder::new(55200, 443);
+    cap.client_data(&client_hello_wire(client_random, vec![suite_code], true));
+    let mut server_flight = server_hello_wire(server_random, suite_code, true);
+    let mut s_hs_plain = handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+    s_hs_plain.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]));
+    server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &s_hs_plain,
+        0,
+    )));
+    cap.server_data(&server_flight);
+    cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0x66; 32]),
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"client-1",
+        0,
+    )));
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"server-1",
+        0,
+    )));
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"client-2",
+        0,
+    )));
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"server-2",
+        0,
+    )));
+    cap.fin();
+
+    // Server secrets arrive first; client secrets arrive in a trailing DSB after all frames.
+    let mut writer = Writer::new(Vec::new(), Format::PcapNg, LinkType::IPV4).unwrap();
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, server_keylog.as_bytes())
+        .unwrap();
+    for frame in &cap.frames {
+        writer.write_frame(frame).unwrap();
+    }
+    writer
+        .write_decryption_secrets(PCAPNG_SECRETS_TYPE_TLS_KEY_LOG, client_keylog.as_bytes())
+        .unwrap();
+    let with_late_client_dsb = writer.into_inner();
+
+    let selector = StreamRef {
+        transport: StreamTransport::Tcp,
+        index: 0,
+    };
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            stream: Some(selector),
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        FollowCollector::new(selector),
+    );
+    let mut reader =
+        Reader::with_limits(Cursor::new(&with_late_client_dsb), Default::default()).unwrap();
+    let mut ordered = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |chunk| {
+                ordered.push((chunk.direction, chunk.bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ordered,
+        vec![
+            (PeerDirection::ClientToServer, b"client-1".to_vec()),
+            (PeerDirection::ServerToClient, b"server-1".to_vec()),
+            (PeerDirection::ClientToServer, b"client-2".to_vec()),
+            (PeerDirection::ServerToClient, b"server-2".to_vec()),
+        ]
+    );
+
+    // When client secrets never arrive, server plaintext is still emitted in order at EOF.
+    let server_only_pcapng = cap.to_pcapng(Some(server_keylog.as_bytes()));
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            stream: Some(selector),
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        FollowCollector::new(selector),
+    );
+    let mut reader =
+        Reader::with_limits(Cursor::new(&server_only_pcapng), Default::default()).unwrap();
+    let mut server_only_ordered = Vec::new();
+    session
+        .run(
+            &mut reader,
+            |_| Ok(()),
+            |chunk| {
+                server_only_ordered.push((chunk.direction, chunk.bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        server_only_ordered,
+        vec![
+            (PeerDirection::ServerToClient, b"server-1".to_vec()),
+            (PeerDirection::ServerToClient, b"server-2".to_vec()),
+        ]
+    );
+}

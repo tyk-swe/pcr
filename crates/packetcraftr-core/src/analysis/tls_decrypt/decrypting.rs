@@ -183,25 +183,45 @@ impl DecryptingState {
             .saturating_add(self.reverse.retained_bytes())
     }
 
+    fn has_any_pending(&self) -> bool {
+        !self.first.pending.is_empty() || !self.reverse.pending.is_empty()
+    }
+
+    fn oldest_pending_side(&self) -> Option<Side> {
+        match (self.first.front_order(), self.reverse.front_order()) {
+            (Some(a), Some(b)) => Some(if a <= b { Side::First } else { Side::Reverse }),
+            (Some(_), None) => Some(Side::First),
+            (None, Some(_)) => Some(Side::Reverse),
+            (None, None) => None,
+        }
+    }
+
     pub(super) fn refresh_keys(
         &mut self,
         keylog: &KeyLog,
         output: &mut Vec<TcpEventRecord>,
     ) -> bool {
-        let first_ready = !self.first.failed && self.first.cipher.refresh_keys(keylog);
-        let reverse_ready = !self.reverse.failed && self.reverse.cipher.refresh_keys(keylog);
-        self.drain_pending(first_ready, reverse_ready, output);
+        let first_updated = !self.first.failed && self.first.cipher.refresh_keys(keylog);
+        let reverse_updated = !self.reverse.failed && self.reverse.cipher.refresh_keys(keylog);
+        if first_updated || reverse_updated {
+            self.drain_pending(output);
+        }
         self.is_complete()
     }
 
     pub(super) fn flush_pending(&mut self, output: &mut Vec<TcpEventRecord>) {
         self.fallback_skip_unkeyed_handshake(output);
-        self.first.drop_pending_and_fail(&self.alpn, output);
-        self.reverse.drop_pending_and_fail(&self.alpn, output);
+        while self.has_any_pending() {
+            self.drain_pending(output);
+            let Some(blocker) = self.oldest_pending_side() else {
+                break;
+            };
+            self.dir_by_side(blocker).failed = true;
+        }
     }
 
     pub(super) fn drop_buffers_on_budget(&mut self, output: &mut Vec<TcpEventRecord>) {
-        self.fallback_skip_unkeyed_handshake(output);
+        self.flush_pending(output);
         if self.first.retained_bytes() > 0 {
             self.first.drop_all_buffers(&self.alpn, output);
         }
@@ -217,38 +237,18 @@ impl DecryptingState {
         if !first_ready && !reverse_ready {
             return false;
         }
-        self.drain_pending(first_ready, reverse_ready, output);
+        self.drain_pending(output);
         true
     }
 
-    fn drain_pending(
-        &mut self,
-        mut first_ready: bool,
-        mut reverse_ready: bool,
-        output: &mut Vec<TcpEventRecord>,
-    ) {
-        loop {
-            let next_side = match (
-                first_ready.then(|| self.first.front_order()).flatten(),
-                reverse_ready.then(|| self.reverse.front_order()).flatten(),
-            ) {
-                (Some(a), Some(b)) => Some(if a <= b { Side::First } else { Side::Reverse }),
-                (Some(_), None) => Some(Side::First),
-                (None, Some(_)) => Some(Side::Reverse),
-                (None, None) => None,
-            };
-            let Some(side) = next_side else {
-                break;
-            };
+    fn drain_pending(&mut self, output: &mut Vec<TcpEventRecord>) {
+        while let Some(side) = self.oldest_pending_side() {
             let blocked = match side {
                 Side::First => self.first.step_pending(&mut self.alpn, output),
                 Side::Reverse => self.reverse.step_pending(&mut self.alpn, output),
             };
             if blocked {
-                match side {
-                    Side::First => first_ready = false,
-                    Side::Reverse => reverse_ready = false,
-                }
+                break;
             }
         }
     }
@@ -273,7 +273,7 @@ impl DecryptingState {
                     if is_terminal(&record.event) {
                         self.dir_by_side(side).closed = true;
                     }
-                    if !self.dir_by_side(side).pending.is_empty() {
+                    if self.has_any_pending() {
                         self.queue_event_on(side, record, output);
                     } else {
                         record.decrypted_tls = true;
@@ -316,7 +316,7 @@ impl DecryptingState {
             TcpEvent::Closed { reset, .. } => {
                 self.reset |= *reset;
                 self.dir_by_side(side).closed = true;
-                if !self.dir_by_side(side).pending.is_empty() {
+                if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
                     record.decrypted_tls = true;
@@ -327,7 +327,7 @@ impl DecryptingState {
             }
             TcpEvent::Evicted { .. } => {
                 self.dir_by_side(side).closed = true;
-                if !self.dir_by_side(side).pending.is_empty() {
+                if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
                     record.decrypted_tls = true;
@@ -337,12 +337,8 @@ impl DecryptingState {
                 Ok(self.is_complete())
             }
             TcpEvent::Gap { .. } => {
-                let dir_ready = {
-                    let dir = self.dir_by_side(side);
-                    !dir.failed && dir.cipher.enable_unkeyed_handshake_skip()
-                };
-                if dir_ready {
-                    self.drain_pending(side == Side::First, side == Side::Reverse, output);
+                if self.has_any_pending() {
+                    self.flush_pending(output);
                 }
                 let alpn = self.alpn.clone();
                 self.dir_by_side(side).drop_all_buffers(&alpn, output);
@@ -352,7 +348,7 @@ impl DecryptingState {
                 Ok(false)
             }
             TcpEvent::Retransmission { .. } => {
-                if !self.dir_by_side(side).pending.is_empty() {
+                if self.has_any_pending() {
                     self.queue_event_on(side, record, output);
                 } else {
                     record.decrypted_tls = true;
@@ -430,7 +426,7 @@ impl DecryptingState {
         if self.dir_by_side(side).failed {
             return;
         }
-        if !self.dir_by_side(side).pending.is_empty() {
+        if self.has_any_pending() {
             self.queue_record_on(side, record, sources, meta, output);
             return;
         }
@@ -456,6 +452,19 @@ impl DecryptingState {
         }
     }
 
+    fn make_pending_room(&mut self, side: Side, charge: usize, output: &mut Vec<TcpEventRecord>) {
+        while self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
+            if self.fallback_skip_unkeyed_handshake(output) {
+                continue;
+            }
+            let Some(blocker) = self.oldest_pending_side() else {
+                break;
+            };
+            self.dir_by_side(blocker).failed = true;
+            self.drain_pending(output);
+        }
+    }
+
     fn queue_record_on(
         &mut self,
         side: Side,
@@ -470,22 +479,54 @@ impl DecryptingState {
             meta,
         };
         let charge = item.charge();
-        if self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
-            if self.fallback_skip_unkeyed_handshake(output) {
-                let PendingDirectionEvent::Record {
-                    record,
-                    sources,
-                    meta,
-                } = item
-                else {
-                    unreachable!("record variant matched");
-                };
-                self.apply_record_on(side, record, sources, meta, output);
-                return;
-            }
-            let alpn = self.alpn.clone();
-            self.dir_by_side(side).drop_pending_and_fail(&alpn, output);
+        self.make_pending_room(side, charge, output);
+        if self.dir_by_side(side).failed || charge > MAX_DIRECTION_BUFFER {
+            self.dir_by_side(side).failed = true;
             return;
+        }
+        if !self.has_any_pending() {
+            let PendingDirectionEvent::Record {
+                record,
+                sources,
+                meta,
+            } = item
+            else {
+                unreachable!("record variant matched");
+            };
+            let outcome = self.dir_by_side(side).cipher.decrypt(&record);
+            match outcome {
+                CipherOutput::ApplicationData(plaintext) => {
+                    if self.alpn.is_none() {
+                        self.alpn = self.dir_by_side(side).cipher.alpn();
+                    }
+                    emit_plaintext(plaintext, sources, &meta, &self.alpn, output);
+                    return;
+                }
+                CipherOutput::Control => {
+                    if self.alpn.is_none() {
+                        self.alpn = self.dir_by_side(side).cipher.alpn();
+                    }
+                    return;
+                }
+                CipherOutput::Failed => {
+                    self.dir_by_side(side).failed = true;
+                    return;
+                }
+                CipherOutput::NeedKey => {
+                    let order = self.alloc_order();
+                    let dir = self.dir_by_side(side);
+                    dir.pending_bytes = dir.pending_bytes.saturating_add(charge);
+                    dir.pending.push_back(QueuedDirectionEvent {
+                        order,
+                        item: PendingDirectionEvent::Record {
+                            record,
+                            sources,
+                            meta,
+                        },
+                    });
+                    return;
+                }
+            }
         }
         let order = self.alloc_order();
         let dir = self.dir_by_side(side);
@@ -496,44 +537,26 @@ impl DecryptingState {
     fn queue_event_on(
         &mut self,
         side: Side,
-        mut record: TcpEventRecord,
+        record: TcpEventRecord,
         output: &mut Vec<TcpEventRecord>,
     ) {
         let item = PendingDirectionEvent::Event(record);
         let charge = item.charge();
-        if self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER {
-            if self.fallback_skip_unkeyed_handshake(output) {
-                let PendingDirectionEvent::Event(mut ev) = item else {
-                    unreachable!("event variant matched");
-                };
-                if !self.dir_by_side(side).pending.is_empty() {
-                    self.queue_event_on(side, ev, output);
-                } else {
-                    ev.decrypted_tls = true;
-                    ev.tls_alpn = self.alpn.clone();
-                    output.push(ev);
-                }
-                return;
-            }
-            let alpn = self.alpn.clone();
-            self.dir_by_side(side).drop_pending_and_fail(&alpn, output);
+        self.make_pending_room(side, charge, output);
+        if !self.has_any_pending()
+            || self.dir_by_side(side).pending_bytes.saturating_add(charge) > MAX_DIRECTION_BUFFER
+        {
             if let PendingDirectionEvent::Event(mut ev) = item {
                 ev.decrypted_tls = true;
-                ev.tls_alpn = alpn;
+                ev.tls_alpn = self.alpn.clone();
                 output.push(ev);
             }
             return;
         }
         let order = self.alloc_order();
         let dir = self.dir_by_side(side);
-        if let PendingDirectionEvent::Event(ev) = item {
-            record = ev;
-            dir.pending_bytes = dir.pending_bytes.saturating_add(charge);
-            dir.pending.push_back(QueuedDirectionEvent {
-                order,
-                item: PendingDirectionEvent::Event(record),
-            });
-        }
+        dir.pending_bytes = dir.pending_bytes.saturating_add(charge);
+        dir.pending.push_back(QueuedDirectionEvent { order, item });
     }
 }
 

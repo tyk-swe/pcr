@@ -7,13 +7,16 @@ use std::io::{self, Write};
 use packetcraftr_core::budget::Interrupted;
 use packetcraftr_core::error::Kind;
 
-use super::format::{Node, format_hex_dump, format_labeled_value, format_value};
+use super::format::{
+    HEX_DUMP_ROW_BYTES, Node, format_labeled_value, format_value, write_hex_dump_row,
+};
 use super::sanitize::{terminal_document, terminal_safe};
 use super::style::{style_document, style_summary_line, style_warning_line};
 use crate::errors::CliError;
 use crate::invocation::{Invocation, Presentation};
 use crate::output::stream::BATCH_BYTES;
 
+#[derive(Debug)]
 pub(crate) enum WriteError {
     Interrupted(Interrupted),
     Write(io::Error),
@@ -76,14 +79,10 @@ pub(crate) fn write_summary_line(
 }
 
 pub(crate) fn emit_stdout_document(invocation: &Invocation, message: &str) -> Result<(), CliError> {
-    Ok(try_emit_stdout_document(invocation, message)?)
-}
-
-pub(crate) fn try_emit_stdout_document(
-    invocation: &Invocation,
-    message: &str,
-) -> Result<(), WriteError> {
-    write_rendered(invocation, &style_document(&terminal_document(message)))
+    Ok(write_rendered(
+        invocation,
+        &style_document(&terminal_document(message)),
+    )?)
 }
 
 pub(crate) fn write_hex_dump(
@@ -91,10 +90,49 @@ pub(crate) fn write_hex_dump(
     bytes: &[u8],
     indent: &str,
 ) -> Result<(), CliError> {
+    Ok(try_write_hex_dump(invocation, bytes, indent)?)
+}
+
+pub(crate) fn try_write_hex_dump(
+    invocation: &Invocation,
+    bytes: &[u8],
+    indent: &str,
+) -> Result<(), WriteError> {
+    write_hex_dump_with(bytes, indent, |chunk| write_rendered(invocation, chunk))
+}
+
+fn write_hex_dump_with<E>(
+    bytes: &[u8],
+    indent: &str,
+    mut write_chunk: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
     if bytes.is_empty() {
         return Ok(());
     }
-    emit_stdout_document(invocation, &format_hex_dump(bytes, indent))
+    let safe_indent = terminal_safe(indent);
+    let row_width = safe_indent.len() + 80;
+    let estimated = bytes
+        .len()
+        .div_ceil(HEX_DUMP_ROW_BYTES)
+        .saturating_mul(row_width);
+    let mut chunk = String::with_capacity(estimated.min(BATCH_BYTES + row_width));
+    for (row_index, row) in bytes.chunks(HEX_DUMP_ROW_BYTES).enumerate() {
+        write_hex_dump_row(
+            &mut chunk,
+            row_index * HEX_DUMP_ROW_BYTES,
+            row,
+            &safe_indent,
+        );
+        chunk.push('\n');
+        if chunk.len() >= BATCH_BYTES {
+            write_chunk(&chunk)?;
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        write_chunk(&chunk)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_labeled_value(
@@ -243,5 +281,60 @@ mod tests {
         hold_line(&mut pending, &exactly_full, || &mut written).unwrap();
         assert_eq!(written.len(), BATCH_BYTES);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn hex_dump_streams_in_bounded_chunks_matching_full_format() {
+        let payload: Vec<u8> = (0..65_536usize).map(|index| (index % 256) as u8).collect();
+        let mut pending = Vec::new();
+        let mut written = Vec::new();
+        let mut chunks = 0usize;
+        let mut max_chunk = 0usize;
+        let mut max_pending_capacity = 0usize;
+
+        write_hex_dump_with(&payload, "  ", |chunk| -> io::Result<()> {
+            chunks += 1;
+            max_chunk = max_chunk.max(chunk.len());
+            hold_line(&mut pending, chunk, || &mut written)?;
+            max_pending_capacity = max_pending_capacity.max(pending.capacity());
+            Ok(())
+        })
+        .unwrap();
+        write_batch(&mut pending, &mut written).unwrap();
+
+        assert!(chunks > 1, "expected multi-chunk streaming, got {chunks}");
+        assert!(
+            max_chunk < BATCH_BYTES + 256,
+            "chunk size {max_chunk} exceeded streaming bound"
+        );
+        assert!(
+            max_pending_capacity < 4 * BATCH_BYTES,
+            "batch buffer grew to {max_pending_capacity} bytes"
+        );
+        let expected = format!(
+            "{}\n",
+            super::super::format::format_hex_dump(&payload, "  ")
+        );
+        assert_eq!(String::from_utf8(written).unwrap(), expected);
+    }
+
+    #[test]
+    fn hex_dump_escapes_indent_and_skips_empty_payload() {
+        let mut calls = 0usize;
+        write_hex_dump_with(&[], "  ", |_| -> io::Result<()> {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+
+        let mut output = String::new();
+        write_hex_dump_with(b"Hi", "  \n\u{1b}[31m", |chunk| -> io::Result<()> {
+            output.push_str(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.starts_with("  \\n\\u{1b}[31m0000  48 69"));
     }
 }

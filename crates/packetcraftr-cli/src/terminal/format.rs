@@ -12,44 +12,48 @@ pub(crate) use node::Node;
 
 use super::sanitize::terminal_safe;
 
-const HEX_DUMP_ROW_BYTES: usize = 16;
+pub(super) const HEX_DUMP_ROW_BYTES: usize = 16;
 const HEX_DUMP_HALF_ROW: usize = 8;
 const INLINE_HEX_MAX_BYTES: usize = 16;
 const INLINE_ARRAY_MAX_WIDTH: usize = 80;
 const INDENT_STEP: usize = 2;
 
-pub(crate) fn format_hex_dump(bytes: &[u8], indent: &str) -> String {
+pub(super) fn write_hex_dump_row(out: &mut String, offset: usize, chunk: &[u8], indent: &str) {
+    let _ = write!(out, "{indent}{offset:04x}  ");
+    for i in 0..HEX_DUMP_ROW_BYTES {
+        if i > 0 {
+            out.push(' ');
+        }
+        if i == HEX_DUMP_HALF_ROW {
+            out.push(' ');
+        }
+        match chunk.get(i) {
+            Some(byte) => {
+                let _ = write!(out, "{byte:02x}");
+            }
+            None => out.push_str("  "),
+        }
+    }
+    out.push_str("  |");
+    out.extend(chunk.iter().map(|&byte| {
+        if matches!(byte, 0x20..=0x7e) {
+            char::from(byte)
+        } else {
+            '.'
+        }
+    }));
+    out.push('|');
+}
+
+#[cfg(test)]
+pub(super) fn format_hex_dump(bytes: &[u8], indent: &str) -> String {
     let rows = bytes.len().div_ceil(HEX_DUMP_ROW_BYTES);
     let mut out = String::with_capacity(rows * (indent.len() + 75));
     for (row_index, chunk) in bytes.chunks(HEX_DUMP_ROW_BYTES).enumerate() {
         if row_index > 0 {
             out.push('\n');
         }
-        let offset = row_index * HEX_DUMP_ROW_BYTES;
-        let _ = write!(out, "{indent}{offset:04x}  ");
-        for i in 0..HEX_DUMP_ROW_BYTES {
-            if i > 0 {
-                out.push(' ');
-            }
-            if i == HEX_DUMP_HALF_ROW {
-                out.push(' ');
-            }
-            match chunk.get(i) {
-                Some(byte) => {
-                    let _ = write!(out, "{byte:02x}");
-                }
-                None => out.push_str("  "),
-            }
-        }
-        out.push_str("  |");
-        out.extend(chunk.iter().map(|&byte| {
-            if matches!(byte, 0x20..=0x7e) {
-                char::from(byte)
-            } else {
-                '.'
-            }
-        }));
-        out.push('|');
+        write_hex_dump_row(&mut out, row_index * HEX_DUMP_ROW_BYTES, chunk, indent);
     }
     out
 }

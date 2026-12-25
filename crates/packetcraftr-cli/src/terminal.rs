@@ -13,15 +13,14 @@ mod text;
 pub(crate) use diagnostics::{
     render_diagnostics_stderr, render_diagnostics_text, write_coded_warning,
 };
-pub(crate) use format::format_hex_dump;
 pub(crate) use sanitize::{escaped, terminal_document, terminal_safe};
 pub(crate) use stderr::{
     emit_stderr_document, emit_stderr_error, emit_stderr_message, emit_stderr_warning,
     report_structured_error,
 };
 pub(crate) use stdout::{
-    WriteError, batched, batched_raw, emit_stdout_document, push_stdout_line,
-    try_emit_stdout_document, write_details, write_hex_dump, write_labeled_value, write_raw_line,
+    WriteError, batched, batched_raw, emit_stdout_document, push_stdout_line, try_write_hex_dump,
+    try_write_stdout_line, write_details, write_hex_dump, write_labeled_value, write_raw_line,
     write_stdout_block, write_stdout_line, write_summary_line, write_warning,
 };
 pub(crate) use table::table_row;

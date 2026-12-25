@@ -580,7 +580,7 @@ fn tls12_https_decrypts_into_http1_for_all_aead_suites() {
     let req = b"GET /tls12 HTTP/1.1\r\nHost: example.test\r\n\r\n";
     let resp = b"HTTP/1.1 204 No Content\r\n\r\n";
 
-    for suite_code in [0xc02f_u16, 0xc030, 0xcca8] {
+    for suite_code in [0x00a0_u16, 0x00a1, 0x00a4, 0x00a5, 0xc02f, 0xc030, 0xcca8] {
         let suite = Tls12Suite::from_cipher_suite(suite_code).unwrap();
         let client_random = [0x12; 32];
         let server_random = [0x34; 32];

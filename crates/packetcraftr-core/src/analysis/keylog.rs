@@ -129,7 +129,7 @@ impl KeyLog {
     pub fn append(&mut self, bytes: &[u8], finish: bool) -> Import {
         let mut result = Import::default();
         for &byte in bytes {
-            if byte == b'\n' {
+            if byte == b'\n' || byte == b'\r' {
                 if !self.discard {
                     self.line(&mut result);
                 }
@@ -277,5 +277,33 @@ mod tests {
             }
         );
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn parses_cr_only_and_crlf_line_endings() {
+        let r1 = [0x01; 32];
+        let r2 = [0x02; 32];
+        let r3 = [0x03; 32];
+        let s1 = [0x11; 32];
+        let s2 = [0x22; 32];
+        let s3 = [0x33; 48];
+        let payload = format!(
+            "CLIENT_TRAFFIC_SECRET_0 {} {}\rSERVER_TRAFFIC_SECRET_0 {} {}\r\nCLIENT_RANDOM {} {}\r",
+            hex(&r1),
+            hex(&s1),
+            hex(&r2),
+            hex(&s2),
+            hex(&r3),
+            hex(&s3),
+        );
+        let mut log = KeyLog::new();
+        let split = payload.find("\r\n").unwrap() + 1;
+        let first = log.append(&payload.as_bytes()[..split], false);
+        let second = log.append(&payload.as_bytes()[split..], true);
+        assert_eq!(first.added + second.added, 3);
+        assert_eq!(first.rejected + second.rejected, 0);
+        assert_eq!(log.get(&r1, Label::ClientTraffic).unwrap().0, s1);
+        assert_eq!(log.get(&r2, Label::ServerTraffic).unwrap().0, s2);
+        assert_eq!(log.get(&r3, Label::ClientRandom).unwrap().0, s3);
     }
 }

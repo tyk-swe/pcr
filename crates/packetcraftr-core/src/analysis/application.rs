@@ -547,6 +547,14 @@ impl TcpStreamFilter {
         let (mut prefix, mut buffered) = self.take_undecided_state(stream, generation);
         match &record.event {
             TcpEvent::Data { bytes, .. } => {
+                if bytes.is_empty() {
+                    self.set_decrypted_decision(
+                        stream,
+                        generation,
+                        DecryptedDecision::Undecided { prefix, buffered },
+                    );
+                    return Vec::new();
+                }
                 let needed = HTTP2_PREFACE.len().saturating_sub(prefix.len());
                 let take = needed.min(bytes.len());
                 prefix.extend_from_slice(&bytes[..take]);
@@ -554,9 +562,6 @@ impl TcpStreamFilter {
                     return self.finalize_sniffed(stream, generation, true, buffered, record);
                 }
                 if !HTTP2_PREFACE.starts_with(&prefix) {
-                    return self.finalize_sniffed(stream, generation, false, buffered, record);
-                }
-                if buffered.len() >= MAX_SNIFF_EVENTS {
                     return self.finalize_sniffed(stream, generation, false, buffered, record);
                 }
                 buffered.push(record.clone());

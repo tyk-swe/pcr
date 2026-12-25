@@ -2499,6 +2499,97 @@ fn split_early_data_http2_preface_is_excluded_from_http1_collector() {
 }
 
 #[test]
+fn one_byte_decrypted_http2_preface_deliveries_wait_for_full_preface_without_alpn() {
+    let suite_code = 0x1301_u16;
+    let suite = Tls13Suite::from_cipher_suite(suite_code).unwrap();
+    let client_random = [0x81; 32];
+    let server_random = [0x82; 32];
+    let c_hs_secret = Secret(vec![0x61; 32]);
+    let s_hs_secret = Secret(vec![0x62; 32]);
+    let c_app_secret = Secret(vec![0x63; 32]);
+    let s_app_secret = Secret(vec![0x64; 32]);
+
+    // App-only keylog leaves ALPN unknown so TcpStreamFilter must sniff the 24-byte preface.
+    let app_only_keylog = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        hex(&client_random),
+        hex(&c_app_secret.0),
+        hex(&client_random),
+        hex(&s_app_secret.0),
+    );
+    let mut c_hs = Tls13Cipher::new(suite, &c_hs_secret).unwrap();
+    let mut s_hs = Tls13Cipher::new(suite, &s_hs_secret).unwrap();
+    let mut c_app = Tls13Cipher::new(suite, &c_app_secret).unwrap();
+    let mut s_app = Tls13Cipher::new(suite, &s_app_secret).unwrap();
+
+    let mut cap = TcpCaptureBuilder::new(55300, 443);
+    cap.client_data(&client_hello_wire(client_random, vec![suite_code], true));
+    let mut server_flight = server_hello_wire(server_random, suite_code, true);
+    let mut s_hs_plain = handshake_msg(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+    s_hs_plain.extend_from_slice(&handshake_msg(HANDSHAKE_FINISHED, &[0x55; 32]));
+    server_flight.extend_from_slice(&tls_record_wire(&s_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &s_hs_plain,
+        0,
+    )));
+    cap.server_data(&server_flight);
+    cap.client_data(&tls_record_wire(&c_hs.encrypt_record(
+        CONTENT_TYPE_HANDSHAKE,
+        &handshake_msg(HANDSHAKE_FINISHED, &[0x66; 32]),
+        0,
+    )));
+
+    // Send the 24-byte HTTP/2 client preface as 24 separate 1-byte TLS records.
+    for byte in b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" {
+        cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+            CONTENT_TYPE_APPLICATION_DATA,
+            std::slice::from_ref(byte),
+            0,
+        )));
+    }
+    cap.client_data(&tls_record_wire(&c_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+        0,
+    )));
+    cap.server_data(&tls_record_wire(&s_app.encrypt_record(
+        CONTENT_TYPE_APPLICATION_DATA,
+        b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+        0,
+    )));
+    cap.fin();
+    let pcapng = cap.to_pcapng(Some(app_only_keylog.as_bytes()));
+
+    let http_collector = HttpCollector::new(AppLimits::default(), [80, 8080], 1024 * 1024).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        http_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let outcome = session.run(&mut reader, |_| Ok(()), |_| Ok(())).unwrap();
+    assert_eq!(outcome.summary.messages, 0);
+    assert_eq!(outcome.summary.malformed_messages, 0);
+
+    let h2_collector =
+        Http2Collector::new(AppLimits::default(), [80, 8080], Http2Limits::default()).unwrap();
+    let session = Session::new(
+        builtin::registry(),
+        SessionOptions {
+            decrypt_tls: true,
+            ..SessionOptions::default()
+        },
+        h2_collector,
+    );
+    let mut reader = Reader::with_limits(Cursor::new(&pcapng), Default::default()).unwrap();
+    let outcome = session.run(&mut reader, |_| Ok(()), |_| Ok(())).unwrap();
+    assert!(outcome.summary.frames >= 2);
+}
+
+#[test]
 fn app_only_keylog_http1_stream_is_excluded_from_http2_collector() {
     let req = b"GET /app-only-h1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
     let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

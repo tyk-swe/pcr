@@ -9166,6 +9166,38 @@ fn generate_commands_emit_structured_output_format_errors() {
             .is_some_and(|message| message.contains("files scrub")),
         "{envelope}"
     );
+
+    let bounded_args = [
+        "--output",
+        "json",
+        "analyze",
+        "capture-diff",
+        "a.pcap",
+        "b.pcap",
+        "--max-duration-ms",
+        "1",
+    ];
+    let output = run(&bounded_args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "cli.output_format");
+
+    let timed_ndjson_args = [
+        "--output",
+        "ndjson",
+        "--output-timeout-ms",
+        "50",
+        "network",
+        "preflight",
+    ];
+    let output = run(&timed_ndjson_args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let record: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(record["event"], "error");
+    assert_eq!(record["error"]["code"], "cli.output_format");
 }
 
 #[test]

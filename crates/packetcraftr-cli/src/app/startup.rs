@@ -10,7 +10,7 @@ use super::cli::{self, Context, MachineFormat, Parsed};
 use crate::commands::Launch;
 use crate::errors::{CliError, exit_code_for};
 use crate::output;
-use crate::publication::{emit_json, write_unattributed_error};
+use crate::publication::{emit_json, output_timeout, write_unattributed_error};
 use crate::terminal::{
     emit_stderr_document, emit_stderr_error, emit_stdout_document, report_structured_error,
     terminal_document,
@@ -102,9 +102,12 @@ fn parse_error_exit(context: &Context, error: &clap::Error) -> ExitCode {
                     invocation,
                     &output::envelope::Envelope::<()>::error(context.command, error.output_error()),
                 ),
-                MachineFormat::Ndjson => {
-                    write_unattributed_error(invocation, context.command, error.output_error())
-                }
+                MachineFormat::Ndjson => write_unattributed_error(
+                    invocation,
+                    context.command,
+                    error.output_error(),
+                    output_timeout(None),
+                ),
             },
             emit_stderr_error,
         );

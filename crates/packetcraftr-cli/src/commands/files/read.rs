@@ -99,6 +99,7 @@ pub(super) fn run(
         filter,
         normalize,
         dissect,
+        no_dissect,
         tree,
         decode,
     } = arguments;
@@ -106,23 +107,14 @@ pub(super) fn run(
     let bounds = epoch.resolve()?;
     let selection = selection.resolve()?;
     validate_dissect_format(dissect, format)?;
-    if tree.tree && !dissect {
-        return Err(CliError::from_classification(
-            Classification::new(
-                crate::code::CliTreeRequiresDissect,
-                Kind::Usage,
-                Some("add --dissect to show each frame's layers as a tree"),
-            ),
-            "--tree requires --dissect",
-            Vec::new(),
-        ));
-    }
     tree.validate_format(format)?;
     let capture_output = CaptureOutput::resolve(normalize, format)?;
+    let should_dissect =
+        dissect || tree.tree || (format == Format::Text && !no_dissect && capture_output.is_none());
     let registry = decode.registry()?;
     let decoding = prepare_decoding(
         filter.as_deref(),
-        dissect,
+        should_dissect,
         &registry,
         limits.reader_bounds().max_frame_bytes,
     )?;

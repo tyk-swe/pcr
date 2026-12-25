@@ -13,7 +13,7 @@ mod text;
 pub(crate) use diagnostics::{
     render_diagnostics_stderr, render_diagnostics_text, write_coded_warning,
 };
-pub(crate) use sanitize::{escaped, push_terminal_safe, terminal_document};
+pub(crate) use sanitize::{escaped, push_terminal_safe, terminal_document, terminal_safe};
 pub(crate) use stderr::{
     emit_stderr_document, emit_stderr_error, emit_stderr_message, emit_stderr_warning,
     report_structured_error,

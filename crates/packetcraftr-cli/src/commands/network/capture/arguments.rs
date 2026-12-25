@@ -93,7 +93,7 @@ pub(crate) struct Args {
     #[command(flatten)]
     pub(crate) tree: TreeArgs,
     /// Select a registered field per matched frame; repeat to preserve column order.
-    #[arg(long = "field", value_name = "PATH", conflicts_with = "dissect")]
+    #[arg(long = "field", value_name = "PATH", conflicts_with_all = ["dissect", "tree"])]
     pub(crate) fields: Vec<String>,
     #[arg(long, default_value_t = field_projection::DEFAULT_MAX_BYTES, help = field_projection::MAX_BYTES_HELP)]
     pub(crate) max_projection_bytes: usize,

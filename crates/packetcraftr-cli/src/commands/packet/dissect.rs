@@ -21,7 +21,7 @@ use crate::filtering::{self, Capabilities};
 use crate::input::{
     InputKind, hex_text_limit, missing_input_error, read_bounded_file, read_stdin_bounded,
 };
-use crate::packet_text::{FieldTree, render_fields};
+use crate::packet_text::{FieldTree, render_fields, summarize_layer};
 use crate::publication::{emit_published, write_hex_line, write_raw};
 use crate::terminal::{
     emit_stderr_message, render_diagnostics_text, write_stdout_line, write_summary_line,
@@ -212,8 +212,16 @@ fn render_text(
             })?;
         }
         None => {
-            for (index, layer) in decoded.packet.iter().enumerate() {
-                write_stdout_line(invocation, format_args!("{index}: {}", layer.protocol_id()))?;
+            for (index, layer) in packet.layers.iter().enumerate() {
+                match summarize_layer(layer) {
+                    Some(summary) => write_stdout_line(
+                        invocation,
+                        format_args!("{index}: {} {summary}", layer.protocol),
+                    )?,
+                    None => {
+                        write_stdout_line(invocation, format_args!("{index}: {}", layer.protocol))?;
+                    }
+                }
             }
             render_fields(invocation, &packet, presentation)?;
         }

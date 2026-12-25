@@ -17,6 +17,12 @@ const NAMES: &[(LinkType, &str, &[&str])] = &[
     (LinkType::LINUX_SLL2, "linux-sll2", &["sll2"]),
 ];
 
+pub(crate) fn display_name(link_type: LinkType) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find_map(|&(candidate, name, _)| (candidate == link_type).then_some(name))
+}
+
 pub(crate) fn names_help() -> String {
     let mut text = String::from("by name or number: ");
     for (index, &(link_type, name, _)) in NAMES.iter().enumerate() {
@@ -85,5 +91,14 @@ mod tests {
         ] {
             assert_eq!(parse(name).unwrap(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn display_name_returns_canonical_name_or_none() {
+        assert_eq!(display_name(LinkType::ETHERNET), Some("ethernet"));
+        assert_eq!(display_name(LinkType::IPV4), Some("ipv4"));
+        assert_eq!(display_name(LinkType::IPV6), Some("ipv6"));
+        assert_eq!(display_name(LinkType::LINUX_SLL2), Some("linux-sll2"));
+        assert_eq!(display_name(LinkType(9999)), None);
     }
 }

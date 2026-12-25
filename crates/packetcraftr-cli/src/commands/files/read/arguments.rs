@@ -19,7 +19,8 @@ pub(crate) const AFTER_LONG_HELP: &str = r"Examples:
   packetcraftr --output pcapng files read - --normalize --filter 'udp' < capture.pcap > selected.pcapng
   packetcraftr files read capture.pcapng --start-epoch 1700000000.5 --stop-epoch 1700000060
   packetcraftr files read capture.pcapng --frames 1-100,250,300- --every 5
-  packetcraftr files read capture.pcapng --filter 'dns' --dissect --tree
+  packetcraftr files read capture.pcapng --filter 'dns' --tree
+  packetcraftr files read capture.pcapng --no-dissect
 
 Selection (--start-epoch/--stop-epoch, --frames, --every, --filter) preserves
 one-based source frame numbers; skipped frames still count toward --max-frames
@@ -47,7 +48,7 @@ See `packetcraftr reference topics filters` for the --filter language.";
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// Select a registered field; repeat to preserve the requested column order.
-    #[arg(long = "field", value_name = "PATH", conflicts_with_all = ["normalize", "dissect", "tree"])]
+    #[arg(long = "field", value_name = "PATH", conflicts_with_all = ["normalize", "dissect", "no_dissect", "tree"])]
     pub(crate) fields: Vec<String>,
     #[arg(long, default_value_t = field_projection::DEFAULT_MAX_BYTES, help = field_projection::MAX_BYTES_HELP)]
     pub(crate) max_projection_bytes: usize,
@@ -70,8 +71,11 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) normalize: bool,
     /// Include each frame's dissected layer stack in the output.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_dissect")]
     pub(crate) dissect: bool,
+    /// Skip protocol dissection in text output and print only frame metadata.
+    #[arg(long, conflicts_with_all = ["dissect", "tree"])]
+    pub(crate) no_dissect: bool,
     #[command(flatten)]
     pub(crate) tree: TreeArgs,
     #[command(flatten)]

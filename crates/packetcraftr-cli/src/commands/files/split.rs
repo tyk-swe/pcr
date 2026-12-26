@@ -71,7 +71,7 @@ impl Write for StagedChunkWriter {
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn slot_path(base: &Path, slot: usize) -> Result<PathBuf, CliError> {

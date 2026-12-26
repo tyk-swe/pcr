@@ -721,7 +721,7 @@ impl DetectingState {
                                 }
                                 Handshake::ServerHello(hello) => {
                                     if !hello.is_hello_retry_request {
-                                        self.client_side.get_or_insert(side.other());
+                                        self.client_side.get_or_insert_with(|| side.other());
                                         self.server_random = Some(hello.random);
                                         self.selected_version = Some(hello.selected_version);
                                         self.cipher_suite = Some(hello.cipher_suite);

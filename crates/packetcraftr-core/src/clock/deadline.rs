@@ -123,7 +123,7 @@ impl Deadline {
         let actual = self
             .elapsed_at((self.now)())?
             .checked_add(additional)
-            .ok_or(self.overflow_error())?;
+            .ok_or_else(|| self.overflow_error())?;
         self.check_elapsed(actual)
     }
 
@@ -134,7 +134,7 @@ impl Deadline {
         let elapsed = self.elapsed_at(now)?;
         let actual = elapsed
             .checked_add(prospective)
-            .ok_or(self.overflow_error())?;
+            .ok_or_else(|| self.overflow_error())?;
         self.check_elapsed(actual)?;
         self.accounted = elapsed;
         self.baseline = now;
@@ -144,7 +144,7 @@ impl Deadline {
     fn elapsed_at(&self, now: Instant) -> Result<Duration, DeadlineExceeded> {
         self.accounted
             .checked_add(now.duration_since(self.baseline))
-            .ok_or(self.overflow_error())
+            .ok_or_else(|| self.overflow_error())
     }
 
     fn overflow_error(&self) -> DeadlineExceeded {
@@ -221,7 +221,7 @@ impl Deadline {
         self.accounted = self
             .accounted
             .checked_add(phase_elapsed)
-            .ok_or(self.overflow_error())?;
+            .ok_or_else(|| self.overflow_error())?;
         self.baseline = now;
         self.check_elapsed(self.accounted)
     }

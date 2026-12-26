@@ -108,13 +108,13 @@ impl Head {
                 length = Some(parsed);
             }
         }
-        Ok(length
-            .map(Body::Length)
-            .unwrap_or(if self.status().is_some() {
+        Ok(length.map(Body::Length).unwrap_or_else(|| {
+            if self.status().is_some() {
                 Body::Close
             } else {
                 Body::None
-            }))
+            }
+        }))
     }
 }
 /// Parses a complete header block and validates terminated lines as they arrive.

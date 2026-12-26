@@ -79,7 +79,7 @@ pub(in crate::platform) fn snapshot() -> Result<Vec<interface::Info>, native::Er
                                     if ip.is_ipv4() { 32 } else { 128 }
                                 } else {
                                     sockaddr_prefix(entry.ifa_netmask, ip)
-                                        .unwrap_or(if ip.is_ipv4() { 32 } else { 128 })
+                                        .unwrap_or_else(|| if ip.is_ipv4() { 32 } else { 128 })
                                 };
                                 let assigned = interface::Address {
                                     address: ip,

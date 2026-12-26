@@ -23,6 +23,7 @@ redundant_closure_for_method_calls = "warn"
 needless_raw_string_hashes = "warn"
 items_after_statements = "warn"
 match_same_arms = "warn"
+or_fun_call = "warn"
 mod_module_files = "deny"
 wildcard_imports = "deny"
 

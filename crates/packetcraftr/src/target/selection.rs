@@ -117,7 +117,7 @@ impl FromStr for Network {
                 prefix.parse::<u8>().map_err(|_| invalid())
             })
             .transpose()?
-            .unwrap_or(if address.is_ipv4() { 32 } else { 128 });
+            .unwrap_or_else(|| if address.is_ipv4() { 32 } else { 128 });
         Self::new(address, prefix)
     }
 }

@@ -399,7 +399,7 @@ impl<W: Write> Writer<W> {
         let length = section.map_or(28, |section| section.raw.len());
         check_block_size(length, self.max_size, "pcapng section header")?;
         let metadata = self.metadata.after(length, ReaderLimits::default())?;
-        let endianness = section.map_or(self.endianness(), |section| section.endianness);
+        let endianness = section.map_or_else(|| self.endianness(), |section| section.endianness);
         self.write_output(|inner| write_section(inner, endianness, section))?;
         self.state = WriterState::PcapNg {
             endianness,

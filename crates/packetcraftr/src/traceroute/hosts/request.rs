@@ -242,7 +242,7 @@ impl Request {
     pub(super) fn host_probe_cap(&self) -> Result<usize, Error> {
         self.hop_count()
             .checked_mul(usize::try_from(self.probes_per_hop).unwrap_or(usize::MAX))
-            .ok_or(overflow("probes"))
+            .ok_or_else(|| overflow("probes"))
     }
 }
 

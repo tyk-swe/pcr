@@ -61,7 +61,7 @@ pub(super) fn decompress(
                     return Err(Error::PointerLoop { offset: pointer });
                 }
                 visited.push(pointer);
-                resume.get_or_insert(cursor.saturating_add(2));
+                resume.get_or_insert_with(|| cursor.saturating_add(2));
                 cursor = pointer;
             }
             0 => {

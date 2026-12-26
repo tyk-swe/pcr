@@ -316,9 +316,10 @@ impl Current {
         {
             Some(lower) => then(lower),
             None => Mode::Upward {
-                next: self
-                    .anchor
-                    .map_or(u16::from(request.first_hop), |anchor| u16::from(anchor) + 1),
+                next: self.anchor.map_or_else(
+                    || u16::from(request.first_hop),
+                    |anchor| u16::from(anchor) + 1,
+                ),
             },
         }
     }

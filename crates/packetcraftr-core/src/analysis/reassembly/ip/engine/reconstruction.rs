@@ -21,7 +21,7 @@ pub(super) fn reconstructed_length(
     };
     prefix
         .checked_add(payload_length)
-        .ok_or(Malformed::OffsetOverflow.into())
+        .ok_or_else(|| Malformed::OffsetOverflow.into())
 }
 
 pub(super) fn reconstruct_bytes(
@@ -175,7 +175,7 @@ fn payload_length(payload: [&[u8]; 3]) -> Result<usize, Error> {
     payload
         .iter()
         .try_fold(0usize, |total, part| total.checked_add(part.len()))
-        .ok_or(Malformed::OffsetOverflow.into())
+        .ok_or_else(|| Malformed::OffsetOverflow.into())
 }
 
 fn reconstruct_ipv4(

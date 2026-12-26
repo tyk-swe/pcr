@@ -149,7 +149,7 @@ impl StagedFile {
         let requested = destination
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
         Self::stage_in(invocation, destination, publication, || {
             platform::Directory::open(requested)
         })

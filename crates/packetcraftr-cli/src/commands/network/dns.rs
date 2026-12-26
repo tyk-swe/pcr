@@ -193,7 +193,7 @@ fn prepare_requests(
         packetcraftr::dns::TransportMode::UdpThenTcp
     };
     // Independent random ports per question retain anti-spoofing entropy.
-    let pinned_source_port = arguments.source_port.or(arguments.tcp.then_some(0));
+    let pinned_source_port = arguments.source_port.or_else(|| arguments.tcp.then_some(0));
     let limits = packetcraftr::dns::Limits {
         message: packetcraftr::dns::MessageLimits {
             max_message_bytes: arguments.max_message_bytes,

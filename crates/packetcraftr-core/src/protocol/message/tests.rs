@@ -161,14 +161,11 @@ fn mqtt_fields_are_editable() {
         .unwrap();
     decoded
         .layer
-        .set_field(
-            "topic",
-            crate::field::Value::Bytes(Bytes::from_static(b"next")),
-        )
+        .set_field("topic", field::Value::Bytes(Bytes::from_static(b"next")))
         .unwrap();
     assert_eq!(
         decoded.layer.field("topic"),
-        Some(crate::field::Value::Bytes(Bytes::from_static(b"next")))
+        Some(field::Value::Bytes(Bytes::from_static(b"next")))
     );
 }
 
@@ -472,7 +469,7 @@ fn dnp3_header_fields_follow_present_headers() {
 fn ipv6_ospf_survives_authentication_header() {
     let registry = builtin::registry();
     let mut packet = Packet::default();
-    packet.push(crate::protocol::link::Ethernet::default());
+    packet.push(Ethernet::default());
     packet.push(crate::protocol::network::Ipv6 {
         source: "2001:db8::1".parse().unwrap(),
         destination: "2001:db8::2".parse().unwrap(),
@@ -483,8 +480,7 @@ fn ipv6_ospf_survives_authentication_header() {
     let built = crate::build::Builder::new(registry.clone())
         .build(packet, Addresses::default(), Default::default())
         .unwrap();
-    let frame =
-        crate::frame::Frame::new(None, crate::frame::LinkType::ETHERNET, built.bytes).unwrap();
+    let frame = Frame::new(None, LinkType::ETHERNET, built.bytes).unwrap();
     let decoded = crate::decode::Dissector::new(registry)
         .decode(frame, Default::default())
         .unwrap();
@@ -502,9 +498,9 @@ fn ipv6_ospf_survives_authentication_header() {
 fn coalesced_messages_preserve_tail() {
     let registry = builtin::registry();
     let mut packet = Packet::default();
-    packet.push(crate::protocol::link::Ethernet::default());
-    packet.push(crate::protocol::network::Ipv4::default());
-    packet.push(crate::protocol::transport::Tcp {
+    packet.push(Ethernet::default());
+    packet.push(Ipv4::default());
+    packet.push(Tcp {
         destination_port: 1883,
         ..Default::default()
     });
@@ -514,9 +510,7 @@ fn coalesced_messages_preserve_tail() {
     let built = builder
         .build(packet, Addresses::default(), Default::default())
         .unwrap();
-    let frame =
-        crate::frame::Frame::new(None, crate::frame::LinkType::ETHERNET, built.bytes.clone())
-            .unwrap();
+    let frame = Frame::new(None, LinkType::ETHERNET, built.bytes.clone()).unwrap();
     let decoded = crate::decode::Dissector::new(registry)
         .decode(frame, Default::default())
         .unwrap();
@@ -543,16 +537,14 @@ fn captures_rebuild_from_editable_documents() {
     for entry in manifest["protocols"].as_array().unwrap() {
         let name = entry["protocol"].as_str().unwrap();
         let registry = std::sync::Arc::new(
-            crate::protocol::builtin::registry_with(|builder| {
+            builtin::registry_with(|builder| {
                 if let Some(binding) = entry["decode_as"].as_str() {
                     let (selector, child) = binding.split_once(':').unwrap();
                     let port = selector.split_once('=').unwrap().1.parse::<u64>().unwrap();
                     builder.replace_binding(
                         "udp",
                         port,
-                        crate::protocol::BuiltinProtocol::from_name(child)
-                            .unwrap()
-                            .as_str(),
+                        BuiltinProtocol::from_name(child).unwrap().as_str(),
                         crate::registry::Priority::Primary,
                     )?;
                 }
@@ -579,11 +571,11 @@ fn captures_rebuild_from_editable_documents() {
             "{name}: {:?}",
             decoded.diagnostics
         );
-        let doc = crate::document::Packet::from_packet(&decoded.packet);
+        let doc = document::Packet::from_packet(&decoded.packet);
         let json = serde_json::to_vec(&doc).unwrap();
-        let doc = crate::document::Packet::parse(
+        let doc = document::Packet::parse(
             std::str::from_utf8(&json).unwrap(),
-            crate::document::Format::Json,
+            document::Format::Json,
             json.len(),
         )
         .unwrap();
@@ -614,7 +606,7 @@ fn ber_extensions_preserve_wire_bytes() {
     assert_eq!(decoded.layer.protocol_id().as_str(), "raw");
     assert_eq!(
         decoded.layer.field("bytes"),
-        Some(crate::field::Value::Bytes(bytes))
+        Some(field::Value::Bytes(bytes))
     );
     round_trip("coap", &[0x40, 1, 0, 1, 0xb1, b'x', 0x01, b'y']);
     round_trip("cdp", &[2, 180, 253, 99, 0, 99, 0, 5, 128]);
@@ -913,22 +905,19 @@ fn udp_build_respects_registry_bindings() {
 
 #[test]
 fn sip_framing_skips_stream_keepalives() {
-    let mut framer =
-        crate::protocol::framing::Framer::new(crate::protocol::framing::Framing::Sip, "sip");
+    let mut framer = Framer::new(crate::protocol::framing::Framing::Sip, "sip");
     assert_eq!(
         framer
             .progress(b"\r\nOPTIONS sip:service SIP/2.0\r\n", 65536)
             .unwrap(),
         crate::protocol::framing::Progress::Skip(2)
     );
-    let mut framer =
-        crate::protocol::framing::Framer::new(crate::protocol::framing::Framing::Sip, "sip");
+    let mut framer = Framer::new(crate::protocol::framing::Framing::Sip, "sip");
     assert_eq!(
         framer.progress(b"\r", 65536).unwrap(),
         crate::protocol::framing::Progress::Incomplete
     );
-    let mut framer =
-        crate::protocol::framing::Framer::new(crate::protocol::framing::Framing::Rtsp, "rtsp");
+    let mut framer = Framer::new(crate::protocol::framing::Framing::Rtsp, "rtsp");
     assert_ne!(
         framer.progress(b"\r\n", 65536).unwrap(),
         crate::protocol::framing::Progress::Skip(2)
@@ -937,8 +926,7 @@ fn sip_framing_skips_stream_keepalives() {
 
 #[test]
 fn sip_tcp_still_requires_content_length() {
-    let mut framer =
-        crate::protocol::framing::Framer::new(crate::protocol::framing::Framing::Sip, "sip");
+    let mut framer = Framer::new(crate::protocol::framing::Framing::Sip, "sip");
     assert!(
         framer
             .progress(b"OPTIONS sip:service SIP/2.0\r\n\r\n", 65536)
@@ -976,7 +964,7 @@ fn ospfv2_preserves_authentication_digest() {
         .decode(
             Bytes::copy_from_slice(&wire),
             &DecodeContext {
-                parent: Some(crate::protocol::BuiltinProtocol::Ipv4.id()),
+                parent: Some(BuiltinProtocol::Ipv4.id()),
                 registry: &registry,
                 network: None,
                 hop_limit: None,
@@ -1429,7 +1417,7 @@ fn radius_padding_is_separate_from_attributes() {
         .decode(
             Bytes::copy_from_slice(&wire),
             &DecodeContext {
-                parent: Some(crate::protocol::BuiltinProtocol::Udp.id()),
+                parent: Some(BuiltinProtocol::Udp.id()),
                 registry: &registry,
                 network: None,
                 hop_limit: None,
@@ -1810,13 +1798,9 @@ fn folded_sip_rtsp_headers_preserve_framing() {
         let wire = format!("{start}\r\nSubject: a\r\n b\r\nContent-Length:\r\n\t4\r\n\r\nbody");
         builder_round_trip(name, wire.as_bytes());
         for split in 1..wire.len() {
-            let mut framer = crate::protocol::framing::Framer::new(
-                crate::protocol::BuiltinProtocol::from_name(name)
-                    .unwrap()
-                    .framing(),
-                crate::protocol::BuiltinProtocol::from_name(name)
-                    .unwrap()
-                    .as_str(),
+            let mut framer = Framer::new(
+                BuiltinProtocol::from_name(name).unwrap().framing(),
+                BuiltinProtocol::from_name(name).unwrap().as_str(),
             );
             assert_eq!(
                 framer.progress(&wire.as_bytes()[..split], 65536).unwrap(),
@@ -2302,7 +2286,7 @@ fn non_lacp_slow_protocols_remain_opaque() {
             .decode(
                 Bytes::copy_from_slice(wire),
                 &DecodeContext {
-                    parent: Some(crate::protocol::BuiltinProtocol::Ethernet.id()),
+                    parent: Some(BuiltinProtocol::Ethernet.id()),
                     registry: &registry,
                     network: None,
                     hop_limit: None,

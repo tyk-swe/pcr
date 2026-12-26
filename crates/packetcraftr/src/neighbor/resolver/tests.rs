@@ -989,14 +989,14 @@ fn active_resolver_honors_injected_virtual_clock_for_attempt_expiry() {
 
     #[derive(Clone)]
     struct SteppingClock {
-        base: std::time::Instant,
+        base: Instant,
         millis: Arc<AtomicU64>,
     }
 
     impl Clock for SteppingClock {
         type Error = std::convert::Infallible;
 
-        fn now(&self) -> std::time::Instant {
+        fn now(&self) -> Instant {
             self.base + Duration::from_millis(self.millis.load(Ordering::SeqCst))
         }
 

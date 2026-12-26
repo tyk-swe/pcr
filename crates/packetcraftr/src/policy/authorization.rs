@@ -552,10 +552,7 @@ mod tests {
             error.classification().code.as_str(),
             "io.hostname_resolution"
         );
-        assert_eq!(
-            error.classification().kind,
-            packetcraftr_core::error::Kind::Io
-        );
+        assert_eq!(error.classification().kind, Kind::Io);
         assert_eq!(error.causes(), ["resolver unavailable"]);
         assert_eq!(
             error.source().map(ToString::to_string).as_deref(),

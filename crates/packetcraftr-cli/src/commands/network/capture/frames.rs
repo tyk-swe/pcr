@@ -212,7 +212,7 @@ fn emit_frame<W: io::Write>(
                 )
             }
             Format::Ndjson => {
-                crate::output::frame::BorrowedRecord::try_from((source_frame, frame, &decoded))
+                output::frame::BorrowedRecord::try_from((source_frame, frame, &decoded))
                     .map_err(CliError::classified)
                     .and_then(|record| {
                         stream
@@ -245,7 +245,7 @@ fn emit_frame<W: io::Write>(
         Format::Hex => output::frame::Captured::try_from(frame)
             .map_err(CliError::classified)
             .and_then(|frame| write_hex_line(frame.bytes())),
-        Format::Ndjson => crate::output::frame::Record::try_from((source_frame, frame))
+        Format::Ndjson => output::frame::Record::try_from((source_frame, frame))
             .map_err(CliError::classified)
             .and_then(|record| {
                 stream

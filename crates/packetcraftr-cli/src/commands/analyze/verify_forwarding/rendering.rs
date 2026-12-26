@@ -74,7 +74,7 @@ pub(super) fn render(
             if format == Format::Json {
                 let envelope = invocation.decorate(output::envelope::Envelope::published(
                     output::contract::Command::VerifyForwarding,
-                    crate::output::envelope::Published::new(document, diagnostics),
+                    Published::new(document, diagnostics),
                 ));
                 // Measure the complete pretty-printed envelope and reserve the final newline.
                 crate::publication::bounded_json_len(

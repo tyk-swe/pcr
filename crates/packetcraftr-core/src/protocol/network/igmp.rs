@@ -79,7 +79,7 @@ reflective_layer! {
 pub(crate) struct IgmpCodec;
 
 impl Codec for IgmpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &igmp_schema().protocol
     }
 

@@ -68,7 +68,7 @@ reflective_layer! {
 pub(crate) struct EapolCodec;
 
 impl Codec for EapolCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &eapol_schema().protocol
     }
 
@@ -87,7 +87,7 @@ impl Codec for EapolCodec {
         let mut diagnostics = Vec::new();
         if context
             .child
-            .is_some_and(|child| child.is_builtin(crate::protocol::BuiltinProtocol::Eap.id()))
+            .is_some_and(|child| child.is_builtin(BuiltinProtocol::Eap.id()))
             && layer.packet_type != 0
         {
             strict_or_diagnostic(

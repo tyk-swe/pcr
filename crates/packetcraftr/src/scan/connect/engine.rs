@@ -92,7 +92,7 @@ where
         request,
         authorizer,
         deadline,
-        std::mem::size_of::<Active<Q::Stream>>(),
+        size_of::<Active<Q::Stream>>(),
     )?;
     let budget = tcp::ConnectBudget::new(request.max_in_flight);
     let mut connector = Connector {

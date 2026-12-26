@@ -224,7 +224,7 @@ pub(crate) struct Report {
     pub scheduling: Scheduling,
     /// Present only when the scan traced its hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub traceroute: Option<crate::commands::network::scan::output::traceroute::Report>,
+    pub traceroute: Option<traceroute::Report>,
 }
 
 /// A correlated frame no probe outcome carries.
@@ -256,7 +256,7 @@ impl Report {
         aggregate: library::Aggregate,
         plan: plan::Plan,
         reverse_dns: Vec<Option<host::ReverseDns>>,
-        traceroute: Option<crate::commands::network::scan::output::traceroute::Report>,
+        traceroute: Option<traceroute::Report>,
     ) -> Result<Published<Self>, Error> {
         let library::Aggregate {
             planned_duration,

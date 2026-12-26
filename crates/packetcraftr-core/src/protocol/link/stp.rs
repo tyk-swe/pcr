@@ -305,7 +305,7 @@ fn split_bridge_id(id: [u8; 8]) -> (u8, u16, [u8; 6]) {
 pub(crate) struct StpCodec;
 
 impl Codec for StpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &stp_schema().protocol
     }
 

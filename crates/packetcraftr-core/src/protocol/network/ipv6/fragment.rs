@@ -71,7 +71,7 @@ fn nonzero_reserved_fields(reserved: u8, reserved_bits: u8) -> impl Iterator<Ite
 pub(crate) struct FragmentCodec;
 
 impl Codec for FragmentCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &fragment_schema().protocol
     }
 

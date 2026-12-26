@@ -394,7 +394,7 @@ mod tests {
             assert_eq!(section_commands(&short, heading), *commands);
         }
         let listed: usize = expected.iter().map(|(_, commands)| commands.len()).sum();
-        let visible = super::INVENTORY
+        let visible = INVENTORY
             .iter()
             .filter(|entry| entry.group == group)
             .count();
@@ -582,7 +582,7 @@ mod tests {
                     })
             })
             .collect();
-        assert_eq!(leaves.len(), super::super::INVENTORY.len());
+        assert_eq!(leaves.len(), INVENTORY.len());
 
         let decode_as_commands = leaves
             .into_iter()
@@ -681,7 +681,7 @@ mod tests {
             .expect("root defines global --output");
         assert_eq!(root_output.get_possible_values().len(), 8);
 
-        for entry in crate::commands::registry::INVENTORY {
+        for entry in INVENTORY {
             let leaf = command
                 .find_subcommand(entry.group)
                 .and_then(|group| group.find_subcommand(entry.name))

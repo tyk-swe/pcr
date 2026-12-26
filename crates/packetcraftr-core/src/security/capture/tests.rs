@@ -320,7 +320,7 @@ fn beacon_intervals_preserve_nanosecond_precision() {
     let report = collector
         .finalize(
             &analysis::Summary::default(),
-            &crate::budget::Deadline::new(Duration::from_secs(1)),
+            &Deadline::new(Duration::from_secs(1)),
         )
         .unwrap();
     assert_eq!(report.findings.len(), 1);
@@ -365,11 +365,7 @@ fn sources(number: u64, seconds: u64) -> analysis::provenance::SourceSet {
         .unwrap()
 }
 
-fn dns_message(
-    index: u64,
-    message: crate::protocol::application::dns::Dns,
-    seconds: u64,
-) -> dns::Event {
+fn dns_message(index: u64, message: Dns, seconds: u64) -> dns::Event {
     dns::Event::Message(Box::new(dns::Message {
         index,
         transport: analysis::StreamTransport::Udp,
@@ -761,7 +757,7 @@ fn fragmented_tls_hunt_attributes_all_contributing_frames() {
     let mut reader =
         crate::capture_file::Reader::with_limits(&capture[..], Default::default()).unwrap();
 
-    let outcome = crate::analysis::Session::new(registry, Default::default(), collector)
+    let outcome = analysis::Session::new(registry, Default::default(), collector)
         .run(&mut reader, |_| Ok(()), |_| Ok(()))
         .unwrap();
 

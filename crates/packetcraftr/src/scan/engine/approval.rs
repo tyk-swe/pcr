@@ -23,7 +23,7 @@ use crate::scan::plan::{adaptive_worst_case_duration, ip_worst_case_duration, pr
 use crate::scan::{IPV4_PROBE_BYTES, IPV6_PROBE_BYTES};
 
 pub(super) struct Approved {
-    pub(super) planned_duration: std::time::Duration,
+    pub(super) planned_duration: Duration,
     pub(super) declared_target: String,
     pub(super) targets: Vec<SelectedAddress>,
     pub(super) duplicates: Vec<u32>,

@@ -108,10 +108,7 @@ pub fn quoted_icmp_error(
 /// the optional transport key narrows ordinary TCP/UDP/SCTP/ICMP attempts.
 pub(in crate::protocol) fn quoted_identity(
     response: &Packet,
-) -> Option<(
-    super::super::identity::Identity,
-    Option<super::super::identity::Identity>,
-)> {
+) -> Option<(identity::Identity, Option<identity::Identity>)> {
     use super::super::identity::Identity;
     let (_, layer) = directly_received_icmp(response)?;
     let message = identity::icmp_message(layer)?;
@@ -246,7 +243,7 @@ fn quoted_l4_layer<'a>(
         .iter()
         .enumerate()
         .find(|(_, layer)| BuiltinProtocol::of(*layer) == Some(protocol))?;
-    let key = super::super::identity::transport_key(layer)?;
+    let key = identity::transport_key(layer)?;
     let source_port = key.source_port.to_be_bytes();
     let destination_port = key.destination_port.to_be_bytes();
     let ports = [

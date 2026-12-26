@@ -206,7 +206,7 @@ pub(crate) fn reopen_capture_snapshot(
     let mut snapshot = snapshot
         .into_inner()
         .map_err(|error| CliError::classified(capture_file::Error::from(error.into_error())))?;
-    std::io::Seek::rewind(&mut snapshot)
+    io::Seek::rewind(&mut snapshot)
         .map_err(capture_file::Error::from)
         .map_err(CliError::classified)?;
     bounded_reader(

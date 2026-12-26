@@ -104,7 +104,7 @@ impl State {
     pub(super) fn new(
         index: u64,
         version: Version,
-        input: &super::Datagram<'_>,
+        input: &Datagram<'_>,
         packet: &Packet<'_>,
     ) -> Self {
         let flow = &input.flow.flow;

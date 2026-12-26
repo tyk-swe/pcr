@@ -68,7 +68,7 @@ reflective_layer! {
 pub(crate) struct SegmentRoutingHeaderCodec;
 
 impl Codec for SegmentRoutingHeaderCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &srh_schema().protocol
     }
 

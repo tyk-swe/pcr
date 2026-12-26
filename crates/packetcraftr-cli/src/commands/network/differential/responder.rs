@@ -540,7 +540,7 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let runtime = packetcraftr::runtime::Runtime::new(1).unwrap();
-        let stream = crate::output::stream::StreamEncoder::new_bounded(
+        let stream = output::stream::StreamEncoder::new_bounded(
             Command::DifferentialResponder,
             BlockedWriter {
                 entered: entered_tx,

@@ -27,7 +27,7 @@ pub struct Probe {
     pub dscp: u8,
 }
 
-impl crate::probe::runner::Sequenced for Probe {
+impl probe::runner::Sequenced for Probe {
     fn sequence(&self) -> u64 {
         self.sequence
     }

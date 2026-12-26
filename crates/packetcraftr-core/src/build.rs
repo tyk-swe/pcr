@@ -31,7 +31,7 @@ pub struct Builder {
 
 struct EncodedLayer {
     layout: LayerLayout,
-    layer: Box<dyn crate::layer::Layer>,
+    layer: Box<dyn Layer>,
     payload_length: Option<usize>,
 }
 

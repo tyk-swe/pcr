@@ -380,7 +380,7 @@ fn decode_icmp<L: Layer + 'static>(
 pub(crate) struct Icmpv4Codec;
 
 impl Codec for Icmpv4Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &icmpv4_schema().protocol
     }
 
@@ -425,7 +425,7 @@ impl Codec for Icmpv4Codec {
         )
     }
 
-    fn schema(&self) -> Option<&'static crate::layer::Schema> {
+    fn schema(&self) -> Option<&'static Schema> {
         Some(icmpv4_schema())
     }
 
@@ -438,7 +438,7 @@ impl Codec for Icmpv4Codec {
 pub(crate) struct Icmpv6Codec;
 
 impl Codec for Icmpv6Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &icmpv6_schema().protocol
     }
 
@@ -487,7 +487,7 @@ impl Codec for Icmpv6Codec {
         )
     }
 
-    fn schema(&self) -> Option<&'static crate::layer::Schema> {
+    fn schema(&self) -> Option<&'static Schema> {
         Some(icmpv6_schema())
     }
 

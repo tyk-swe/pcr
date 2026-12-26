@@ -539,7 +539,7 @@ impl Collector {
             .codec(message.protocol.as_str())
             .expect("selected built-in codec");
         let context = DecodeContext {
-            parent: Some(crate::protocol::BuiltinProtocol::Tcp.id()),
+            parent: Some(BuiltinProtocol::Tcp.id()),
             registry: &self.registry,
             network: Some(NetworkEnvelope {
                 source: message.flow.flow.source,

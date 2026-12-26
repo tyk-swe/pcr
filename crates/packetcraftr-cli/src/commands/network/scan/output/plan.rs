@@ -84,7 +84,7 @@ published_enum! {
 /// One discovery probe; `port` is absent for ICMP and IP-protocol probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct DiscoveryProbe {
-    pub transport: crate::output::network::Transport,
+    pub transport: Transport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,7 +235,7 @@ impl From<&library::Selected> for IpProtocols {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct PortEndpoint {
-    pub transport: crate::output::network::Transport,
+    pub transport: Transport,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_hint: Option<&'static str>,

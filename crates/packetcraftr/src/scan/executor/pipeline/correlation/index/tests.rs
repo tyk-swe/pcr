@@ -491,7 +491,7 @@ fn indexed_correlation_preserves_reply_eligibility() {
                 },
             )
         })
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     let mut index = CandidateIndex::new(1, 2);
     for (n, packet) in packets.iter().enumerate() {
         index.insert(n, 0, packet, &builtin::registry()).unwrap();
@@ -503,10 +503,7 @@ fn indexed_correlation_preserves_reply_eligibility() {
         vec![0, 1],
         "port collision retains both generations"
     );
-    let observe = |pending: &std::collections::BTreeMap<
-        usize,
-        super::super::super::attempts::PendingView<'_>,
-    >,
+    let observe = |pending: &BTreeMap<usize, super::super::super::attempts::PendingView<'_>>,
                    received,
                    interface: &_| {
         super::super::indexed_candidates(

@@ -164,7 +164,7 @@ impl<'de> Visitor<'de> for BufferedSeed<'_, '_> {
             self.budget.charge_list_item()?;
             self.budget.charge_payload(name.len())?;
             self.budget
-                .charge_temporary(name.len() + std::mem::size_of::<(String, field::Value)>())?;
+                .charge_temporary(name.len() + size_of::<(String, field::Value)>())?;
             let value = map.next_value_seed(FieldValueSeed {
                 budget: self.budget,
                 depth: self.depth + 1,
@@ -200,8 +200,7 @@ impl<'de> Visitor<'de> for BufferedSeed<'_, '_> {
             count,
         })? {
             if count == 0 {
-                self.budget
-                    .charge_temporary(std::mem::size_of::<field::Value>())?;
+                self.budget.charge_temporary(size_of::<field::Value>())?;
             }
             match (&mut result, item) {
                 (Buffered::Empty, Item::Byte(value)) => result = Buffered::Bytes(vec![value]),
@@ -232,7 +231,7 @@ fn grow<T, E: de::Error>(values: &mut Vec<T>, budget: &Budget<'_>) -> Result<(),
     if values.len() == values.capacity() {
         let extra = values.capacity().max(1);
         let bytes = extra
-            .checked_mul(std::mem::size_of::<T>())
+            .checked_mul(size_of::<T>())
             .ok_or_else(|| budget.exceeded(Limit::InputBytes))?;
         budget.charge_temporary(bytes)?;
         values.try_reserve_exact(extra).map_err(E::custom)?;

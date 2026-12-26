@@ -52,14 +52,13 @@ fn assert_error(output: &Output, expected_code: &str) {
         "expected {expected_code}, got success:\n{}",
         stdout(output)
     );
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-            panic!(
-                "expected JSON error: {error}\nstdout:\n{}\nstderr:\n{}",
-                stdout(output),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "expected JSON error: {error}\nstdout:\n{}\nstderr:\n{}",
+            stdout(output),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     assert_eq!(report["error"]["code"], expected_code, "{report}");
 }
 
@@ -210,7 +209,7 @@ fn pcapng_output_can_be_read_back() {
     let text = assert_success(&output, &args);
     let events = text
         .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid NDJSON"))
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid NDJSON"))
         .collect::<Vec<_>>();
     assert_eq!(
         events
@@ -269,7 +268,7 @@ fn raw_hex_accepts_separators_but_expression_hex_requires_digit_pairs() {
     ];
     let rejected = run(&args);
     assert!(!rejected.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&rejected.stdout).unwrap();
     assert!(
         report["error"]["message"]
             .as_str()
@@ -318,7 +317,7 @@ fn hunt_reports_each_indicator_matching_capture_addresses_and_names() {
     ];
     let output = run(&args);
     assert_success(&output, &args);
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
     let matches: std::collections::BTreeSet<_> = report["result"]["findings"]
         .as_array()
         .expect("findings")
@@ -452,7 +451,7 @@ fn files_read_text_defaults_to_dissected_summaries_and_supports_tree_and_no_diss
 
     let ndjson_args = ["--output", "ndjson", "files", "read", capture.as_str()];
     let ndjson = assert_success(&run(&ndjson_args), &ndjson_args);
-    let first_frame: serde_json::Value =
+    let first_frame: Value =
         serde_json::from_str(ndjson.lines().next().expect("frame record")).expect("valid JSON");
     assert!(
         first_frame["result"].get("decoded").is_none(),
@@ -515,8 +514,7 @@ fn fragment_capture_output_holds_exactly_the_published_fragments() {
         );
         output.stdout
     };
-    let published: serde_json::Value =
-        serde_json::from_slice(&fragment("json")).expect("valid JSON");
+    let published: Value = serde_json::from_slice(&fragment("json")).expect("valid JSON");
     let expected = published["result"]["fragments"]
         .as_array()
         .expect("published fragments")
@@ -556,7 +554,7 @@ fn text_diagnostics_repeat_the_published_severity_code_and_message() {
         ];
         assert_success(&run(&args), &args)
     };
-    let published: serde_json::Value = serde_json::from_str(&dissect("json")).expect("valid JSON");
+    let published: Value = serde_json::from_str(&dissect("json")).expect("valid JSON");
     let diagnostics = published["diagnostics"].as_array().expect("diagnostics");
     assert!(!diagnostics.is_empty(), "{published}");
     let text = dissect("text");
@@ -588,7 +586,7 @@ fn forwarding_rule_warnings_are_printed_as_coded_warning_lines() {
         ];
         assert_success(&run(&args), &args)
     };
-    let published: serde_json::Value = serde_json::from_str(&verify("json")).expect("valid JSON");
+    let published: Value = serde_json::from_str(&verify("json")).expect("valid JSON");
     let warnings = published["result"]["rules"]["warnings"]
         .as_array()
         .expect("rule warnings");
@@ -624,7 +622,7 @@ fn forwarding_detail_limits_preserve_the_verdict_and_check_counts() {
     let report = |extra: &[&str]| {
         let output = run(&[args.as_slice(), extra].concat());
         assert_eq!(output.status.code(), Some(1));
-        let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let json: Value = serde_json::from_str(&stdout(&output)).unwrap();
         json["result"].clone()
     };
     let full = report(&[]);
@@ -654,7 +652,7 @@ fn http_text_prints_the_published_start_line_and_headers() {
     let path = capture_path("http-stream.pcap");
     let capture = path.to_string_lossy().into_owned();
     let json = ["--output", "json", "analyze", "http", capture.as_str()];
-    let published: serde_json::Value =
+    let published: Value =
         serde_json::from_str(&assert_success(&run(&json), &json)).expect("valid JSON");
     let request = &published["result"]["messages"][0];
     let verbose = ["-v", "analyze", "http", capture.as_str()];
@@ -791,8 +789,7 @@ fn dns_analysis_preserves_mdns_cache_flush_record_values() {
             "--decode-as",
             "udp.port=8053:dns",
         ];
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let message = &report["result"]["messages"][0];
         assert_eq!(message["status"], "complete", "{report}");
         let record = &message["fields"]["answers"]["value"][0]["value"];
@@ -826,7 +823,7 @@ fn capture_field_projection_preserves_rows_across_output_formats() {
     ];
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let aggregate: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let aggregate: Value = serde_json::from_str(&text).unwrap();
     let expected_rows: Vec<_> = frames.iter().enumerate().map(|(index, bytes)| {
         serde_json::json!({"source_frame": index + 1, "values": [index + 1, bytes.len()]})
     }).collect();
@@ -853,7 +850,7 @@ fn capture_field_projection_preserves_rows_across_output_formats() {
     args[1] = "ndjson";
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let records: Vec<serde_json::Value> = text
+    let records: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -1176,7 +1173,7 @@ fn read_and_dissect_resource_diagnostics_report_active_rendering_limits() {
                 .chain(fields.iter().copied())
                 .collect::<Vec<_>>();
             let text = assert_success(&run(&args), &args);
-            let result: serde_json::Value = if format == "ndjson" {
+            let result: Value = if format == "ndjson" {
                 serde_json::from_str(text.lines().last().unwrap()).unwrap()
             } else {
                 serde_json::from_str(&text).unwrap()
@@ -1321,7 +1318,7 @@ fn projection_ndjson_budget_counts_row_payload_and_rejects_unpublished_rows() {
     ];
     let output = run(&base);
     let text = assert_success(&output, &base);
-    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     assert_eq!(first["event"], "fields");
     let row_bytes = serde_json::to_vec(&first["result"]).unwrap().len();
     for (maximum, succeeds) in [(row_bytes, true), (row_bytes - 1, false)] {
@@ -1333,7 +1330,7 @@ fn projection_ndjson_budget_counts_row_payload_and_rejects_unpublished_rows() {
             .collect::<Vec<_>>();
         let output = run(&args);
         let text = stdout(&output);
-        let records: Vec<serde_json::Value> = text
+        let records: Vec<Value> = text
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -1366,7 +1363,7 @@ fn projection_json_budget_is_the_sum_of_every_retained_row() {
         "frame.number <= 2",
     ];
     let output = run(&base);
-    let document: serde_json::Value =
+    let document: Value =
         serde_json::from_str(&assert_success(&output, &base)).expect("valid JSON");
     let rows = document["result"]["rows"].as_array().expect("rows");
     assert_eq!(rows.len(), 2);
@@ -1382,8 +1379,7 @@ fn projection_json_budget_is_the_sum_of_every_retained_row() {
             .chain(["--max-projection-bytes", maximum.as_str()])
             .collect::<Vec<_>>();
         let output = run(&args);
-        let limited: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("valid JSON");
+        let limited: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
         assert_eq!(output.status.success(), succeeds, "{limited}");
         if succeeds {
             assert_eq!(limited["result"]["rows"], document["result"]["rows"]);
@@ -1443,7 +1439,7 @@ fn files_read_floors_fractional_pcapng_timestamps_only_for_display() {
         let args = ["--output", "ndjson", "files", "read", path];
         let output = run(&args);
         let text = assert_success(&output, &args);
-        let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(record["event"], "frame");
         let fraction = Duration::from_nanos(expected_nanos);
         let expected_nanos = if offset < 0 {
@@ -1651,8 +1647,7 @@ fn files_merge_preserves_order_and_provenance() {
                 &window,
             ])
             .collect();
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let result = &report["result"];
         let mut expected: Vec<_> = sources
             .iter()
@@ -2014,8 +2009,7 @@ fn capture_rewrite_preserves_truncated_simple_packets_when_vlan_edits_expand_oth
                 "frame.number == 0"
             },
         ];
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         assert_eq!(report["result"]["frames_changed"], u64::from(changed));
         let mut output = Reader::with_limits(
             std::fs::File::open(destination).unwrap(),
@@ -2179,8 +2173,7 @@ fn merge_append_preserves_timestampless_frames_on_their_own_interface() {
     assert!(!destination.exists());
 
     let args = [&args[..], &["--order", "append"]].concat();
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let mut reader = Reader::with_limits(
         std::fs::File::open(destination).unwrap(),
         Default::default(),
@@ -2350,7 +2343,7 @@ fn files_export_keeps_dependencies_of_earlier_fragment_matches() {
                         "--write",
                         destination.to_str().unwrap(),
                     ];
-                    let report: serde_json::Value =
+                    let report: Value =
                         serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
                     assert_eq!(
                         report["result"]["source_frames"],
@@ -2427,7 +2420,7 @@ fn forwarding_limits_apply_to_both_inputs() {
     assert_error(&run(&args), "packet.capture_compression_limit");
 }
 
-fn analyze_http2_json(capture_name: &str) -> serde_json::Value {
+fn analyze_http2_json(capture_name: &str) -> Value {
     let capture = capture_path(capture_name);
     let capture = capture.to_string_lossy().into_owned();
     let args = ["--output", "json", "analyze", "http2", capture.as_str()];
@@ -2551,7 +2544,7 @@ fn scan_diff_reports_changes_and_provenance() {
         after_path,
     ];
     let output = run(&args);
-    let report: serde_json::Value = serde_json::from_str(&assert_success(&output, &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&output, &args)).unwrap();
     let result = &report["result"];
     assert_eq!(report["command"], "scan-diff");
     assert_eq!(result["kind"], "scan-diff");
@@ -2612,7 +2605,7 @@ fn scan_diff_rejects_invalid_input() {
     let args = ["--output", "json", "analyze", "scan-diff", path, path];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(2));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["status"], "error");
     assert_eq!(report["error"]["code"], "cli.security_input");
 }
@@ -3374,8 +3367,7 @@ fn quic_decryption_exposes_metadata_by_default_and_payloads_only_when_requested(
             "--keylog",
             keys.to_str().unwrap(),
         ];
-        let value: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let value: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let connection = &value["result"]["connections"][0];
         assert_eq!(connection["sni"], "quic.example.test");
         assert_eq!(connection["negotiated_alpn"], "quic-test");
@@ -3409,7 +3401,7 @@ fn quic_decryption_exposes_metadata_by_default_and_payloads_only_when_requested(
             "client",
             "--include-data",
         ];
-        let selected: serde_json::Value =
+        let selected: Value =
             serde_json::from_str(&assert_success(&run(&selected), &selected)).unwrap();
         let streams = selected["result"]["connections"][0]["streams"]
             .as_array()
@@ -3433,7 +3425,7 @@ fn quic_decryption_exposes_metadata_by_default_and_payloads_only_when_requested(
             "client",
             "--include-data",
         ];
-        let events: Vec<serde_json::Value> = assert_success(&run(&ndjson), &ndjson)
+        let events: Vec<Value> = assert_success(&run(&ndjson), &ndjson)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -3468,7 +3460,7 @@ fn quic_exports_exact_contiguous_ranges_and_refuses_to_overwrite_them() {
     assert_success(&run(&args), &args);
     let manifest = directory.path().join("quic-manifest.json");
     let original = std::fs::read(&manifest).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let value: Value = serde_json::from_slice(&original).unwrap();
     let streams = value["connections"][0]["streams"].as_array().unwrap();
     for (id, direction, expected) in [
         (0, "client", &b"hello world"[..]),
@@ -3553,8 +3545,7 @@ fn quic_missing_secrets_and_payload_limits_are_explicit() {
         "quic",
         capture.to_str().unwrap(),
     ];
-    let value: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let value: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let connection = &value["result"]["connections"][0];
     assert_eq!(connection["sni"], "quic.example.test");
     assert_eq!(connection["incomplete"], true);
@@ -3603,7 +3594,7 @@ fn quic_capture_incompleteness_reaches_retired_reports_and_exports() {
             }
             let output = run(&args);
             assert_success(&output, &args);
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report["result"]["summary"]["input_incomplete"], true);
             let connection = &report["result"]["connections"][0];
             assert_eq!(connection["incomplete"], true);
@@ -3615,7 +3606,7 @@ fn quic_capture_incompleteness_reaches_retired_reports_and_exports() {
                     .iter()
                     .all(|stream| stream["complete"] == true)
             );
-            let manifest: serde_json::Value = serde_json::from_slice(
+            let manifest: Value = serde_json::from_slice(
                 &std::fs::read(directory.path().join("quic-manifest.json")).unwrap(),
             )
             .unwrap();
@@ -3675,7 +3666,7 @@ fn quic_keylog_rejects_idle_nonregular_input() {
     }
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         report["error"]["message"]
             .as_str()
@@ -3686,8 +3677,8 @@ fn quic_keylog_rejects_idle_nonregular_input() {
 
 #[test]
 fn security_modes_observe_each_frame_and_finish_their_run() {
-    let indicators = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/documents/indicators.json");
+    let indicators =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/documents/indicators.json");
     let indicators = indicators.to_str().unwrap();
     let report = |mode: &str, capture: &str| {
         let capture = capture_path(capture);
@@ -3706,11 +3697,10 @@ fn security_modes_observe_each_frame_and_finish_their_run() {
         };
         let output = run(&args);
         assert_success(&output, &args);
-        let report: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("JSON report");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
         report["result"].clone()
     };
-    let findings = |result: &serde_json::Value| -> Vec<(String, String)> {
+    let findings = |result: &Value| -> Vec<(String, String)> {
         result["findings"]
             .as_array()
             .expect("findings")
@@ -3726,7 +3716,7 @@ fn security_modes_observe_each_frame_and_finish_their_run() {
             })
             .collect()
     };
-    let reasons = |result: &serde_json::Value| result["completeness"]["reasons"].clone();
+    let reasons = |result: &Value| result["completeness"]["reasons"].clone();
 
     let beacons = report("beacons", "beacon-periodic.pcap");
     assert_eq!(
@@ -3898,7 +3888,7 @@ fn security_analysis_reports_capture_paths_with_invalid_utf8() {
     ];
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let report: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+    let report: Value = serde_json::from_str(&text).expect("JSON report");
     assert_eq!(
         report["result"]["measurements"]["capture"],
         capture.to_string_lossy().as_ref(),
@@ -3926,7 +3916,7 @@ fn report_counts_repeated_inputs_once_at_the_findings_limit() {
             OsStr::new(limit),
         ]);
         let text = assert_success(&run(&args), &args);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+        let json: Value = serde_json::from_str(&text).expect("JSON report");
         let page = std::fs::read_to_string(html).expect("HTML report");
         assert!(page.contains(&format!("Showing {limit} of {limit} findings.")));
         json["result"].clone()
@@ -4025,8 +4015,7 @@ fn report_caps_the_emitted_json_result_before_writing_html() {
     let baseline = assert_success(&run(&args), &args);
     std::fs::remove_file(&html).expect("remove baseline HTML");
     let (_, tail) = baseline.split_once("\"result\":").expect("result field");
-    let mut values =
-        serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<serde_json::Value>();
+    let mut values = serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<Value>();
     let result = values.next().unwrap().expect("JSON result");
     let result_bytes = values.byte_offset();
     assert!(std::fs::metadata(&input).unwrap().len() < result_bytes as u64);
@@ -4034,7 +4023,7 @@ fn report_caps_the_emitted_json_result_before_writing_html() {
     let exact = result_bytes.to_string();
     let exact_args = [&args[..], &["--max-result-bytes", &exact]].concat();
     let text = assert_success(&run(&exact_args), &exact_args);
-    let accepted: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+    let accepted: Value = serde_json::from_str(&text).expect("JSON report");
     assert_eq!(accepted["result"], result);
     std::fs::remove_file(&html).expect("remove accepted HTML");
 
@@ -4067,7 +4056,7 @@ fn report_writes_a_bundle_that_binds_its_inputs() {
     ];
     let output = run(&args);
     assert_success(&output, &args);
-    let bundle: serde_json::Value =
+    let bundle: Value =
         serde_json::from_slice(&std::fs::read(&bundle_path).expect("bundle written"))
             .expect("bundle JSON");
     assert_eq!(bundle["schema"], "packetcraftr.bundle/v1");
@@ -4113,7 +4102,7 @@ fn report_accepts_input_and_output_paths_with_invalid_utf8() {
     ];
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let report: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+    let report: Value = serde_json::from_str(&text).expect("JSON report");
     let result = &report["result"];
     assert_eq!(
         result["findings"][0]["evidence"]["source_file"],
@@ -4178,7 +4167,7 @@ fn scan_timing_conflicts_and_seeded_order_is_reproducible() {
     ];
     let seed_output = run(&seed_args);
     let seed_text = assert_success(&seed_output, &seed_args);
-    let seed_report: serde_json::Value = serde_json::from_str(&seed_text).expect("JSON list");
+    let seed_report: Value = serde_json::from_str(&seed_text).expect("JSON list");
     assert_eq!(seed_report["result"]["shuffle_seed"], 42);
     assert_ne!(listed("42"), listed("7"));
     let mut sorted = listed("42");
@@ -4315,7 +4304,7 @@ fn scan_resource_diagnostics_report_the_timing_preset() {
     ];
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let report: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+    let report: Value = serde_json::from_str(&text).expect("JSON report");
     let settings = report["resources"]["settings"]
         .as_array()
         .expect("settings");
@@ -4336,7 +4325,7 @@ fn passive_inventory_reports_only_observed_hosts_and_ports() {
     let args = ["--output", "json", "analyze", "inventory", capture.as_str()];
     let output = run(&args);
     let text = assert_success(&output, &args);
-    let report: serde_json::Value = serde_json::from_str(&text).expect("JSON report");
+    let report: Value = serde_json::from_str(&text).expect("JSON report");
     assert_eq!(report["command"], "inventory");
     let hosts = report["result"]["hosts"].as_array().expect("hosts");
     assert_eq!(hosts.len(), 2);
@@ -4397,7 +4386,7 @@ fn untimed_pcapng_block(frame: &packetcraftr_core::frame::Frame) -> Vec<u8> {
     .concat()
 }
 
-fn inventory_result(path: &Path, selection: &[&str]) -> serde_json::Value {
+fn inventory_result(path: &Path, selection: &[&str]) -> Value {
     let args = [
         &[
             "--output",
@@ -4410,7 +4399,7 @@ fn inventory_result(path: &Path, selection: &[&str]) -> serde_json::Value {
     ]
     .concat();
     let text = assert_success(&run(&args), &args);
-    serde_json::from_str::<serde_json::Value>(&text).unwrap()["result"].clone()
+    serde_json::from_str::<Value>(&text).unwrap()["result"].clone()
 }
 
 #[test]
@@ -4501,8 +4490,7 @@ fn inventory_attributes_vxlan_frames_and_protocols_to_each_network() {
         "inventory",
         capture.to_str().unwrap(),
     ];
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let result = &report["result"];
     let hosts = result["hosts"].as_array().expect("hosts");
     let host = |address: &str| {
@@ -4596,7 +4584,7 @@ fn scope_denies_an_excluded_destination_before_route_lookup() {
     ];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(5), "{}", stdout(&output));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let envelope: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(envelope["error"]["kind"], "io");
 
     let args = [
@@ -4611,7 +4599,7 @@ fn scope_denies_an_excluded_destination_before_route_lookup() {
     ];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let envelope: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(envelope["error"]["kind"], "usage");
 
     let invalid = directory.path().join("invalid-scope.json");
@@ -4628,7 +4616,7 @@ fn scope_denies_an_excluded_destination_before_route_lookup() {
     ];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let envelope: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(envelope["error"]["kind"], "usage");
 
     let capped = directory.path().join("capped-scope.json");
@@ -4654,7 +4642,7 @@ fn scope_denies_an_excluded_destination_before_route_lookup() {
     ];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(6), "{}", stdout(&output));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let envelope: Value = serde_json::from_str(&stdout(&output)).unwrap();
     let settings = envelope["resources"]["settings"].as_array().unwrap();
     let max_packets = settings
         .iter()
@@ -4680,8 +4668,7 @@ fn http3_reconstructs_multiplexed_exchanges_and_hides_header_values_by_default()
         keys.to_str().unwrap(),
     ];
     let args = [&["--output", "json"][..], &analyze].concat();
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let result = &report["result"];
     let exchanges = result["exchanges"].as_array().unwrap();
     assert_eq!(exchanges.len(), 2);
@@ -4722,7 +4709,7 @@ fn http3_reconstructs_multiplexed_exchanges_and_hides_header_values_by_default()
     ]
     .concat();
     let stream = assert_success(&run(&args), &args);
-    let events: Vec<serde_json::Value> = stream
+    let events: Vec<Value> = stream
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -4823,8 +4810,7 @@ fn http3_honors_quic_stream_retention_override() {
             "--max-quic-stream-bytes",
             &limit,
         ];
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let response = &report["result"]["exchanges"][0]["response"];
         assert_eq!(response["data_bytes"], data_bytes);
         assert_eq!(response["complete"], complete);
@@ -4861,7 +4847,7 @@ fn http3_streaming_summary_reports_capture_loss_separately_from_recovered_exchan
         keys.to_str().unwrap(),
     ];
     let output = assert_success(&run(&args), &args);
-    let records: Vec<serde_json::Value> = output
+    let records: Vec<Value> = output
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -5022,8 +5008,7 @@ fn http_waits_for_a_reordered_head_request_before_framing_responses() {
         "http",
         capture.path().to_str().unwrap(),
     ];
-    let result: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let result: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let messages = result["result"]["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4, "{result}");
     for (method, length) in [("HEAD", 0), ("GET", 2)] {
@@ -5077,8 +5062,7 @@ fn http_uses_capture_timestamps_for_responses_seen_before_requests() {
             "http",
             capture.path().to_str().unwrap(),
         ];
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let result = &report["result"];
         let messages = result["messages"].as_array().unwrap();
         if request_time == 3 {
@@ -5135,8 +5119,7 @@ fn http_unpaired_bodyless_response_does_not_block_a_later_exchange() {
         "http",
         capture.path().to_str().unwrap(),
     ];
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let result = &report["result"];
     let messages = result["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3, "{result}");
@@ -5194,8 +5177,7 @@ fn http_frames_an_ambiguous_continue_without_losing_the_final_response() {
         "http",
         capture.path().to_str().unwrap(),
     ];
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let result = &report["result"];
     let messages = result["messages"].as_array().unwrap();
     let request = messages
@@ -5239,8 +5221,7 @@ fn http_deferral_limits_preserve_an_incomplete_response() {
             flag,
             limit,
         ];
-        let report: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let result = &report["result"];
         let messages = result["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "{result}");
@@ -5277,8 +5258,7 @@ fn http_response_only_no_content_completes_at_end_of_capture() {
         "http",
         capture.path().to_str().unwrap(),
     ];
-    let report: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+    let report: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
     let result = &report["result"];
     let messages = result["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1, "{result}");
@@ -5320,8 +5300,7 @@ fn http_deferred_connect_response_stops_parsing_tunnel_bytes() {
             "http",
             capture.path().to_str().unwrap(),
         ];
-        let result: serde_json::Value =
-            serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
+        let result: Value = serde_json::from_str(&assert_success(&run(&args), &args)).unwrap();
         let messages = result["result"]["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2, "{result}");
         let request = messages
@@ -5385,8 +5364,7 @@ fn dns_transactions_follow_first_captured_bytes_not_completion_order() {
             capture.path().to_str().unwrap(),
         ];
         let output = run(&args);
-        let result: serde_json::Value =
-            serde_json::from_str(&assert_success(&output, &args)).unwrap();
+        let result: Value = serde_json::from_str(&assert_success(&output, &args)).unwrap();
         let transactions = result["result"]["transactions"].as_array().unwrap();
         let statuses: Vec<_> = transactions
             .iter()
@@ -5464,7 +5442,7 @@ fn dns_does_not_classify_an_older_fragmented_response_as_a_duplicate() {
         capture.path().to_str().unwrap(),
     ];
     let output = assert_success(&run(&args), &args);
-    let records: Vec<serde_json::Value> = output
+    let records: Vec<Value> = output
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -5522,8 +5500,7 @@ fn scenario_labels_match_generated_frames_and_timestamps() {
         "ethernet",
     ];
     assert_success(&run(&args), &args);
-    let document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&labels).unwrap()).unwrap();
+    let document: Value = serde_json::from_slice(&std::fs::read(&labels).unwrap()).unwrap();
     let labels = document["frames"].as_array().unwrap();
     let frames = packetcraftr_core::capture_file::Reader::with_limits(
         std::fs::File::open(&capture).unwrap(),
@@ -5832,8 +5809,7 @@ fn retest_plan_verifies_an_anchored_bundle_and_orders_steps() {
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     assert!(stdout(&output).contains("bundle_anchored=true"));
 
-    let mut tampered: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&bundle).unwrap()).unwrap();
+    let mut tampered: Value = serde_json::from_slice(&std::fs::read(&bundle).unwrap()).unwrap();
     tampered["report"]["findings"] = serde_json::json!([]);
     let tampered_bundle = dir.path().join("tampered-bundle.json");
     std::fs::write(
@@ -6816,7 +6792,7 @@ fn packet_dissect_guards_ambiguous_hex_and_raw_ip_stdin_pipes() {
         ],
         &hex_build.stdout,
     );
-    let report: serde_json::Value = serde_json::from_slice(&hex_as_raw.stdout)
+    let report: Value = serde_json::from_slice(&hex_as_raw.stdout)
         .unwrap_or_else(|error| panic!("{error}: {hex_as_raw:?}"));
     assert_eq!(
         report["result"]["dissection"]["length"].as_u64(),
@@ -6980,7 +6956,7 @@ fn packet_build_expression_field_error_points_to_runnable_reference_commands() {
     ]);
     assert_eq!(json_output.status.code(), Some(2));
     assert_error(&json_output, "cli.expression_field");
-    let report: serde_json::Value =
+    let report: Value =
         serde_json::from_slice(&json_output.stdout).expect("valid JSON error envelope");
     assert_eq!(
         report["error"]["remediation"].as_str(),
@@ -7044,8 +7020,7 @@ fn frame_only_stream_filter_mentions_files_read() {
     let output = run(&args);
     assert_eq!(output.status.code(), Some(2));
     assert_error(&output, "cli.filter_unsupported_field");
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
     let remediation = report["error"]["remediation"]
         .as_str()
         .expect("remediation string");
@@ -7203,7 +7178,7 @@ fn absent_stream_and_quic_selectors_include_remediation() {
         assert_eq!(json_output.status.code(), Some(2));
         assert!(json_output.stderr.is_empty());
         assert_error(&json_output, "cli.stream_not_present");
-        let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+        let report: Value = serde_json::from_slice(&json_output.stdout).unwrap();
         assert_eq!(
             report["error"]["remediation"].as_str(),
             Some(hint),
@@ -7238,7 +7213,7 @@ fn absent_stream_and_quic_selectors_include_remediation() {
     assert_eq!(json_output.status.code(), Some(2));
     assert!(json_output.stderr.is_empty());
     assert_error(&json_output, "cli.stream_not_present");
-    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&json_output.stdout).unwrap();
     let remediation = report["error"]["remediation"]
         .as_str()
         .expect("remediation string");
@@ -7309,7 +7284,7 @@ fn files_read_supports_stream_filters_across_all_output_modes() {
         ]),
         &["files read ndjson"],
     );
-    let ndjson_records: Vec<serde_json::Value> = ndjson
+    let ndjson_records: Vec<Value> = ndjson
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -7396,7 +7371,7 @@ fn files_read_supports_stream_filters_across_all_output_modes() {
         ]),
         &["files read multi-stream ndjson"],
     );
-    let stream_1_records: Vec<serde_json::Value> = stream_1_ndjson
+    let stream_1_records: Vec<Value> = stream_1_ndjson
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -7475,7 +7450,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     let tls = capture_path("tls-handshake.pcapng");
     let mqtt = capture_path("protocol-mqtt-stream.pcap");
 
-    let http_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let http_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7496,7 +7471,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     );
     assert_eq!(http_match["result"]["messages"][0]["stream"], 0);
 
-    let http_miss: serde_json::Value = serde_json::from_str(&assert_success(
+    let http_miss: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7524,7 +7499,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     ]);
     assert!(!http_and_mismatch.status.success());
 
-    let dns_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let dns_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7541,7 +7516,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     .unwrap();
     assert_eq!(dns_match["result"]["messages"].as_array().unwrap().len(), 1);
 
-    let dns_miss: serde_json::Value = serde_json::from_str(&assert_success(
+    let dns_miss: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7556,7 +7531,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     .unwrap();
     assert_eq!(dns_miss["result"]["messages"].as_array().unwrap().len(), 0);
 
-    let http2_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let http2_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7578,7 +7553,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
             .is_empty()
     );
 
-    let http2_miss: serde_json::Value = serde_json::from_str(&assert_success(
+    let http2_miss: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7598,7 +7573,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
             .is_empty()
     );
 
-    let tls_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let tls_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7616,7 +7591,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     assert_eq!(tls_match["result"]["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(tls_match["result"]["sessions"][0]["tcp_stream"], 0);
 
-    let tls_miss: serde_json::Value = serde_json::from_str(&assert_success(
+    let tls_miss: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7631,7 +7606,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     .unwrap();
     assert_eq!(tls_miss["result"]["sessions"].as_array().unwrap().len(), 0);
 
-    let follow_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let follow_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7667,7 +7642,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
     ]);
     assert!(!follow_miss.status.success());
 
-    let messages_match: serde_json::Value = serde_json::from_str(&assert_success(
+    let messages_match: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7690,7 +7665,7 @@ fn analyze_protocol_commands_support_filter_and_compose_with_stream() {
         2
     );
 
-    let messages_miss: serde_json::Value = serde_json::from_str(&assert_success(
+    let messages_miss: Value = serde_json::from_str(&assert_success(
         &run(&[
             "--output".as_ref(),
             "json".as_ref(),
@@ -7826,7 +7801,7 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 !strict.status.success(),
                 "{label}/{cut_name} strict must fail"
             );
-            let strict_lines: Vec<serde_json::Value> = stdout(&strict)
+            let strict_lines: Vec<Value> = stdout(&strict)
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
@@ -7850,7 +7825,7 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 &path_str,
             ]);
             assert_success(&ndjson, &["files", "read", "--allow-truncated", "ndjson"]);
-            let events: Vec<serde_json::Value> = stdout(&ndjson)
+            let events: Vec<Value> = stdout(&ndjson)
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
@@ -7875,7 +7850,7 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 &path_str,
             ]);
             assert_success(&json_proj, &["files", "read", "--allow-truncated", "json"]);
-            let doc: serde_json::Value = serde_json::from_str(&stdout(&json_proj)).unwrap();
+            let doc: Value = serde_json::from_str(&stdout(&json_proj)).unwrap();
             assert_eq!(doc["result"]["rows_written"], 1);
             assert_eq!(doc["diagnostics"][0]["code"], "capture.truncated");
             assert_eq!(doc["diagnostics"][0]["severity"], "warning");
@@ -7924,7 +7899,7 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 &path_str,
             ]);
             assert_success(&dns_recovered, &["analyze", "dns", "--allow-truncated"]);
-            let dns_doc: serde_json::Value = serde_json::from_str(&stdout(&dns_recovered)).unwrap();
+            let dns_doc: Value = serde_json::from_str(&stdout(&dns_recovered)).unwrap();
             assert_eq!(dns_doc["result"]["frames_read"], 1);
             assert_eq!(dns_doc["diagnostics"][0]["code"], "capture.truncated");
             assert_eq!(dns_doc["diagnostics"][0]["severity"], "warning");
@@ -7939,8 +7914,7 @@ fn allow_truncated_recovers_intact_prefix_with_structured_warnings() {
                 &path_str,
             ]);
             assert_success(&stats_recovered, &["analyze", "stats", "--allow-truncated"]);
-            let stats_doc: serde_json::Value =
-                serde_json::from_str(&stdout(&stats_recovered)).unwrap();
+            let stats_doc: Value = serde_json::from_str(&stdout(&stats_recovered)).unwrap();
             assert_eq!(stats_doc["result"]["frames_read"], 1);
             assert_eq!(stats_doc["diagnostics"][0]["code"], "capture.truncated");
             assert_eq!(stats_doc["diagnostics"][0]["severity"], "warning");
@@ -8073,7 +8047,7 @@ fn allow_truncated_warns_on_replay_plan_and_rewrites_finite_pcapng_sections() {
         &path_str,
     ]);
     let export_json = assert_success(&export_out, &["files", "export", "--allow-truncated"]);
-    let export_doc: serde_json::Value = serde_json::from_str(&export_json).unwrap();
+    let export_doc: Value = serde_json::from_str(&export_json).unwrap();
     assert_eq!(export_doc["diagnostics"][0]["code"], "capture.truncated");
     assert_eq!(export_doc["diagnostics"][0]["severity"], "warning");
     let exported_bytes = std::fs::read(&exported_path).unwrap();
@@ -8105,7 +8079,7 @@ fn allow_truncated_marks_quic_and_http3_input_incomplete() {
     ];
     let quic_intact_out = run(&quic_intact_args);
     assert_success(&quic_intact_out, &quic_intact_args);
-    let quic_intact: serde_json::Value = serde_json::from_slice(&quic_intact_out.stdout).unwrap();
+    let quic_intact: Value = serde_json::from_slice(&quic_intact_out.stdout).unwrap();
     assert_eq!(quic_intact["result"]["summary"]["input_incomplete"], false);
     assert_eq!(quic_intact["result"]["connections"][0]["incomplete"], false);
 
@@ -8131,11 +8105,11 @@ fn allow_truncated_marks_quic_and_http3_input_incomplete() {
     ];
     let quic_out = run(&quic_args);
     assert_success(&quic_out, &quic_args);
-    let quic_report: serde_json::Value = serde_json::from_slice(&quic_out.stdout).unwrap();
+    let quic_report: Value = serde_json::from_slice(&quic_out.stdout).unwrap();
     assert_eq!(quic_report["diagnostics"][0]["code"], "capture.truncated");
     assert_eq!(quic_report["result"]["summary"]["input_incomplete"], true);
     assert_eq!(quic_report["result"]["connections"][0]["incomplete"], true);
-    let manifest: serde_json::Value =
+    let manifest: Value =
         serde_json::from_slice(&std::fs::read(export_dir.join("quic-manifest.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["connections"][0]["incomplete"], true);
@@ -8153,7 +8127,7 @@ fn allow_truncated_marks_quic_and_http3_input_incomplete() {
     ];
     let http3_intact_out = run(&http3_intact_args);
     assert_success(&http3_intact_out, &http3_intact_args);
-    let http3_intact: serde_json::Value = serde_json::from_slice(&http3_intact_out.stdout).unwrap();
+    let http3_intact: Value = serde_json::from_slice(&http3_intact_out.stdout).unwrap();
     assert_eq!(http3_intact["result"]["summary"]["input_incomplete"], false);
 
     let mut http3_truncated = std::fs::read(&http3_source).unwrap();
@@ -8172,7 +8146,7 @@ fn allow_truncated_marks_quic_and_http3_input_incomplete() {
     ];
     let http3_out = run(&http3_args);
     assert_success(&http3_out, &http3_args);
-    let http3_report: serde_json::Value = serde_json::from_slice(&http3_out.stdout).unwrap();
+    let http3_report: Value = serde_json::from_slice(&http3_out.stdout).unwrap();
     assert_eq!(http3_report["diagnostics"][0]["code"], "capture.truncated");
     assert_eq!(http3_report["result"]["summary"]["input_incomplete"], true);
     assert!(
@@ -8202,7 +8176,7 @@ fn allow_truncated_emits_diagnostic_in_security_outputs() {
     ];
     let json_out = run(&json_args);
     assert_success(&json_out, &json_args);
-    let json_doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_doc: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(json_doc["diagnostics"][0]["code"], "capture.truncated");
     assert_eq!(json_doc["diagnostics"][0]["severity"], "warning");
 
@@ -8216,7 +8190,7 @@ fn allow_truncated_emits_diagnostic_in_security_outputs() {
     ];
     let ndjson_out = run(&ndjson_args);
     assert_success(&ndjson_out, &ndjson_args);
-    let events: Vec<serde_json::Value> = stdout(&ndjson_out)
+    let events: Vec<Value> = stdout(&ndjson_out)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -8260,7 +8234,7 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
     ];
     let clean_out = run(&clean_args);
     assert_success(&clean_out, &clean_args);
-    let clean_doc: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    let clean_doc: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert_eq!(clean_doc["result"]["verdict"], "pass");
 
     for (expected_side, ingress, egress) in [
@@ -8287,8 +8261,7 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
             "expected inconclusive exit 1 for {ingress} -> {egress}, stderr: {}",
             String::from_utf8_lossy(&recovered_out.stderr)
         );
-        let recovered_doc: serde_json::Value =
-            serde_json::from_slice(&recovered_out.stdout).unwrap();
+        let recovered_doc: Value = serde_json::from_slice(&recovered_out.stdout).unwrap();
         assert_eq!(recovered_doc["result"]["verdict"], "inconclusive");
         assert_eq!(recovered_doc["diagnostics"][0]["code"], "capture.truncated");
         assert_eq!(recovered_doc["diagnostics"][0]["severity"], "warning");
@@ -8338,7 +8311,7 @@ fn allow_truncated_marks_verify_forwarding_inconclusive_without_erasing_failures
         "udp.destination_port=1",
     ]);
     assert_eq!(fail_out.status.code(), Some(1));
-    let fail_doc: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    let fail_doc: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
     assert_eq!(fail_doc["result"]["verdict"], "fail");
     assert_eq!(fail_doc["diagnostics"][0]["code"], "capture.truncated");
 }
@@ -8365,7 +8338,7 @@ fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent()
         ];
         let json_out = run(&json_args);
         assert_success(&json_out, &json_args);
-        let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        let doc: Value = serde_json::from_slice(&json_out.stdout).unwrap();
         assert_eq!(
             doc["diagnostics"][0]["code"], "capture.truncated",
             "{subcommand}: {doc}"
@@ -8388,7 +8361,7 @@ fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent()
     ];
     let http_ndjson_out = run(&http_ndjson_args);
     assert_success(&http_ndjson_out, &http_ndjson_args);
-    let events: Vec<serde_json::Value> = stdout(&http_ndjson_out)
+    let events: Vec<Value> = stdout(&http_ndjson_out)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -8428,7 +8401,7 @@ fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent()
     ];
     let quic_out = run(&quic_args);
     assert_success(&quic_out, &quic_args);
-    let quic_doc: serde_json::Value = serde_json::from_slice(&quic_out.stdout).unwrap();
+    let quic_doc: Value = serde_json::from_slice(&quic_out.stdout).unwrap();
     assert_eq!(quic_doc["diagnostics"][0]["code"], "capture.truncated");
     assert_eq!(quic_doc["result"]["summary"]["input_incomplete"], true);
     assert_eq!(quic_doc["result"]["summary"]["connections_selected"], 0);
@@ -8445,7 +8418,7 @@ fn allow_truncated_preserves_truncation_context_when_selected_stream_is_absent()
     ];
     let read_stream_ndjson_out = run(&read_stream_ndjson_args);
     assert_success(&read_stream_ndjson_out, &read_stream_ndjson_args);
-    let read_events: Vec<serde_json::Value> = stdout(&read_stream_ndjson_out)
+    let read_events: Vec<Value> = stdout(&read_stream_ndjson_out)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -8603,7 +8576,7 @@ fn files_info_reports_pcap_pcapng_gzip_zstd_options_and_no_hash() {
         zst_path.to_str().unwrap(),
     ];
     let text = assert_success(&run(&args), &args);
-    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(doc["command"], "info");
     assert_eq!(doc["payload_schema"], "packetcraftr.output.info/v1");
     assert_eq!(doc["result"]["mode"], "full");
@@ -8671,7 +8644,7 @@ fn files_info_reports_pcap_pcapng_gzip_zstd_options_and_no_hash() {
         "--no-hash",
         rich_path.to_str().unwrap(),
     ];
-    let no_hash_doc: serde_json::Value =
+    let no_hash_doc: Value =
         serde_json::from_str(&assert_success(&run(&no_hash_args), &no_hash_args)).unwrap();
     assert!(no_hash_doc["result"]["files"][0].get("sha256").is_none());
     assert_eq!(
@@ -8715,8 +8688,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "--header-only",
         truncated_path.to_str().unwrap(),
     ];
-    let doc: serde_json::Value =
-        serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
+    let doc: Value = serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
     assert_eq!(doc["result"]["mode"], "header_only");
     let entry = &doc["result"]["files"][0];
     assert_eq!(entry["format"], "pcapng");
@@ -8770,7 +8742,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         truncated_path.to_str().unwrap(),
     ];
     let ndjson = assert_success(&run(&ndjson_args), &ndjson_args);
-    let records: Vec<serde_json::Value> = ndjson
+    let records: Vec<Value> = ndjson
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -8824,7 +8796,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "--header-only",
         epb_fcs_path.to_str().unwrap(),
     ];
-    let epb_header_doc: serde_json::Value = serde_json::from_str(&assert_success(
+    let epb_header_doc: Value = serde_json::from_str(&assert_success(
         &run(&epb_header_json_args),
         &epb_header_json_args,
     ))
@@ -8863,7 +8835,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "info",
         epb_fcs_path.to_str().unwrap(),
     ];
-    let epb_full_doc: serde_json::Value =
+    let epb_full_doc: Value =
         serde_json::from_str(&assert_success(&run(&epb_full_args), &epb_full_args)).unwrap();
     assert_eq!(epb_full_doc["result"]["files"][0]["declares_fcs"], true);
 
@@ -8876,7 +8848,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "--header-only",
         pcap_src.to_str().unwrap(),
     ];
-    let pcap_header_doc: serde_json::Value =
+    let pcap_header_doc: Value =
         serde_json::from_str(&assert_success(&run(&pcap_header_args), &pcap_header_args)).unwrap();
     assert_eq!(pcap_header_doc["result"]["files"][0]["declares_fcs"], false);
 
@@ -8893,7 +8865,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "info",
         equal_ts_path.to_str().unwrap(),
     ];
-    let equal_ts_doc: serde_json::Value =
+    let equal_ts_doc: Value =
         serde_json::from_str(&assert_success(&run(&equal_ts_args), &equal_ts_args)).unwrap();
     assert_eq!(
         equal_ts_doc["result"]["files"][0]["strict_time_order"],
@@ -8913,7 +8885,7 @@ fn files_info_header_only_skips_packet_blocks_and_omits_scan_fields() {
         "info",
         increasing_ts_path.to_str().unwrap(),
     ];
-    let increasing_ts_doc: serde_json::Value = serde_json::from_str(&assert_success(
+    let increasing_ts_doc: Value = serde_json::from_str(&assert_success(
         &run(&increasing_ts_args),
         &increasing_ts_args,
     ))
@@ -8943,7 +8915,7 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
         missing.to_str().unwrap(),
     ]);
     assert!(!json_out.status.success());
-    let doc: serde_json::Value = serde_json::from_str(&stdout(&json_out)).unwrap();
+    let doc: Value = serde_json::from_str(&stdout(&json_out)).unwrap();
     assert_eq!(doc["result"]["summary"]["files_total"], 2);
     assert_eq!(doc["result"]["summary"]["files_succeeded"], 1);
     assert_eq!(doc["result"]["summary"]["files_failed"], 1);
@@ -8961,7 +8933,7 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
         missing.to_str().unwrap(),
     ]);
     assert!(!ndjson_out.status.success());
-    let records: Vec<serde_json::Value> = stdout(&ndjson_out)
+    let records: Vec<Value> = stdout(&ndjson_out)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -9003,7 +8975,7 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
     child.stdin.take().unwrap().write_all(&pcap_bytes).unwrap();
     let stdin_out = child.wait_with_output().unwrap();
     assert!(stdin_out.status.success(), "{stdin_out:?}");
-    let stdin_doc: serde_json::Value = serde_json::from_str(&stdout(&stdin_out)).unwrap();
+    let stdin_doc: Value = serde_json::from_str(&stdout(&stdin_out)).unwrap();
     assert_eq!(stdin_doc["result"]["files"][0]["path"], "-");
     assert_eq!(stdin_doc["result"]["files"][0]["packets"], 1);
     assert_eq!(
@@ -9030,7 +9002,7 @@ fn files_info_multi_file_errors_stdin_limits_and_docs() {
         .unwrap();
     let no_hash_out = no_hash_stdin.wait_with_output().unwrap();
     assert!(no_hash_out.status.success(), "{no_hash_out:?}");
-    let no_hash_doc: serde_json::Value = serde_json::from_str(&stdout(&no_hash_out)).unwrap();
+    let no_hash_doc: Value = serde_json::from_str(&stdout(&no_hash_out)).unwrap();
     assert_eq!(
         no_hash_doc["result"]["files"][0]["file_size"],
         pcap_bytes.len() as u64
@@ -9171,7 +9143,7 @@ fn files_info_full_csv_emits_packet_comments_and_text_renders_pcapng_options() {
         "info",
         capture_file.to_str().unwrap(),
     ];
-    let json_doc: serde_json::Value =
+    let json_doc: Value =
         serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
     let iface_options = json_doc["result"]["files"][0]["interfaces"][0]["options"]
         .as_array()
@@ -9262,7 +9234,7 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
         "--header-only",
         capture_file.to_str().unwrap(),
     ];
-    let header_doc: serde_json::Value =
+    let header_doc: Value =
         serde_json::from_str(&assert_success(&run(&header_args), &header_args)).unwrap();
     assert_eq!(header_doc["result"]["files"][0]["status"], "ok");
     assert_eq!(
@@ -9277,7 +9249,7 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
         "info",
         capture_file.to_str().unwrap(),
     ];
-    let full_doc: serde_json::Value =
+    let full_doc: Value =
         serde_json::from_str(&assert_success(&run(&full_args), &full_args)).unwrap();
     let entry = &full_doc["result"]["files"][0];
     assert_eq!(entry["status"], "ok");
@@ -9303,7 +9275,7 @@ fn files_info_full_scan_floors_subnanosecond_pcapng_timestamps() {
         "info",
         reversed_file.to_str().unwrap(),
     ];
-    let reversed_doc: serde_json::Value =
+    let reversed_doc: Value =
         serde_json::from_str(&assert_success(&run(&reversed_args), &reversed_args)).unwrap();
     assert_eq!(
         reversed_doc["result"]["files"][0]["strict_time_order"],
@@ -9367,7 +9339,7 @@ fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
         "--allow-truncated",
         truncated_path.to_str().unwrap(),
     ];
-    let json_doc: serde_json::Value =
+    let json_doc: Value =
         serde_json::from_str(&assert_success(&run(&json_args), &json_args)).unwrap();
     assert_eq!(json_doc["result"]["files"][0]["status"], "ok");
     assert_eq!(json_doc["result"]["files"][0]["packets"], 1);
@@ -9412,7 +9384,7 @@ fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
         intact_path.to_str().unwrap(),
         truncated_path.to_str().unwrap(),
     ];
-    let multi_json_doc: serde_json::Value =
+    let multi_json_doc: Value =
         serde_json::from_str(&assert_success(&run(&multi_json_args), &multi_json_args)).unwrap();
     assert_eq!(multi_json_doc["result"]["summary"]["files_succeeded"], 2);
     assert_eq!(multi_json_doc["diagnostics"].as_array().unwrap().len(), 1);
@@ -9437,7 +9409,7 @@ fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
         truncated_path.to_str().unwrap(),
     ];
     let ndjson_text = assert_success(&run(&multi_ndjson_args), &multi_ndjson_args);
-    let events: Vec<serde_json::Value> = ndjson_text
+    let events: Vec<Value> = ndjson_text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -9468,7 +9440,7 @@ fn files_info_allow_truncated_recovers_and_emits_diagnostics() {
         "--allow-truncated",
         header_truncated_path.to_str().unwrap(),
     ];
-    let header_ok_doc: serde_json::Value =
+    let header_ok_doc: Value =
         serde_json::from_str(&assert_success(&run(&header_ok_args), &header_ok_args)).unwrap();
     assert_eq!(header_ok_doc["result"]["files"][0]["status"], "ok");
     assert_eq!(
@@ -9532,7 +9504,7 @@ fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete()
         "info",
         spb_only_path.to_str().unwrap(),
     ];
-    let spb_json: serde_json::Value =
+    let spb_json: Value =
         serde_json::from_str(&assert_success(&run(&spb_json_args), &spb_json_args)).unwrap();
     assert_eq!(spb_json["result"]["files"][0]["packets"], 2);
     assert!(
@@ -9574,7 +9546,7 @@ fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete()
         "info",
         empty_path.to_str().unwrap(),
     ];
-    let empty_json: serde_json::Value =
+    let empty_json: Value =
         serde_json::from_str(&assert_success(&run(&empty_args), &empty_args)).unwrap();
     assert_eq!(empty_json["result"]["files"][0]["packets"], 0);
     assert!(
@@ -9598,7 +9570,7 @@ fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete()
         "info",
         mixed_ordered_path.to_str().unwrap(),
     ];
-    let mixed_ordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+    let mixed_ordered_json: Value = serde_json::from_str(&assert_success(
         &run(&mixed_ordered_args),
         &mixed_ordered_args,
     ))
@@ -9624,7 +9596,7 @@ fn files_info_omits_strict_time_order_when_timestamps_are_absent_or_incomplete()
         "info",
         mixed_unordered_path.to_str().unwrap(),
     ];
-    let mixed_unordered_json: serde_json::Value = serde_json::from_str(&assert_success(
+    let mixed_unordered_json: Value = serde_json::from_str(&assert_success(
         &run(&mixed_unordered_args),
         &mixed_unordered_args,
     ))
@@ -9731,10 +9703,9 @@ fn generate_commands_emit_structured_output_format_errors() {
             "{json_args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-                panic!("{json_args:?} invalid JSON: {error}\n{}", stdout(&output))
-            });
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("{json_args:?} invalid JSON: {error}\n{}", stdout(&output))
+        });
         assert_eq!(envelope["schema"], "packetcraftr.output/v24");
         assert!(envelope["command"].is_null());
         assert_eq!(envelope["mode"], "aggregate");
@@ -9766,7 +9737,7 @@ fn generate_commands_emit_structured_output_format_errors() {
         let text = stdout(&output);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{ndjson_args:?}: {text}");
-        let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let record: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(record["schema"], "packetcraftr.output/v24");
         assert!(record["command"].is_null());
         assert_eq!(record["mode"], "stream");
@@ -9801,7 +9772,7 @@ fn generate_commands_emit_structured_output_format_errors() {
     let output = run(&post_args);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
-    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["error"]["code"], "cli.output_format");
     assert!(
         envelope["error"]["remediation"]
@@ -9822,7 +9793,7 @@ fn generate_commands_emit_structured_output_format_errors() {
     let output = run(&alias_args);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
-    let record: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let record: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
     assert_eq!(record["error"]["code"], "cli.output_format");
     assert!(
         record["error"]["message"]
@@ -9842,7 +9813,7 @@ fn generate_commands_emit_structured_output_format_errors() {
     let output = run(&timed_ndjson_args);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
-    let record: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let record: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
     assert_eq!(record["event"], "error");
     assert_eq!(record["error"]["code"], "cli.output_format");
 }
@@ -10100,8 +10071,7 @@ fn findings_diff_enforces_max_result_bytes_for_json_and_ndjson() {
     ];
     let baseline_json = assert_success(&run(&json_args), &json_args);
     let (_, tail) = baseline_json.split_once("\"result\":").unwrap();
-    let mut values =
-        serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<serde_json::Value>();
+    let mut values = serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<Value>();
     let _ = values.next().unwrap().unwrap();
     let json_result_bytes = values.byte_offset();
     assert!(
@@ -10188,7 +10158,7 @@ fn missing_field_errors_include_remediation_with_alternative_format() {
     ];
     let read_output = run(&read_args);
     assert_eq!(read_output.status.code(), Some(2));
-    let read_envelope: serde_json::Value = serde_json::from_slice(&read_output.stdout).unwrap();
+    let read_envelope: Value = serde_json::from_slice(&read_output.stdout).unwrap();
     assert_eq!(read_envelope["error"]["kind"], "usage");
     let read_hint = read_envelope["error"]["remediation"]
         .as_str()
@@ -10209,8 +10179,7 @@ fn missing_field_errors_include_remediation_with_alternative_format() {
     let dissect_output = run(&dissect_args);
     assert_eq!(dissect_output.status.code(), Some(2));
     let dissect_text = stdout(&dissect_output);
-    let dissect_record: serde_json::Value =
-        serde_json::from_str(dissect_text.lines().next().unwrap()).unwrap();
+    let dissect_record: Value = serde_json::from_str(dissect_text.lines().next().unwrap()).unwrap();
     assert_eq!(dissect_record["error"]["kind"], "usage");
     let dissect_hint = dissect_record["error"]["remediation"]
         .as_str()

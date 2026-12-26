@@ -83,7 +83,7 @@ impl Collector {
         record: &FrameRecord<'_>,
         conversation: crate::analysis::Conversation<'_>,
         tcp: crate::analysis::TcpView<'_>,
-        prior: handshake::Prior,
+        prior: Prior,
         findings: &mut Vec<Finding>,
     ) {
         let flow = conversation.flow;

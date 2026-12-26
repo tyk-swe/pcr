@@ -67,7 +67,7 @@ impl crate::commands::Spec for Args {
     }];
     const CANCELLATION: bool = false;
 
-    fn resources(&self, settings: &mut crate::resources::Settings<'_>) {
+    fn resources(&self, settings: &mut Settings<'_>) {
         self.policy.resources(settings);
     }
 

@@ -6,17 +6,17 @@
 use crate::output::envelope::Published;
 use packetcraftr::scan::followup;
 
-use crate::{errors::CliError, invocation::StreamEncoder, output};
+use crate::{errors::CliError, invocation::StreamEncoder};
 
 pub(super) fn emit_event(event: followup::Event, stream: &StreamEncoder) -> Result<(), CliError> {
     match event {
         followup::Event::Scan(event) => {
-            let published = output::envelope::Published::<super::output::Event>::try_from(event)
-                .map_err(CliError::classified)?;
+            let published =
+                Published::<super::output::Event>::try_from(event).map_err(CliError::classified)?;
             Ok(stream.emit_published(published)?)
         }
         followup::Event::Trace(packetcraftr::traceroute::hosts::Event::Diagnostic(diagnostic)) => {
-            Ok(stream.emit_published(output::envelope::Published::new(
+            Ok(stream.emit_published(Published::new(
                 super::output::Event::Diagnostic {},
                 vec![diagnostic],
             ))?)
@@ -42,13 +42,11 @@ pub(super) fn emit_complete(
         traceroute,
     } = streamed;
     for endpoint in endpoints {
-        stream.emit_published(output::envelope::Published::<super::output::Event>::from(
-            endpoint,
-        ))?;
+        stream.emit_published(Published::<super::output::Event>::from(endpoint))?;
     }
     emit_hosts(std::mem::take(&mut report.hosts), reverse_dns, stream)?;
     Ok(
-        stream.complete_published(output::envelope::Published::<super::output::Event>::from((
+        stream.complete_published(Published::<super::output::Event>::from((
             report, plan, traceroute,
         )))?,
     )

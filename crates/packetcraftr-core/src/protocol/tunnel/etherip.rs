@@ -54,7 +54,7 @@ reflective_layer! {
 pub(crate) struct EtheripCodec;
 
 impl Codec for EtheripCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &etherip_schema().protocol
     }
 

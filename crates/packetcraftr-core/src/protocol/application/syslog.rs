@@ -435,12 +435,12 @@ fn parse(input: &Bytes) -> Option<Syslog> {
 pub(crate) struct SyslogCodec;
 
 impl Codec for SyslogCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &syslog_schema().protocol
     }
 
-    fn accepts_decoded_protocol(&self, protocol: &crate::layer::Id) -> bool {
-        protocol == self.protocol_id() || protocol == &crate::layer::Raw::ID
+    fn accepts_decoded_protocol(&self, protocol: &Id) -> bool {
+        protocol == self.protocol_id() || protocol == &Raw::ID
     }
 
     fn encode(

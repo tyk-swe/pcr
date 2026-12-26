@@ -50,7 +50,7 @@ reflective_layer! {
 pub(crate) struct EthernetCodec;
 
 impl Codec for EthernetCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ethernet_schema().protocol
     }
 

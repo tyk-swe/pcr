@@ -88,9 +88,7 @@ pub(super) fn check_adaptive_prepared(
     reservation: usize,
     window: usize,
 ) -> Result<(), Error> {
-    let wave = window.saturating_mul(
-        std::mem::size_of::<Batch<Probe>>().saturating_add(std::mem::size_of::<Probe>()),
-    );
+    let wave = window.saturating_mul(size_of::<Batch<Probe>>().saturating_add(size_of::<Probe>()));
     if reservation.saturating_add(wave) > request.limits.max_prepared_bytes {
         return Err(prepared_limit(request));
     }

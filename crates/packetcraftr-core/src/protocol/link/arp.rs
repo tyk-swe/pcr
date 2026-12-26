@@ -84,7 +84,7 @@ reflective_layer! {
 pub(crate) struct ArpCodec;
 
 impl Codec for ArpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &arp_schema().protocol
     }
 

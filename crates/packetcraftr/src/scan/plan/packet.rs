@@ -240,11 +240,7 @@ fn decode_inner(
     else {
         return Vec::new();
     };
-    decoded
-        .packet
-        .iter()
-        .map(packetcraftr_core::layer::Layer::clone_box)
-        .collect()
+    decoded.packet.iter().map(Layer::clone_box).collect()
 }
 
 fn push_typed_tunnel(
@@ -371,7 +367,7 @@ pub(in crate::scan) fn sent_probe_matches(
     sent: &Packet,
 ) -> bool {
     if probe.udp_profile.as_ref().is_some_and(|profile| {
-        probe.endpoint.transport() != crate::probe::Transport::Udp
+        probe.endpoint.transport() != probe::Transport::Udp
             || profile.payload(probe.sequence) != probe.udp_payload
     }) {
         return false;
@@ -510,7 +506,7 @@ mod tests {
             udp_payload: Bytes::from(payload),
             ..udp_probe(BuiltinProtocol::Ntp.udp_ports()[0])
         };
-        let empty = std::sync::Arc::new(
+        let empty = Arc::new(
             packetcraftr_core::registry::Builder::default()
                 .build()
                 .unwrap(),

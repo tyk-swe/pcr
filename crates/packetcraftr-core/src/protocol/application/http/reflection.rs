@@ -8,8 +8,8 @@ use super::{Http, StartLine};
 use crate::{field, layer::reflective_layer, protocol::common::read_only};
 
 const HEADER_FIELDS: &[crate::layer::FieldSchema] = &[
-    crate::protocol::common::structured::member("name", crate::field::Kind::Text, &[]),
-    crate::protocol::common::structured::member("value", crate::field::Kind::Bytes, &[]),
+    crate::protocol::common::structured::member("name", field::Kind::Text, &[]),
+    crate::protocol::common::structured::member("value", field::Kind::Bytes, &[]),
 ];
 reflective_layer! {
     pub(super) fn http_schema() => { protocol: crate::layer::Id::new(NAME), name: "HTTP/1" }

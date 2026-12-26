@@ -194,12 +194,10 @@ pub(super) fn run(
                     stream_capture_error("write capture output failed", source)
                 })?;
             } else if format == Format::Ndjson {
-                stream.emit_published(
-                    crate::output::envelope::Published::<output::PacketEvent>::from((
-                        summary.packets_built,
-                        built,
-                    )),
-                )?;
+                stream.emit_published(Published::<output::PacketEvent>::from((
+                    summary.packets_built,
+                    built,
+                )))?;
             } else {
                 rendering::render_packet(invocation, built, format, stream.presentation())?;
             }

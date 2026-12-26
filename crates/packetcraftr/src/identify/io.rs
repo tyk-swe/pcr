@@ -71,9 +71,7 @@ impl Reply {
         let outcome = match &source {
             tcp::Error::Cancelled(_) => IoOutcome::Cancelled,
             tcp::Error::DeadlineExceeded => IoOutcome::TimedOut,
-            tcp::Error::Socket(source) if packetcraftr_netio::bounded::timed_out(source) => {
-                IoOutcome::TimedOut
-            }
+            tcp::Error::Socket(source) if bounded::timed_out(source) => IoOutcome::TimedOut,
             _ => IoOutcome::Failed,
         };
         Self {
@@ -88,9 +86,7 @@ impl Reply {
                 IoOutcome::Cancelled
             }
             udp::Error::Interrupted(_) => IoOutcome::TimedOut,
-            udp::Error::Socket(source) if packetcraftr_netio::bounded::timed_out(source) => {
-                IoOutcome::TimedOut
-            }
+            udp::Error::Socket(source) if bounded::timed_out(source) => IoOutcome::TimedOut,
             _ => IoOutcome::Failed,
         };
         Self {

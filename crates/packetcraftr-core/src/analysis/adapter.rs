@@ -186,7 +186,7 @@ pub(crate) fn ip_fragments(
     struct Ipv6Network {
         source: std::net::Ipv6Addr,
         destination: std::net::Ipv6Addr,
-        payload_length: crate::field::WireValue<u16>,
+        payload_length: WireValue<u16>,
         layer_index: usize,
         path_index: usize,
     }
@@ -524,8 +524,7 @@ fn replayed_ipv6_encapsulation(decoded: &DecodedPacket) -> Vec<EncapsulationIden
                 return replayed;
             }
         } else if in_ipv6
-            && let Some(EncapsulationIdentifier::Ah { spi }) =
-                identity::tunnel_identifier(layer, None)
+            && let Some(EncapsulationIdentifier::Ah { spi }) = tunnel_identifier(layer, None)
         {
             replayed.push(EncapsulationIdentifier::Ah { spi });
         }

@@ -154,14 +154,10 @@ pub(in crate::scan::executor::pipeline) fn charge(capacity: usize, sources: usiz
         .saturating_add(1)
         .saturating_mul(2048)
         // New epoch scopes are allocated before the emptied old table drops.
-        .saturating_add(
-            sources
-                .saturating_mul(std::mem::size_of::<Scope>())
-                .saturating_mul(2),
-        )
+        .saturating_add(sources.saturating_mul(size_of::<Scope>()).saturating_mul(2))
         .saturating_add(
             identity::MAX_RESPONSE_IDENTITIES
-                .saturating_mul(std::mem::size_of::<Identity>())
+                .saturating_mul(size_of::<Identity>())
                 .saturating_mul(2),
         )
 }

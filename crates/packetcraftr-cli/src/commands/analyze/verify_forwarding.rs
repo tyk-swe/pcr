@@ -65,10 +65,7 @@ impl crate::commands::Spec for Args {
         );
     }
 
-    fn run(
-        self,
-        invocation: &crate::invocation::Invocation,
-    ) -> Result<crate::commands::CommandExit, CliError> {
+    fn run(self, invocation: &crate::invocation::Invocation) -> Result<CommandExit, CliError> {
         run(invocation, self)
     }
 }

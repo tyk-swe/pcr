@@ -250,7 +250,7 @@ fn new_case(
     }
 }
 
-fn mutation_failure(source: crate::field::Error) -> CaseFailure {
+fn mutation_failure(source: field::Error) -> CaseFailure {
     CaseFailure::with_source(
         "mutation was rejected",
         Classification::new(

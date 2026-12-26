@@ -123,7 +123,7 @@ reflective_layer! {
 pub(crate) struct UdpCodec;
 
 impl Codec for UdpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &udp_schema().protocol
     }
 
@@ -260,8 +260,8 @@ fn validate_child_selection(
     let Some(child) = context.child else {
         return Ok(diagnostics);
     };
-    if child.is_builtin(crate::protocol::BuiltinProtocol::Padding.id())
-        || child.is_builtin(crate::protocol::BuiltinProtocol::Malformed.id())
+    if child.is_builtin(BuiltinProtocol::Padding.id())
+        || child.is_builtin(BuiltinProtocol::Malformed.id())
     {
         return Ok(diagnostics);
     }

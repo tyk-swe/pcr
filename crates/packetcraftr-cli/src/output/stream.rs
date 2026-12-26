@@ -38,7 +38,7 @@ pub fn write_unattributed_error(
     let line = serialize_line(
         &Envelope::error_record(command, 0, error),
         0,
-        crate::output::stream::MAX_RECORD_BYTES,
+        MAX_RECORD_BYTES,
         None,
     )?;
     writer
@@ -309,7 +309,7 @@ impl StreamEncoder {
             &mut output.pending,
             &record,
             sequence,
-            crate::output::stream::MAX_RECORD_BYTES,
+            MAX_RECORD_BYTES,
             None,
         )?;
         if let Err(error) = check_publication_budget(self.deadline.as_deref(), "serialization") {

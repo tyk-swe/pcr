@@ -78,7 +78,7 @@ const MAX_INTERFACE_NAME_BYTES: usize = 4096;
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
     pub interfaces: Vec<Id>,
-    pub settings: super::Settings,
+    pub settings: Settings,
 }
 
 impl GroupRequest {

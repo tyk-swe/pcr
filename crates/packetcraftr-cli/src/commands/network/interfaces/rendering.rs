@@ -41,7 +41,7 @@ pub(super) fn interface_line(interface: &output::network::Interface) -> String {
     )
 }
 
-pub(super) fn interface_flags(flags: &crate::output::network::Flags) -> String {
+pub(super) fn interface_flags(flags: &output::network::Flags) -> String {
     let mut set = Vec::new();
     if flags.up {
         set.push("up");

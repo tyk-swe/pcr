@@ -95,7 +95,7 @@ pub(crate) struct LinuxSllCodec;
 pub(crate) struct LinuxSll2Codec;
 
 impl Codec for LinuxSllCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &linux_sll_schema().protocol
     }
 
@@ -167,7 +167,7 @@ impl Codec for LinuxSllCodec {
 }
 
 impl Codec for LinuxSll2Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &linux_sll2_schema().protocol
     }
 

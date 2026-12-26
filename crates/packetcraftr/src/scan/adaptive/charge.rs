@@ -18,24 +18,22 @@ pub(in crate::scan) fn state_charge(
     scoped_bytes: usize,
     shared_bytes: usize,
 ) -> usize {
-    let host = std::mem::size_of::<Host>()
-        .saturating_add(2usize.saturating_mul(std::mem::size_of::<HostIdentity>()))
-        .saturating_add(std::mem::size_of::<Condition>())
-        .saturating_add(std::mem::size_of::<(IpAddr, Option<interface::Id>)>())
-        .saturating_add(std::mem::size_of::<usize>())
+    let host = size_of::<Host>()
+        .saturating_add(2usize.saturating_mul(size_of::<HostIdentity>()))
+        .saturating_add(size_of::<Condition>())
+        .saturating_add(size_of::<(IpAddr, Option<interface::Id>)>())
+        .saturating_add(size_of::<usize>())
         .saturating_add(
             CITED_SEQUENCES
                 .saturating_mul(3)
-                .saturating_mul(std::mem::size_of::<u64>()),
+                .saturating_mul(size_of::<u64>()),
         );
     // Reserve conservative B-tree node/allocation slack for the mutually
     // exclusive endpoint ready/retry entries and the three per-slot indexes.
     // Replacement removes old entries; retries never leave stale index state.
-    let slot = std::mem::size_of::<Slot>()
-        .saturating_add(384)
-        .saturating_add(
-            endpoints_per_host.saturating_mul(std::mem::size_of::<Endpoint>().saturating_add(192)),
-        );
+    let slot = size_of::<Slot>().saturating_add(384).saturating_add(
+        endpoints_per_host.saturating_mul(size_of::<Endpoint>().saturating_add(192)),
+    );
     let hosts = host_count
         .saturating_mul(host.saturating_add(slot).saturating_mul(2))
         .saturating_add(
@@ -43,17 +41,17 @@ pub(in crate::scan) fn state_charge(
                 .saturating_mul(endpoints_per_host)
                 .saturating_mul(4)
                 .saturating_mul(
-                    std::mem::size_of::<(IpAddr, ControlResponder)>()
-                        .saturating_add(CITED_SEQUENCES.saturating_mul(std::mem::size_of::<u64>())),
+                    size_of::<(IpAddr, ControlResponder)>()
+                        .saturating_add(CITED_SEQUENCES.saturating_mul(size_of::<u64>())),
                 ),
         );
     let live = pending_bound.saturating_mul(2).saturating_mul(
-        std::mem::size_of::<u64>()
-            .saturating_add(std::mem::size_of::<usize>())
-            .saturating_add(std::mem::size_of::<Selection>()),
+        size_of::<u64>()
+            .saturating_add(size_of::<usize>())
+            .saturating_add(size_of::<Selection>()),
     );
-    std::mem::size_of::<Controller>()
-        .saturating_add(std::mem::size_of::<Work>())
+    size_of::<Controller>()
+        .saturating_add(size_of::<Work>())
         .saturating_add(hosts)
         .saturating_add(live)
         .saturating_add(scoped_bytes.saturating_mul(8))

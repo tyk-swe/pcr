@@ -50,7 +50,7 @@ impl Selector {
 pub(super) struct ListSelection {
     pub(super) selector: Selector,
     /// Rooted at a placeholder name, because `Path::get` applies components only.
-    pub(super) element: Option<crate::field::Path>,
+    pub(super) element: Option<field::Path>,
 }
 
 /// The slots are separate so `udp.stream` can never observe a TCP index.
@@ -82,14 +82,14 @@ pub(super) enum LayerRead {
     },
     Nested {
         protocol: crate::layer::Id,
-        path: Box<crate::field::Path>,
+        path: Box<field::Path>,
         root_index: usize,
         occurrence: Option<Occurrence>,
     },
     /// Elements a `[*]` or `[-1]` selects from the list at `list`.
     Selected {
         protocol: crate::layer::Id,
-        list: Box<crate::field::Path>,
+        list: Box<field::Path>,
         root_index: usize,
         selection: Box<ListSelection>,
         occurrence: Option<Occurrence>,
@@ -483,7 +483,7 @@ fn find_selector(text: &str) -> Option<(&str, Selector, &str)> {
         .map(|(start, length, selector)| (&text[..start], selector, &text[start + length..]))
 }
 
-type Selection<'a> = (crate::field::Path, ListSelection, &'a FieldSchema);
+type Selection<'a> = (field::Path, ListSelection, &'a FieldSchema);
 
 /// Types a path holding `[*]` or `[-1]` by checking it with a literal `[0]` in its place.
 /// `None` means the path holds no selector.
@@ -503,9 +503,7 @@ fn resolve_selection<'a>(
             "`{path}` has more than one list selector; a path takes one `[*]` or `[-1]`"
         )));
     }
-    let list = before
-        .parse::<crate::field::Path>()
-        .map_err(|_| unknown())?;
+    let list = before.parse::<field::Path>().map_err(|_| unknown())?;
     let declared = list.schema(schema).ok_or_else(&unknown)?;
     if !matches!(declared.kind, field::Kind::List | field::Kind::Any) || before.ends_with(']') {
         return Err(syntax(format!(
@@ -513,7 +511,7 @@ fn resolve_selection<'a>(
         )));
     }
     let element = format!("{before}[0]{after}")
-        .parse::<crate::field::Path>()
+        .parse::<field::Path>()
         .map_err(|_| unknown())?
         .schema(schema)
         .ok_or_else(&unknown)?;
@@ -522,7 +520,7 @@ fn resolve_selection<'a>(
     } else {
         Some(
             format!("_{after}")
-                .parse::<crate::field::Path>()
+                .parse::<field::Path>()
                 .map_err(|_| unknown())?,
         )
     };
@@ -592,9 +590,7 @@ pub(super) fn resolve(path: &str, registry: &Registry, offset: usize) -> Result<
                 path,
             )));
         }
-        let nested = tail
-            .parse::<crate::field::Path>()
-            .map_err(|_| unknown_field())?;
+        let nested = tail.parse::<field::Path>().map_err(|_| unknown_field())?;
         let declared = nested.schema(schema).ok_or_else(unknown_field)?;
         if nested.is_nested() {
             let root_index = schema

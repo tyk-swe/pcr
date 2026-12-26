@@ -116,20 +116,19 @@ impl<P: PacketProviders, K: Clock> Executor<Exchange> for WorkflowExecutor<'_, P
     fn execute(&mut self, exchange: &Exchange) -> Result<ExchangeEvidence, BoundaryError> {
         validate_capture(&exchange.limits, &self.collection)?;
         let max_responses = exchange.limits.evidence.max_frames;
-        let registry = std::sync::Arc::clone(self.client.registry());
+        let registry = Arc::clone(self.client.registry());
         let stop_probe = exchange.probe.clone();
         let stop_limits = exchange.limits.message;
-        let mut matches_request =
-            |_request_index: usize,
-             sent: &packetcraftr_core::packet::Packet,
-             response: &packetcraftr_core::decode::DecodedPacket| {
-                correlation::observe(self.client.registry(), ProbeTransport::Udp, sent, response)
-                    .is_some()
-            };
+        let mut matches_request = |_request_index: usize,
+                                   sent: &packetcraftr_core::packet::Packet,
+                                   response: &DecodedPacket| {
+            correlation::observe(self.client.registry(), ProbeTransport::Udp, sent, response)
+                .is_some()
+        };
         let mut stop_after_response =
             |_request_index: usize,
              sent: &packetcraftr_core::packet::Packet,
-             response: &packetcraftr_core::decode::DecodedPacket| {
+             response: &DecodedPacket| {
                 matches!(
                     classify_response(&registry, &stop_probe, sent, response, stop_limits),
                     Some(ResponseClassification::Response(_))
@@ -184,9 +183,7 @@ impl<P: TcpProviders, K: Clock> WorkflowExecutor<'_, P, K> {
                 cancellation: self.client.cancellation.as_ref(),
                 max_message_bytes: query.max_message_bytes,
             },
-            std::sync::Arc::new(crate::providers::TcpOf(std::sync::Arc::clone(
-                &self.client.providers,
-            ))),
+            Arc::new(crate::providers::TcpOf(Arc::clone(&self.client.providers))),
             &self.client.clock,
         )?;
         Ok(TcpEvidence {

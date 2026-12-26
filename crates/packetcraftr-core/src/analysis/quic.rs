@@ -530,7 +530,7 @@ impl Collector {
         }
         let indexes: Vec<_> = self.states.keys().copied().collect();
         for index in indexes {
-            crate::analysis::session::check(deadline)?;
+            session::check(deadline)?;
             let Some(mut state) = self.states.remove(&index) else {
                 continue;
             };
@@ -541,7 +541,7 @@ impl Collector {
             }
             self.summary.decrypted_packets += state.report.metrics.decrypted_packets - before;
             self.store(index, state);
-            crate::analysis::session::check(deadline)?;
+            session::check(deadline)?;
             let mut events = Vec::new();
             self.enforce_memory(&mut events);
             for event in events {

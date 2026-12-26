@@ -169,7 +169,7 @@ fn framing_limit_preserves_received_bytes() {
 
 #[test]
 fn provenance_failure_preserves_received_bytes() {
-    let source_charge = 256 + std::mem::size_of::<SourceFrame>();
+    let source_charge = 256 + size_of::<SourceFrame>();
     let tracker = Tracker::new(2048 + 512 + 3 * source_charge - 1, 32).unwrap();
     let data = delivery(&tracker, 1, &[0xc0, 0], 0);
     let blocker = tracker
@@ -1480,7 +1480,7 @@ fn fragmented_tcp_resolves_event_filter_and_stream_dependencies() {
         fn observe(
             &mut self,
             record: &FrameRecord<'_>,
-            _deadline: &crate::budget::Deadline,
+            _deadline: &Deadline,
         ) -> Result<Vec<TcpEventRecord>, BoundaryError> {
             Ok(record.tcp_events.to_vec())
         }
@@ -1491,7 +1491,7 @@ fn fragmented_tcp_resolves_event_filter_and_stream_dependencies() {
             deadline: &Deadline,
             sink: &mut dyn FnMut(TcpEventRecord) -> Result<(), BoundaryError>,
         ) -> Result<(), BoundaryError> {
-            crate::analysis::session::deliver(deadline, run.trailing_tcp_events.clone(), sink)
+            session::deliver(deadline, run.trailing_tcp_events.clone(), sink)
         }
     }
 
@@ -1745,9 +1745,7 @@ fn capture_run_restores_reader_control_after_success_and_sink_failure() {
             },
             |_| {
                 if reject {
-                    return Err(crate::error::BoundaryError::from_error(
-                        CaptureError::EmptyInput,
-                    ));
+                    return Err(BoundaryError::from_error(CaptureError::EmptyInput));
                 }
                 Ok(())
             },

@@ -119,7 +119,7 @@ impl Clock for VirtualClock {
 
 struct SilentProvider;
 
-impl tcp::Provider for SilentProvider {
+impl Provider for SilentProvider {
     type Stream = std::net::TcpStream;
 
     fn connect(&self, _: SocketAddr, deadline: &Deadline) -> Result<Self::Stream, tcp::Error> {
@@ -165,7 +165,7 @@ struct HeldFirstProvider {
     release: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
-impl tcp::Provider for HeldFirstProvider {
+impl Provider for HeldFirstProvider {
     type Stream = DummyStream;
 
     fn connect(&self, endpoint: SocketAddr, _: &Deadline) -> Result<Self::Stream, tcp::Error> {
@@ -182,7 +182,7 @@ impl tcp::Provider for HeldFirstProvider {
 
 struct InstantOkProvider;
 
-impl tcp::Provider for InstantOkProvider {
+impl Provider for InstantOkProvider {
     type Stream = DummyStream;
 
     fn connect(&self, endpoint: SocketAddr, _: &Deadline) -> Result<Self::Stream, tcp::Error> {

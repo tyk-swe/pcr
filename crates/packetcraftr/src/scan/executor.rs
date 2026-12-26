@@ -296,7 +296,7 @@ fn route_probe(target: &SelectedAddress) -> Probe {
 impl<P: PacketProviders, K: Clock> Executor<Batch<Probe>> for ClientExecutor<'_, P, K> {
     fn execute(&mut self, batch: &Batch<Probe>) -> Result<Evidence, BoundaryError> {
         let first = batch.probe()?;
-        let registry = std::sync::Arc::clone(&self.configured()?.registry);
+        let registry = Arc::clone(&self.configured()?.registry);
         let packet = first.packet(&registry);
         if !sent_probe_matches(&registry, first, &packet) {
             return Err(EXECUTOR_FAULT.invalid("scan packet does not match its correlated probe"));

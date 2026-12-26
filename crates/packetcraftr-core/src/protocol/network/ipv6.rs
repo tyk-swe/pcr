@@ -83,7 +83,7 @@ reflective_layer! {
 pub(crate) struct Ipv6Codec;
 
 impl Codec for Ipv6Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ipv6_schema().protocol
     }
     fn encode(

@@ -26,7 +26,7 @@ mod tests;
 
 /// The global options and parsed matches a command launches with.
 pub(crate) struct Launch<'a> {
-    pub(crate) format: output::contract::Format,
+    pub(crate) format: Format,
     pub(crate) presentation: crate::invocation::Presentation,
     pub(crate) resource_diagnostics: bool,
     pub(crate) resource_preset: Option<Preset>,
@@ -56,7 +56,7 @@ impl Launch<'_> {
         ndjson: impl FnOnce(&Invocation, output::envelope::Error, Duration) -> Result<(), CliError>,
         stderr: impl Fn(&CliError) -> Result<(), CliError>,
     ) -> ExitCode {
-        let invocation = crate::invocation::Invocation::new(
+        let invocation = Invocation::new(
             self.format,
             StreamEncoder::unattributed(std::io::stdout()),
             arguments.run_time().map(Bounded::max_duration),
@@ -84,18 +84,10 @@ impl Launch<'_> {
         )
     }
 
-    pub(super) fn publish<T: Spec>(
-        self,
-        command: output::contract::Command,
-        arguments: T,
-    ) -> ExitCode {
+    pub(super) fn publish<T: Spec>(self, command: Command, arguments: T) -> ExitCode {
         let format = self.format;
-        if matches!(
-            format,
-            output::contract::Format::Raw
-                | output::contract::Format::Pcap
-                | output::contract::Format::PcapNg
-        ) && command.formats().contains(&format)
+        if matches!(format, Format::Raw | Format::Pcap | Format::PcapNg)
+            && command.formats().contains(&format)
             && std::io::stdout().is_terminal()
             && !self.force_binary_stdout
         {
@@ -123,7 +115,7 @@ impl Launch<'_> {
                 ),
             ))
         });
-        let mut invocation = crate::invocation::Invocation::new(
+        let mut invocation = Invocation::new(
             format,
             StreamEncoder::new(command, std::io::stdout()),
             arguments.publication_duration(),
@@ -187,7 +179,7 @@ impl Launch<'_> {
 }
 
 fn execute<T: Spec>(
-    invocation: &crate::invocation::Invocation,
+    invocation: &Invocation,
     kind: Command,
     arguments: T,
 ) -> Result<CommandExit, CliError> {
@@ -195,11 +187,8 @@ fn execute<T: Spec>(
     arguments.run(invocation)
 }
 
-fn require_success_terminal(
-    format: output::contract::Format,
-    stream: &StreamEncoder,
-) -> Result<(), CliError> {
-    if format == output::contract::Format::Ndjson && !stream.is_complete() {
+fn require_success_terminal(format: Format, stream: &StreamEncoder) -> Result<(), CliError> {
+    if format == Format::Ndjson && !stream.is_complete() {
         return Err(CliError::new(
             Kind::Internal,
             "NDJSON command returned without a terminal completion record",
@@ -208,22 +197,15 @@ fn require_success_terminal(
     Ok(())
 }
 
-fn command_failure(
-    invocation: &crate::invocation::Invocation,
-    command: output::contract::Command,
-    error: CliError,
-) -> ExitCode {
+fn command_failure(invocation: &Invocation, command: Command, error: CliError) -> ExitCode {
     command_failure_with(invocation, command, error, emit_json, emit_stderr_error)
 }
 
 fn command_failure_with(
-    invocation: &crate::invocation::Invocation,
-    command: output::contract::Command,
+    invocation: &Invocation,
+    command: Command,
     mut error: CliError,
-    json: impl FnOnce(
-        &crate::invocation::Invocation,
-        &output::envelope::Envelope<()>,
-    ) -> Result<(), CliError>,
+    json: impl FnOnce(&Invocation, &output::envelope::Envelope<()>) -> Result<(), CliError>,
     stderr: impl Fn(&CliError) -> Result<(), CliError>,
 ) -> ExitCode {
     let format = invocation.format;
@@ -241,7 +223,7 @@ fn command_failure_with(
             "NDJSON stream is incomplete; output is unavailable for a terminal record".to_owned(),
         );
         error.causes.insert(0, primary);
-        error.classification = packetcraftr_core::error::Classification::new(
+        error.classification = Classification::new(
             crate::code::IoStdout,
             Kind::Io,
             Some("treat the structured stream as incomplete"),

@@ -284,7 +284,7 @@ impl clap::FromArgMatches for CommandLine {
     }
 }
 
-impl clap::Subcommand for CommandLine {
+impl Subcommand for CommandLine {
     fn augment_subcommands(command: clap::Command) -> clap::Command {
         let output_arg = command
             .get_arguments()

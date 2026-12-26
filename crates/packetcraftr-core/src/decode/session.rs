@@ -133,8 +133,8 @@ impl<'registry> DecodeSession<'registry> {
             let layer = Self::validate_layer(codec.as_ref(), &cursor, decoded)?;
             let child = self.select_child(&layer);
             if child.protocol == Some(layer.protocol)
-                && crate::protocol::BuiltinProtocol::from_id(layer.protocol)
-                    .is_some_and(crate::protocol::BuiltinProtocol::stream_decode)
+                && BuiltinProtocol::from_id(layer.protocol)
+                    .is_some_and(BuiltinProtocol::stream_decode)
                 && self
                     .packet
                     .len()
@@ -415,8 +415,8 @@ impl<'registry> DecodeSession<'registry> {
         offset: usize,
     ) -> Result<(), Error> {
         let Some(required) = child.filter(|protocol| {
-            !crate::protocol::BuiltinProtocol::from_id(*protocol)
-                .is_some_and(crate::protocol::BuiltinProtocol::preserves_opaque_bytes)
+            !BuiltinProtocol::from_id(*protocol)
+                .is_some_and(BuiltinProtocol::preserves_opaque_bytes)
         }) else {
             return Ok(());
         };

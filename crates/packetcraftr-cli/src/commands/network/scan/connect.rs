@@ -76,7 +76,7 @@ pub(super) fn run(
                 crate::publication::emit_published(
                     invocation,
                     output::contract::Command::Scan,
-                    output::envelope::Published::new(report, diagnostics),
+                    Published::new(report, diagnostics),
                 )
             } else {
                 super::rendering::render_connect_text(invocation, &report, stream.presentation())?;

@@ -318,7 +318,7 @@ mod tests {
             })
             .unwrap();
         let mut report = Report::new("report");
-        super::anchor_journal(
+        anchor_journal(
             &mut report,
             &journal,
             &[("scan".to_owned(), "b".repeat(64))],
@@ -332,7 +332,7 @@ mod tests {
 
         let mut unjournaled = Report::new("report");
         assert!(
-            super::anchor_journal(
+            anchor_journal(
                 &mut unjournaled,
                 &journal,
                 &[("scan".to_owned(), "e".repeat(64))],

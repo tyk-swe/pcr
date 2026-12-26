@@ -135,7 +135,7 @@ fn dropped_readers_remain_charged_until_release() {
                     name: format!("test{index}"),
                 })
                 .collect(),
-            capture::Limits {
+            Limits {
                 snap_length: 64,
                 ..Default::default()
             },
@@ -322,7 +322,7 @@ fn elapsed_capture_wait(readiness: bool) {
                 index: 1,
                 name: "controlled".into(),
             },
-            capture::Limits {
+            Limits {
                 snap_length: 64,
                 ..Default::default()
             },
@@ -404,7 +404,7 @@ fn zero_duration_poll_respects_cancellation() {
                 index: 1,
                 name: "controlled".into(),
             },
-            capture::Limits {
+            Limits {
                 snap_length: 64,
                 ..Default::default()
             },
@@ -473,7 +473,7 @@ impl NativeCaptureSource for EventSource {
         self.entered.fetch_add(1, Ordering::SeqCst);
         match self.events.recv() {
             Ok(ControlledEvent::Packet(byte)) => Ok(NativeCaptureEvent::Packet(
-                crate::capture::live::NativeCapturedPacket {
+                capture::live::NativeCapturedPacket {
                     timestamp: std::time::SystemTime::now(),
                     received_at: Some(Instant::now()),
                     captured_length: 1,
@@ -579,7 +579,7 @@ fn two_interface_event_group(
                 name: "active1".into(),
             },
         ],
-        capture::Limits {
+        Limits {
             snap_length: 64,
             ..Default::default()
         },

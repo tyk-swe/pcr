@@ -100,7 +100,7 @@ impl crate::codec::Codec for QuicCodec {
         &self,
         _: &dyn crate::layer::Layer,
         _: &[u8],
-        context: &crate::codec::EncodeContext<'_>,
+        context: &EncodeContext<'_>,
     ) -> Result<crate::codec::Encoded, crate::codec::Error> {
         Quic::default()
             .encode_wire(context)
@@ -109,7 +109,7 @@ impl crate::codec::Codec for QuicCodec {
     fn decode(
         &self,
         input: Bytes,
-        context: &crate::codec::DecodeContext<'_>,
+        context: &DecodeContext<'_>,
     ) -> Result<crate::codec::Decoded, crate::codec::Error> {
         let length = input.len();
         let (layer, fields) = Quic::parse_wire(input, context)?;

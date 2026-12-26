@@ -30,7 +30,7 @@ pub(super) fn record(
 ) -> Result<(), Error> {
     progress.evidence_bytes = progress
         .evidence_bytes
-        .checked_add(std::mem::size_of::<ProbeEvidence>())
+        .checked_add(size_of::<ProbeEvidence>())
         .and_then(|bytes| {
             bytes.checked_add(
                 probe

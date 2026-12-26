@@ -127,7 +127,7 @@ fn upgrade_offer() -> &'static [u8] {
 struct Rig {
     collector: Collector,
     tracker: Tracker,
-    deadline: Option<crate::budget::Deadline>,
+    deadline: Option<Deadline>,
     events: Vec<Event>,
     number: u64,
     generation: u64,
@@ -2165,7 +2165,7 @@ fn settings_ack_waits_for_peer() {
 #[test]
 fn expired_deadline_stops_analysis() {
     let mut rig = rig();
-    rig.deadline = Some(crate::budget::Deadline::immediate(None));
+    rig.deadline = Some(Deadline::immediate(None));
     let error = rig.send_on(flow(), CLIENT_PREFACE, 0).unwrap_err();
     assert!(matches!(error, Error::Analysis(_)), "{error:?}");
 }
@@ -2727,7 +2727,7 @@ fn body_sink_streams_unpadded_concurrent_data_and_propagates_errors() {
     // Verify sink errors abort processing cleanly.
     let mut failing = rig();
     failing.collector = failing.collector.with_body_sink(|_| {
-        Err(crate::error::BoundaryError::new(
+        Err(BoundaryError::new(
             "budget exceeded",
             crate::error::Classification::new(
                 crate::error::Code::InternalHttp2Failed,

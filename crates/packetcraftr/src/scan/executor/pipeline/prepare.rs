@@ -111,8 +111,8 @@ pub(super) fn plan_with_limit<'c, P: PacketProviders, K: Clock>(
     let source_capacity = planned.len().min(MAX_SOURCES);
     // Reserve source-vector capacity before allocation. Strings are charged
     // individually before cloning; this table is separate from route owners.
-    let mut interfaces_bytes = 256usize
-        .saturating_add(source_capacity.saturating_mul(std::mem::size_of::<interface::Id>()));
+    let mut interfaces_bytes =
+        256usize.saturating_add(source_capacity.saturating_mul(size_of::<interface::Id>()));
     let descriptions_bytes = planned.iter().fold(
         super::expiry::charge(planned.len().min(options.max_in_flight)),
         |bytes, planned| bytes.saturating_add(description_charge(planned.probe)),
@@ -273,7 +273,7 @@ pub(super) fn plan_with_limit<'c, P: PacketProviders, K: Clock>(
 pub(super) fn admit_one<P: PacketProviders, K: Clock>(
     plan: &mut Plan<'_, P, K>,
     registry: &std::sync::Arc<packetcraftr_core::registry::Registry>,
-    probe: &crate::scan::Probe,
+    probe: &Probe,
     maximum: usize,
     retain: bool,
 ) -> Result<(AuthorizedRoute, AdmittedProbe), BoundaryError> {

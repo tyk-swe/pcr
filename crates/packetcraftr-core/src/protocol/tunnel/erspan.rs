@@ -87,7 +87,7 @@ reflective_layer! {
 pub(crate) struct ErspanCodec;
 
 impl Codec for ErspanCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &erspan_schema().protocol
     }
 

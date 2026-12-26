@@ -324,7 +324,7 @@ mod tests {
     fn provider_set_udp_and_with_udp_expose_udp_capability() {
         let standalone = ProviderSet::udp(net::udp::SystemProvider);
         assert_udp(&standalone);
-        let layered = ProviderSet::tcp(net::tcp::SystemProvider, crate::target::SystemResolver)
+        let layered = ProviderSet::tcp(net::tcp::SystemProvider, target::SystemResolver)
             .with_udp(net::udp::SystemProvider);
         assert_udp(&layered);
     }

@@ -363,7 +363,7 @@ impl Tls13Cipher {
 
         let wire_len = (buf.len() + AEAD_TAG_LEN) as u16;
         let mut aad = [0_u8; 5];
-        aad[0] = crate::protocol::application::tls::CONTENT_TYPE_APPLICATION_DATA;
+        aad[0] = CONTENT_TYPE_APPLICATION_DATA;
         aad[1..3].copy_from_slice(&TLS_VERSION_12.to_be_bytes());
         aad[3..5].copy_from_slice(&wire_len.to_be_bytes());
 
@@ -380,7 +380,7 @@ impl Tls13Cipher {
             .expect("TLS 1.3 test record encryption succeeds");
         self.sequence += 1;
         Record {
-            content_type: crate::protocol::application::tls::CONTENT_TYPE_APPLICATION_DATA,
+            content_type: CONTENT_TYPE_APPLICATION_DATA,
             legacy_version: TLS_VERSION_12,
             body: Bytes::from(buf),
         }

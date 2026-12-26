@@ -206,7 +206,7 @@ pub(super) fn candidate_evidence(
         | ResponseClassification::Unrelated { reason, .. } => (None, reason, None),
     };
     ClassifiedAttempt {
-        evidence: crate::dns::AttemptEvidence {
+        evidence: AttemptEvidence {
             attempt: probe.attempt,
             server_address: probe.server_address,
             status,
@@ -226,7 +226,7 @@ pub(super) fn candidate_evidence(
 
 pub(super) fn timeout_evidence(probe: &Probe, sent_at: SystemTime) -> ClassifiedAttempt {
     ClassifiedAttempt {
-        evidence: crate::dns::AttemptEvidence {
+        evidence: AttemptEvidence {
             attempt: probe.attempt,
             server_address: probe.server_address,
             status: Outcome::Timeout,
@@ -255,7 +255,7 @@ pub(super) fn tcp_failure_evidence(
     reason: String,
 ) -> ClassifiedAttempt {
     ClassifiedAttempt {
-        evidence: crate::dns::AttemptEvidence {
+        evidence: AttemptEvidence {
             attempt: probe.attempt,
             server_address: probe.server_address,
             status,
@@ -313,7 +313,7 @@ pub(super) fn classify_tcp_response(
         Err(error) => (Outcome::DecodeFailure, None, error.to_string(), None),
     };
     Ok(ClassifiedAttempt {
-        evidence: crate::dns::AttemptEvidence {
+        evidence: AttemptEvidence {
             attempt: probe.attempt,
             server_address: probe.server_address,
             status,
@@ -429,7 +429,7 @@ fn dns_udp_ports(packet: &Packet) -> Option<UdpPorts> {
     let udp = packet
         .iter()
         .find(|layer| BuiltinProtocol::of(*layer) == Some(BuiltinProtocol::Udp))?;
-    let udp = packetcraftr_core::protocol::identity::transport_key(udp)?;
+    let udp = identity::transport_key(udp)?;
     Some(UdpPorts {
         source: udp.source_port,
         destination: udp.destination_port,

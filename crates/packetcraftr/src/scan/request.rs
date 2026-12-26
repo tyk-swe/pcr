@@ -68,7 +68,7 @@ impl Limits {
                     self.max_prepared_bytes,
                     super::MAX_PREPARED_BYTES,
                 ),
-                ("max_targets", self.max_targets, super::MAX_PROBES),
+                ("max_targets", self.max_targets, MAX_PROBES),
                 ("max_ports", self.max_ports, usize::from(u16::MAX) + 1),
                 ("max_probes", self.max_probes, MAX_PROBES),
             ],
@@ -134,13 +134,13 @@ impl Request {
     pub(super) fn has_ip_probes(&self) -> bool {
         self.endpoints
             .iter()
-            .any(|endpoint| matches!(endpoint, crate::probe::Endpoint::Ip { .. }))
+            .any(|endpoint| matches!(endpoint, probe::Endpoint::Ip { .. }))
             || self.discovery.runs()
                 && self
                     .discovery
                     .probes
                     .iter()
-                    .any(|endpoint| matches!(endpoint, crate::probe::Endpoint::Ip { .. }))
+                    .any(|endpoint| matches!(endpoint, probe::Endpoint::Ip { .. }))
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -186,7 +186,7 @@ impl Request {
                 reason: "profiles require UDP and at most 4096 port mappings".to_owned(),
             });
         }
-        let mut seen_profiles = std::collections::HashSet::new();
+        let mut seen_profiles = HashSet::new();
         let mut profile_bytes = 0usize;
         for profile in self.udp_profiles.values() {
             if seen_profiles.insert(std::sync::Arc::as_ptr(profile)) {
@@ -239,7 +239,7 @@ impl Request {
                 0
             };
         let minimum = super::plan::probe_count(1, endpoints, self.attempts)?;
-        crate::probe::check_probe_count::<Error>(minimum, self.limits.max_probes)?;
+        probe::check_probe_count::<Error>(minimum, self.limits.max_probes)?;
         self.validate_tcp_scan()?;
         self.validate_sctp_scan()
     }

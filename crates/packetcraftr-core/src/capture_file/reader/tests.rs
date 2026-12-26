@@ -193,14 +193,14 @@ fn buffered_readback_preserves_semantics() {
     }
 
     impl Read for Counted {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             self.reads.set(self.reads.get() + 1);
             self.input.read(buffer)
         }
     }
 
     impl Seek for Counted {
-        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
             self.input.seek(position)
         }
     }
@@ -276,19 +276,19 @@ struct InterruptingInput<F: FnMut()> {
     fail: bool,
 }
 
-impl<F: FnMut()> std::io::Read for InterruptingInput<F> {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+impl<F: FnMut()> Read for InterruptingInput<F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         (self.interrupt)();
         if self.fail {
-            return Err(std::io::Error::other("input failed"));
+            return Err(io::Error::other("input failed"));
         }
-        std::io::Read::read(&mut self.input, output)
+        Read::read(&mut self.input, output)
     }
 }
 
-impl<F: FnMut()> std::io::Seek for InterruptingInput<F> {
-    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-        std::io::Seek::seek(&mut self.input, position)
+impl<F: FnMut()> io::Seek for InterruptingInput<F> {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        io::Seek::seek(&mut self.input, position)
     }
 }
 

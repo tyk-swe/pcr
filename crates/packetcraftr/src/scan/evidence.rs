@@ -183,7 +183,7 @@ pub(super) struct Feedback {
 
 pub(super) struct ProbeClassifier<'a> {
     pub(super) observation_quality: Option<packetcraftr_netio::capture::ObservationQuality>,
-    pub(super) registry: &'a std::sync::Arc<Registry>,
+    pub(super) registry: &'a Arc<Registry>,
     pub(super) target: Arc<str>,
     pub(super) winners: HashMap<super::report::WinnerKey, Classification>,
     pub(super) rtt: RttAccumulator,
@@ -353,7 +353,7 @@ impl Classifier for ProbeClassifier<'_> {
         &self,
         probe: &Probe,
         sent: &SentPacket,
-        capture: &crate::probe::runner::UnsolicitedCapture,
+        capture: &probe::runner::UnsolicitedCapture,
         has_response: bool,
     ) -> Option<Event> {
         let received_at = capture.received_at?;

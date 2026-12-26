@@ -62,7 +62,7 @@ fn callback_tls_charged_until_exit() {
             let guard = Instant::now() + Duration::from_secs(5);
             while runtime.snapshot().active > active_while_blocked {
                 assert!(Instant::now() < guard);
-                std::thread::yield_now();
+                thread::yield_now();
             }
         }
     }
@@ -70,7 +70,7 @@ fn callback_tls_charged_until_exit() {
     let guard = Instant::now() + Duration::from_secs(5);
     while runtime.snapshot().active != 0 {
         assert!(Instant::now() < guard);
-        std::thread::yield_now();
+        thread::yield_now();
     }
     assert_eq!(
         active_while_blocked, 1,
@@ -82,7 +82,7 @@ fn wait_released(runtime: &Runtime) {
     let guard = Instant::now() + Duration::from_secs(5);
     while runtime.snapshot().active != 0 {
         assert!(Instant::now() < guard);
-        std::thread::yield_now();
+        thread::yield_now();
     }
 }
 
@@ -107,9 +107,7 @@ fn worker_admission_waits_for_cleanup_slot() {
     drop(slot);
     let worker = match premature {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            result.recv_timeout(Duration::from_secs(5)).unwrap()
-        }
+        Err(RecvTimeoutError::Timeout) => result.recv_timeout(Duration::from_secs(5)).unwrap(),
         Err(error) => panic!("worker admission disconnected: {error}"),
     };
     caller.join().unwrap();
@@ -214,7 +212,7 @@ fn parent_cancellation_preserves_independent_roots() {
         Deadline::new(Duration::from_secs(30)).with_cancellation(Some(cancellation.clone()));
     let control = Deadline::new(Duration::from_secs(30)).with_parent(Some(Arc::new(parent)));
     let (returned, result) = mpsc::channel();
-    let caller = std::thread::spawn(move || {
+    let caller = thread::spawn(move || {
         let result = worker.emit((), &control);
         returned
             .send(result.err().map(|error| error.classification().code))

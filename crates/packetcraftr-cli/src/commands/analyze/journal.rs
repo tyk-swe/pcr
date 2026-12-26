@@ -97,7 +97,7 @@ pub(in crate::commands) fn record_input(
     bytes: &[u8],
     scope_digest: Option<String>,
 ) -> Result<RecordInput, CliError> {
-    let allowed: Vec<&str> = crate::output::contract::Command::ALL
+    let allowed: Vec<&str> = Command::ALL
         .iter()
         .map(|command| command.as_str())
         .collect();

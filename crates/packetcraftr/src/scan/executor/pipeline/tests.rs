@@ -529,7 +529,7 @@ struct Feed {
     late: Vec<Option<u64>>,
 }
 
-impl crate::scan::executor::PipelineFeed for Feed {
+impl PipelineFeed for Feed {
     fn poll(&mut self, capacity: usize, _: Instant) -> Result<PipelinePoll, BoundaryError> {
         Ok(PipelinePoll {
             batches: if capacity == 0 {
@@ -604,7 +604,7 @@ fn admitted(
     let executor = executor(client, &operation);
     let mut admission = AdaptiveAdmission::new(1);
     for batch in batches {
-        admission::admit_adaptive(
+        admit_adaptive(
             &executor,
             std::slice::from_ref(batch),
             &options,
@@ -651,7 +651,7 @@ fn long_source_names_respect_prepared_memory_limits_before_capture() {
         "long source names exceeded the preparation budget but admission succeeded"
     );
     let mut feed = stream_feed(&client, &network, batches.clone());
-    let error = streaming::run_stream(
+    let error = run_stream(
         &executor,
         options.clone(),
         &admission,
@@ -670,7 +670,7 @@ fn long_source_names_respect_prepared_memory_limits_before_capture() {
     options.max_prepared_bytes = 128 * 1024;
     admission.check(count, 2, &options).unwrap();
     let mut feed = stream_feed(&client, &network, batches);
-    let stats = streaming::run_stream(
+    let stats = run_stream(
         &executor,
         options,
         &admission,
@@ -693,7 +693,7 @@ fn stream_releases_bounded_history_and_rotates_only_after_settlement() {
     let executor = executor(&client, &operation);
     let count = batches.len();
     let mut feed = stream_feed(&client, &network, batches);
-    let stats = streaming::run_stream(
+    let stats = run_stream(
         &executor,
         options,
         &admission,
@@ -726,7 +726,7 @@ fn rotation_failure_retains_prior_traffic_and_closes_armed_sources() {
     let executor = executor(&client, &operation);
     let mut feed = stream_feed(&client, &network, batches);
     network.0.lock().unwrap().failed_arms.push(2);
-    let error = streaming::run_stream(
+    let error = run_stream(
         &executor,
         options(&client),
         &admission,

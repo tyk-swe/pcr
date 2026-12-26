@@ -321,7 +321,7 @@ impl NatBehavior {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NatMapping {
     pub records: usize,
-    pub sources: Vec<std::net::SocketAddr>,
+    pub sources: Vec<SocketAddr>,
     pub behavior: NatBehavior,
 }
 

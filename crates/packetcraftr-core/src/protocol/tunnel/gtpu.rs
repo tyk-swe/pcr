@@ -174,7 +174,7 @@ fn extension_chain_len(data: &[u8]) -> Result<usize, &'static str> {
 pub(crate) struct GtpuCodec;
 
 impl Codec for GtpuCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &gtpu_schema().protocol
     }
 

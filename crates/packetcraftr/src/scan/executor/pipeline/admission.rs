@@ -77,11 +77,11 @@ impl AdaptiveAdmission {
     }
 
     pub(in crate::scan) fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        size_of::<Self>()
             .saturating_add(
                 self.interfaces
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<interface::Id>()),
+                    .saturating_mul(size_of::<interface::Id>()),
             )
             .saturating_add(
                 self.interfaces
@@ -157,17 +157,16 @@ fn source_metadata<P: CaptureProviders>() -> usize {
     // Group::new allocates the next Owned<C> array before assignment drops
     // the old group. Include inline custom sessions and field/alignment slack,
     // even though the new session slots are not initialized until arm().
-    let alignment =
-        std::mem::align_of::<CaptureSession<P>>().max(std::mem::align_of::<capture::Source>());
-    let owned = std::mem::size_of::<CaptureSession<P>>()
-        .saturating_add(std::mem::size_of::<capture::Source>())
+    let alignment = align_of::<CaptureSession<P>>().max(align_of::<capture::Source>());
+    let owned = size_of::<CaptureSession<P>>()
+        .saturating_add(size_of::<capture::Source>())
         .saturating_add(alignment.saturating_mul(2))
         .saturating_add(16);
     owned
-        .saturating_add(std::mem::size_of::<capture::Request>())
+        .saturating_add(size_of::<capture::Request>())
         .saturating_mul(2)
-        .saturating_add(std::mem::size_of::<capture::Metadata>())
-        .saturating_add(std::mem::size_of::<interface::Id>().saturating_mul(3))
+        .saturating_add(size_of::<capture::Metadata>())
+        .saturating_add(size_of::<interface::Id>().saturating_mul(3))
         .saturating_add(512)
 }
 
@@ -215,7 +214,7 @@ pub(in crate::scan::executor) fn admit_adaptive<P: PacketProviders, K: Clock>(
                         summary
                             .window
                             .min(capture::MAX_SOURCES)
-                            .saturating_mul(std::mem::size_of::<interface::Id>())
+                            .saturating_mul(size_of::<interface::Id>())
                     } else {
                         0
                     };

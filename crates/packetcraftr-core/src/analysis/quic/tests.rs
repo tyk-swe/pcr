@@ -1789,7 +1789,7 @@ fn quic_buffered_authentication_failures_are_counted_once() {
         if delayed {
             h.collector.append_keylog(keylog(0x1301).as_bytes(), true);
         }
-        let deadline = crate::budget::Deadline::new(Duration::from_secs(30));
+        let deadline = Deadline::new(Duration::from_secs(30));
         h.collector.refresh(&deadline, |_| Ok(())).unwrap();
         let unrelated = format!(
             "CLIENT_TRAFFIC_SECRET_0 {} {}\n",

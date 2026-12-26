@@ -179,12 +179,12 @@ fn is_supported(version: u8, mode: u8) -> bool {
 pub(crate) struct NtpCodec;
 
 impl Codec for NtpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ntp_schema().protocol
     }
 
-    fn accepts_decoded_protocol(&self, protocol: &crate::layer::Id) -> bool {
-        protocol == self.protocol_id() || protocol == &crate::layer::Raw::ID
+    fn accepts_decoded_protocol(&self, protocol: &Id) -> bool {
+        protocol == self.protocol_id() || protocol == &Raw::ID
     }
 
     fn encode(

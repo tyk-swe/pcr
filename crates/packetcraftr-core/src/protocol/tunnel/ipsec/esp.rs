@@ -51,7 +51,7 @@ reflective_layer! {
 pub(crate) struct EspCodec;
 
 impl Codec for EspCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &esp_schema().protocol
     }
 

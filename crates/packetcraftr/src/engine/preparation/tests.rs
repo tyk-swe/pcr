@@ -161,7 +161,7 @@ fn fixture() -> (TestClient, Routes, Interfaces, Transmit) {
     (client, routes, interfaces, tx)
 }
 
-pub(crate) fn client_for_plan() -> Client<impl crate::providers::PacketProviders> {
+pub(crate) fn client_for_plan() -> Client<impl PacketProviders> {
     fixture().0
 }
 fn options() -> Options {
@@ -193,7 +193,7 @@ struct FixedClock {
     wall: std::time::SystemTime,
 }
 
-impl crate::clock::Clock for FixedClock {
+impl Clock for FixedClock {
     type Error = Infallible;
 
     fn now(&self) -> std::time::Instant {
@@ -204,11 +204,7 @@ impl crate::clock::Clock for FixedClock {
         self.wall
     }
 
-    fn sleep(
-        &self,
-        _delay: Duration,
-        _deadline: &packetcraftr_core::budget::Deadline,
-    ) -> Result<(), Self::Error> {
+    fn sleep(&self, _delay: Duration, _deadline: &Deadline) -> Result<(), Self::Error> {
         Ok(())
     }
 }

@@ -59,7 +59,7 @@ reflective_layer! {
 pub(crate) struct MplsCodec;
 
 impl Codec for MplsCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &mpls_schema().protocol
     }
 
@@ -77,12 +77,8 @@ impl Codec for MplsCodec {
 
         let mut diagnostics = Vec::new();
         let expected_bottom = match context.child {
-            Some(child) if child.is_builtin(crate::protocol::BuiltinProtocol::Mpls.id()) => {
-                Some(false)
-            }
-            Some(child) if child.is_builtin(crate::protocol::BuiltinProtocol::Malformed.id()) => {
-                None
-            }
+            Some(child) if child.is_builtin(BuiltinProtocol::Mpls.id()) => Some(false),
+            Some(child) if child.is_builtin(BuiltinProtocol::Malformed.id()) => None,
             _ => Some(true),
         };
         if let Some(expected_bottom) = expected_bottom

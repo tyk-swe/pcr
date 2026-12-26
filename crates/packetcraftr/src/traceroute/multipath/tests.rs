@@ -728,7 +728,7 @@ fn authoritative_matching_rejects_stale_tuple_reply() {
     let current = build(packet::Probe::new(&request, flow, destination(false), 8, 1, 2).packet);
     let tx = packetcraftr_netio::transmit::Submission::start()
         .complete(current.bytes.len(), current.bytes.clone());
-    let sent = vec![std::sync::Arc::new(
+    let sent = vec![Arc::new(
         SentPacket::try_new(current, materialized(false), tx).unwrap(),
     )];
     let delayed = quote(&old, destination(false), false, usize::MAX - 40);
@@ -748,7 +748,7 @@ fn authoritative_matching_rejects_stale_tuple_reply() {
             .process(
                 packetcraftr_netio::capture::Captured::new(
                     delayed.frame.clone(),
-                    Some(std::time::Instant::now()),
+                    Some(Instant::now()),
                 ),
                 crate::exchange::ProcessContext {
                     registry: &registry,

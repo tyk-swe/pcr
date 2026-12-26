@@ -272,7 +272,7 @@ mod tests {
 
     fn evidence(response: Option<Frame>, sequence: u64, port: u16) -> ProbeEvidence {
         ProbeEvidence {
-            measurement: scan::Measurement::Response(Reply::TcpSynAck),
+            measurement: Measurement::Response(Reply::TcpSynAck),
             sequence,
             stage: Stage::Scan,
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
@@ -334,7 +334,7 @@ mod tests {
             counts: Default::default(),
             retained_evidence_bytes: 0,
             stats: Stats::default(),
-            rtt: crate::scan::Rtt {
+            rtt: scan::Rtt {
                 sent: 2,
                 ..Default::default()
             },

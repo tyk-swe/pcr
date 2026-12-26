@@ -74,7 +74,7 @@ fn parse_error_exit(context: &Context, error: &clap::Error) -> ExitCode {
         None => crate::invocation::StreamEncoder::unattributed(std::io::stdout()),
     };
     let invocation = &crate::invocation::Invocation::new(
-        crate::output::contract::Format::Text,
+        output::contract::Format::Text,
         stream,
         None,
         Default::default(),

@@ -176,7 +176,7 @@ pub(super) fn check_prepared_descriptions(
     let probes_per_target = endpoints.len().saturating_mul(request.attempts as usize);
     let batch_bytes = targets.iter().fold(0usize, |bytes, target| {
         bytes.saturating_add(
-            (std::mem::size_of::<Batch<Probe>>() + std::mem::size_of::<Probe>())
+            (size_of::<Batch<Probe>>() + size_of::<Probe>())
                 .saturating_add(target.scope_bytes())
                 .saturating_mul(probes_per_target),
         )

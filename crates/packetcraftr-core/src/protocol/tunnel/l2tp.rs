@@ -41,7 +41,7 @@ reflective_layer! {
 pub(crate) struct L2tpv3Codec;
 
 impl Codec for L2tpv3Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &l2tpv3_schema().protocol
     }
 

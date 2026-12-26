@@ -205,7 +205,7 @@ fn prepare(
         &invocation.control,
         &mut input,
         capture_limits,
-        capture::Limits {
+        Limits {
             max_frames: limits.max_source_frames,
             max_bytes: capture_limits.reader_bounds().max_decoded_bytes,
         },
@@ -240,7 +240,7 @@ fn replay_plan_summary(
     policy: &packetcraftr::policy::Policy,
     timing: &packetcraftr::replay::Timing,
     fallback: &Option<route::Interface>,
-    reader: &mut capture::Reader<io::BufReader<std::fs::File>>,
+    reader: &mut Reader<io::BufReader<std::fs::File>>,
 ) -> Result<crate::system::PlanSummary, CliError> {
     use sha2::{Digest, Sha256};
 
@@ -363,7 +363,7 @@ struct CaptureSettings {
 fn drive<P, K, R>(
     client: &packetcraftr::Client<P, K>,
     request: Request<R>,
-    sink: impl packetcraftr::Sink<Event, Ack = ()>,
+    sink: impl Sink<Event, Ack = ()>,
 ) -> Result<packetcraftr::replay::Report, CliError>
 where
     P: PacketProviders,

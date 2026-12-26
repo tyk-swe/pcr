@@ -246,7 +246,7 @@ impl Codec for DnsCodec {
         input: Bytes,
         context: &DecodeContext<'_>,
     ) -> Result<Decoded, crate::codec::Error> {
-        if context.parent == Some(crate::protocol::BuiltinProtocol::Tcp.id()) {
+        if context.parent == Some(BuiltinProtocol::Tcp.id()) {
             let mut failure = None;
             let parsed = input
                 .get(..2)
@@ -275,7 +275,7 @@ impl Codec for DnsCodec {
                     consumed,
                     payload_len: remaining,
                     next: if remaining > 0 {
-                        vec![crate::registry::Discriminator(0)]
+                        vec![Discriminator(0)]
                     } else {
                         Vec::new()
                     },

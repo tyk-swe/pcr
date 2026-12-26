@@ -163,7 +163,7 @@ struct Chunk {
 }
 impl Chunk {
     fn charge(length: usize) -> usize {
-        length * 2 + 2 * std::mem::size_of::<Self>()
+        length * 2 + 2 * size_of::<Self>()
     }
 }
 type Connection = (u64, u64);

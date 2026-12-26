@@ -152,7 +152,7 @@ pub(super) fn run(invocation: &crate::invocation::Invocation, args: Args) -> Res
     let files = args
         .write
         .map(|path| {
-            files::Files::new(
+            Files::new(
                 invocation,
                 files::Options {
                     path,

@@ -148,7 +148,7 @@ where
 }
 
 impl Codec for HopByHopCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &hop_schema().protocol
     }
 
@@ -201,7 +201,7 @@ impl Codec for HopByHopCodec {
 }
 
 impl Codec for DestinationOptionsCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &destination_schema().protocol
     }
 

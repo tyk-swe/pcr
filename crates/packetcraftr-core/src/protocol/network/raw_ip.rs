@@ -19,11 +19,11 @@ const NAME: &str = BuiltinProtocol::RawIp.as_str();
 pub(crate) struct RawIpCodec;
 
 impl Codec for RawIpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
-        const PROTOCOL: &crate::layer::Id = &Id::new(NAME);
+    fn protocol_id(&self) -> &'static Id {
+        const PROTOCOL: &Id = &Id::new(NAME);
         PROTOCOL
     }
-    fn accepts_decoded_protocol(&self, protocol: &crate::layer::Id) -> bool {
+    fn accepts_decoded_protocol(&self, protocol: &Id) -> bool {
         protocol == &BuiltinProtocol::Ipv4.id() || protocol == &BuiltinProtocol::Ipv6.id()
     }
     fn encode(

@@ -16,10 +16,9 @@ use crate::{
 };
 
 impl Tls {
-    fn set_hello(&mut self, value: field::Value) -> Result<(), crate::field::Error> {
+    fn set_hello(&mut self, value: field::Value) -> Result<(), field::Error> {
         let hello = Hello::from_value(value)?;
-        let replacement = Self::try_from(hello)
-            .map_err(|_| crate::protocol::common::out_of_range(tls_schema(), "hello"))?;
+        let replacement = Self::try_from(hello).map_err(|_| out_of_range(tls_schema(), "hello"))?;
         *self = replacement;
         Ok(())
     }

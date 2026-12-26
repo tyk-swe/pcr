@@ -449,13 +449,11 @@ fn persist_open_and_output_directory_keep_bound_directory_and_inode() {
             replace_directory(&directory, &moved);
 
             let error = bound
-                .stage(&invocation(), std::ffi::OsStr::new("nested/a.pcap"))
+                .stage(&invocation(), OsStr::new("nested/a.pcap"))
                 .unwrap_err();
             assert!(error.message.contains("single file name"));
 
-            let mut file = bound
-                .stage(&invocation(), std::ffi::OsStr::new("slot.pcap"))
-                .unwrap();
+            let mut file = bound.stage(&invocation(), OsStr::new("slot.pcap")).unwrap();
             file.as_file_mut().write_all(b"initial").unwrap();
             let expected = staged_identity(&mut file);
             let (published, mut handle) = file.persist_open().unwrap();

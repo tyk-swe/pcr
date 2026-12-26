@@ -92,7 +92,7 @@ reflective_layer! {
 pub(crate) struct Ipv4Codec;
 
 impl Codec for Ipv4Codec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ipv4_schema().protocol
     }
 

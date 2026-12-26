@@ -58,32 +58,28 @@ fn isolated_cache_retains_parent_worker_charges() {
 
 #[derive(Clone)]
 struct FixedClock {
-    wall: std::time::SystemTime,
+    wall: SystemTime,
 }
 
-impl crate::clock::Clock for FixedClock {
+impl Clock for FixedClock {
     type Error = std::convert::Infallible;
 
     fn now(&self) -> Instant {
         Instant::now()
     }
 
-    fn wall_now(&self) -> std::time::SystemTime {
+    fn wall_now(&self) -> SystemTime {
         self.wall
     }
 
-    fn sleep(
-        &self,
-        _delay: Duration,
-        _deadline: &packetcraftr_core::budget::Deadline,
-    ) -> Result<(), Self::Error> {
+    fn sleep(&self, _delay: Duration, _deadline: &Deadline) -> Result<(), Self::Error> {
         Ok(())
     }
 }
 
 #[test]
 fn isolated_children_retain_the_admission_instant() {
-    let wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(123);
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(123);
     let client = Client::new(Arc::new(Registry::default()), Policy::default(), ())
         .with_clock(FixedClock { wall });
     let operation = Operation::new(&client, Duration::from_secs(5));

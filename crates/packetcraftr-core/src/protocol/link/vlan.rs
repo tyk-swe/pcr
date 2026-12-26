@@ -170,7 +170,7 @@ fn decode_vlan(
 }
 
 impl Codec for VlanCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &vlan_schema().protocol
     }
 
@@ -239,7 +239,7 @@ impl Codec for VlanCodec {
 }
 
 impl Codec for Vlan8021adCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &vlan_ad_schema().protocol
     }
 

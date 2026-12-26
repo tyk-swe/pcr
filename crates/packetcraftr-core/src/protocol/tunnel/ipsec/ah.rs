@@ -84,7 +84,7 @@ reflective_layer! {
 pub(crate) struct AhCodec;
 
 impl Codec for AhCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ah_schema().protocol
     }
 
@@ -178,10 +178,9 @@ impl Codec for AhCodec {
             return Err(truncated(NAME, AH_FIXED_LEN, input.len()));
         };
         let payload_length = fixed[1];
-        let Some(header_len) = crate::protocol::headers::ipv6_extension_header_length(
-            crate::protocol::network::ip_protocol::AH,
-            payload_length,
-        ) else {
+        let Some(header_len) =
+            crate::protocol::headers::ipv6_extension_header_length(ip_protocol::AH, payload_length)
+        else {
             return Err(invalid(
                 NAME,
                 format!("payload length {payload_length} is below the fixed header"),

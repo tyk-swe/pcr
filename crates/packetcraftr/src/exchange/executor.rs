@@ -109,7 +109,7 @@ pub(crate) struct Transaction<C: Session> {
 }
 
 impl<C: Session> Transaction<C> {
-    pub(crate) fn new(registry: Arc<Registry>, capture: C, prepared: super::Prepared) -> Self {
+    pub(crate) fn new(registry: Arc<Registry>, capture: C, prepared: Prepared) -> Self {
         let request_count = prepared.packets.len();
         Self {
             dissector: Dissector::new(Arc::clone(&registry)),
@@ -144,7 +144,7 @@ impl<C: Session> Transaction<C> {
     >
     where
         T: transmit::Provider + ?Sized,
-        F: FnMut(super::Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
+        F: FnMut(Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
     {
         let transmitter = transmit.session();
         let operation = self.run(
@@ -177,7 +177,7 @@ impl<C: Session> Transaction<C> {
     ) -> Result<(), OperationError>
     where
         T: transmit::Provider + ?Sized,
-        F: FnMut(super::Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
+        F: FnMut(Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
     {
         self.await_capture_readiness()?;
         if self.send_requests(transmit, workflow_matcher, stop_predicate, emit)?
@@ -296,7 +296,7 @@ impl<C: Session> Transaction<C> {
 
     pub(super) fn finalize_exchange<F>(mut self, emit: &mut F) -> Result<Report, Error>
     where
-        F: FnMut(super::Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
+        F: FnMut(Event) -> Result<(), packetcraftr_core::error::BoundaryError>,
     {
         let capture_statistics = self.capture.inner.stats();
         capture_statistics.validate()?;
@@ -306,7 +306,7 @@ impl<C: Session> Transaction<C> {
         self.publish_diagnostics(emit)
             .map_err(OperationError::into_error)?;
         for request_index in &unanswered {
-            emit(super::Event::Unanswered {
+            emit(Event::Unanswered {
                 request_index: *request_index,
             })
             .map_err(|source| Error::Output {
@@ -375,6 +375,6 @@ impl<C: Session> Transaction<C> {
 }
 
 /// Never aborts while accounting for emitted traffic: an overflowing total is reported saturated.
-fn sent_bytes(sent: &[std::sync::Arc<crate::evidence::SentPacket>]) -> u64 {
-    crate::evidence::total_bytes_sent(sent.iter().map(std::sync::Arc::as_ref)).unwrap_or(u64::MAX)
+fn sent_bytes(sent: &[Arc<crate::evidence::SentPacket>]) -> u64 {
+    crate::evidence::total_bytes_sent(sent.iter().map(Arc::as_ref)).unwrap_or(u64::MAX)
 }

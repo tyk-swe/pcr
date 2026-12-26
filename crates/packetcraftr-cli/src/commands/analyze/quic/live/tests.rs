@@ -152,11 +152,8 @@ fn capture(
         max_output_bytes.unwrap_or(args.max_application_output_bytes);
     let cancellation = Cancellation::default();
     let invocation = Invocation::new(
-        crate::output::contract::Format::Json,
-        crate::invocation::StreamEncoder::new(
-            crate::output::contract::Command::Quic,
-            std::io::sink(),
-        ),
+        output::contract::Format::Json,
+        crate::invocation::StreamEncoder::new(output::contract::Command::Quic, std::io::sink()),
         Some(Duration::from_secs(30)),
         cancellation.clone(),
         None,
@@ -295,11 +292,8 @@ fn quic_exports_remain_in_the_directory_selected_before_input() {
     let original = root.path().join("original");
     std::fs::create_dir(&requested).unwrap();
     let invocation = Invocation::new(
-        crate::output::contract::Format::Text,
-        crate::invocation::StreamEncoder::new(
-            crate::output::contract::Command::Quic,
-            std::io::sink(),
-        ),
+        output::contract::Format::Text,
+        crate::invocation::StreamEncoder::new(output::contract::Command::Quic, std::io::sink()),
         None,
         Cancellation::default(),
         None,

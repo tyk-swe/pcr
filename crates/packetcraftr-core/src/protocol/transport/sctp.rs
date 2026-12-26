@@ -78,7 +78,7 @@ reflective_layer! {
 pub(crate) struct SctpCodec;
 
 impl Codec for SctpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &sctp_schema().protocol
     }
 

@@ -53,8 +53,7 @@ pub(crate) fn validate_sent_byte_accounting(
     sent: &[SentPacket],
     reported: u64,
 ) -> Result<(), evidence::Error> {
-    let actual =
-        crate::evidence::total_bytes_sent(sent).ok_or(evidence::Error::SentByteCountOverflow)?;
+    let actual = evidence::total_bytes_sent(sent).ok_or(evidence::Error::SentByteCountOverflow)?;
     if reported != actual {
         return Err(evidence::Error::SentByteCountMismatch { reported, actual });
     }

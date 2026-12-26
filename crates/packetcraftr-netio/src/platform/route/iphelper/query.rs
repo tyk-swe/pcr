@@ -136,7 +136,7 @@ fn constrain_interface(
 }
 
 impl InterfaceCandidate for WindowsAdapter {
-    fn interface(&self) -> &crate::interface::Info {
+    fn interface(&self) -> &interface::Info {
         &self.interface
     }
 }

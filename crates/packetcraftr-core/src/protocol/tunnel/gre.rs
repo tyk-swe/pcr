@@ -79,7 +79,7 @@ reflective_layer! {
 pub(crate) struct GreCodec;
 
 impl Codec for GreCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &gre_schema().protocol
     }
 

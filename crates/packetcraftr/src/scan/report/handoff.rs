@@ -77,8 +77,8 @@ impl Endpoint {
     pub fn identify_endpoint(&self) -> Option<identify::Endpoint> {
         let state = self.inference.as_ref()?.state?;
         let transport = match self.endpoint.transport() {
-            probe::Transport::Tcp if state == State::Open => identify::Transport::Tcp,
-            probe::Transport::Udp if matches!(state, State::Open | State::OpenOrFiltered) => {
+            Transport::Tcp if state == State::Open => identify::Transport::Tcp,
+            Transport::Udp if matches!(state, State::Open | State::OpenOrFiltered) => {
                 identify::Transport::Udp
             }
             _ => return None,

@@ -99,7 +99,7 @@ fn is_interface_broadcast(destination: IpAddr, interface: &interface::Info) -> b
     let IpAddr::V4(destination) = destination else {
         return false;
     };
-    if destination == std::net::Ipv4Addr::BROADCAST {
+    if destination == Ipv4Addr::BROADCAST {
         return true;
     }
     interface.flags.broadcast

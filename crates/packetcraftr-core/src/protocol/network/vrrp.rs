@@ -95,11 +95,7 @@ fn addresses_value(addresses: &[IpAddr]) -> field::Value {
     )
 }
 
-fn set_addresses(
-    layer: &mut Vrrp,
-    value: field::Value,
-    name: &str,
-) -> Result<(), crate::field::Error> {
+fn set_addresses(layer: &mut Vrrp, value: field::Value, name: &str) -> Result<(), field::Error> {
     let field::Value::List(values) = value else {
         return Err(wrong_type(vrrp_schema(), name, "list"));
     };
@@ -120,11 +116,7 @@ fn set_addresses(
     Ok(())
 }
 
-fn set_auth_data(
-    layer: &mut Vrrp,
-    value: field::Value,
-    name: &str,
-) -> Result<(), crate::field::Error> {
+fn set_auth_data(layer: &mut Vrrp, value: field::Value, name: &str) -> Result<(), field::Error> {
     let field::Value::Bytes(bytes) = value else {
         return Err(wrong_type(vrrp_schema(), name, "bytes"));
     };
@@ -248,12 +240,12 @@ fn read_address(bytes: &[u8], ipv6: bool) -> Option<IpAddr> {
 pub(crate) struct VrrpCodec;
 
 impl Codec for VrrpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &vrrp_schema().protocol
     }
 
-    fn accepts_decoded_protocol(&self, protocol: &crate::layer::Id) -> bool {
-        protocol == self.protocol_id() || protocol == &crate::layer::Raw::ID
+    fn accepts_decoded_protocol(&self, protocol: &Id) -> bool {
+        protocol == self.protocol_id() || protocol == &Raw::ID
     }
 
     fn encode(

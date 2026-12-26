@@ -75,7 +75,7 @@ reflective_layer! {
 pub(crate) struct PppoeCodec;
 
 impl Codec for PppoeCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &pppoe_schema().protocol
     }
 
@@ -217,8 +217,8 @@ fn validate_stage(
         )?;
     }
     let expected_stage = match context.child {
-        Some(child) if child.is_builtin(crate::protocol::BuiltinProtocol::Ppp.id()) => Some(0_u8),
-        Some(child) if child.is_builtin(crate::protocol::BuiltinProtocol::Malformed.id()) => None,
+        Some(child) if child.is_builtin(BuiltinProtocol::Ppp.id()) => Some(0_u8),
+        Some(child) if child.is_builtin(BuiltinProtocol::Malformed.id()) => None,
         _ => Some(1),
     };
     if let Some(expected) = expected_stage
@@ -300,7 +300,7 @@ reflective_layer! {
 pub(crate) struct PppCodec;
 
 impl Codec for PppCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &ppp_schema().protocol
     }
 

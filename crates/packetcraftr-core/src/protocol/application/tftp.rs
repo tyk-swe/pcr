@@ -324,12 +324,12 @@ fn encode_options(
 pub(crate) struct TftpCodec;
 
 impl Codec for TftpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &tftp_schema().protocol
     }
 
-    fn accepts_decoded_protocol(&self, protocol: &crate::layer::Id) -> bool {
-        protocol == self.protocol_id() || protocol == &crate::layer::Raw::ID
+    fn accepts_decoded_protocol(&self, protocol: &Id) -> bool {
+        protocol == self.protocol_id() || protocol == &Raw::ID
     }
 
     fn encode(

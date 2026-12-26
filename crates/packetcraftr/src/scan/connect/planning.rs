@@ -76,7 +76,7 @@ pub(super) fn planned<A: Authorizer + ResolveTarget>(
             let count = discovery_count.checked_add(scan_count).ok_or_else(|| {
                 invalid("probes", usize::MAX, "probe-count arithmetic overflowed")
             })?;
-            crate::probe::check_probe_count::<Error>(count, request.limits.max_probes)?;
+            probe::check_probe_count::<Error>(count, request.limits.max_probes)?;
             let delay = rate_delay::<Error>("probes_per_second", 1, request.probes_per_second)?;
             let stage_pause = if discovery_count > 0 && scan_count > 0 {
                 delay
@@ -100,10 +100,7 @@ pub(super) fn planned<A: Authorizer + ResolveTarget>(
                 actual: Duration::MAX,
                 limit: request.limits.max_duration,
             })?;
-            crate::probe::check_probe_duration::<Error>(
-                planned_duration,
-                request.limits.max_duration,
-            )?;
+            probe::check_probe_duration::<Error>(planned_duration, request.limits.max_duration)?;
             // Discovery may leave any target to the scan stage, so the
             // operation covers every target on every port of either stage.
             let every_port = authorization_ports(&discovery, &ports);
@@ -123,16 +120,15 @@ pub(super) fn planned<A: Authorizer + ResolveTarget>(
                 .saturating_add(
                     targets
                         .saturating_mul(every_port.len())
-                        .saturating_mul(std::mem::size_of::<SocketAddr>()),
+                        .saturating_mul(size_of::<SocketAddr>()),
                 )
                 .saturating_add(
                     targets
-                        .saturating_mul(std::mem::size_of::<SelectedAddress>())
+                        .saturating_mul(size_of::<SelectedAddress>())
                         .saturating_mul(2),
                 )
                 .saturating_add(
-                    (discovery.len().saturating_add(ports.len()))
-                        .saturating_mul(std::mem::size_of::<u16>()),
+                    (discovery.len().saturating_add(ports.len())).saturating_mul(size_of::<u16>()),
                 )
                 .saturating_add(effective.saturating_mul(active_size));
             if charge > request.limits.max_prepared_bytes {
@@ -240,7 +236,7 @@ impl<'a> StagePlan<'a> {
     }
 }
 
-fn socket_endpoint(selected: &crate::target::SelectedAddress, port: u16) -> SocketAddr {
+fn socket_endpoint(selected: &SelectedAddress, port: u16) -> SocketAddr {
     match (selected.address, &selected.scope) {
         (IpAddr::V6(address), Some(scope)) => SocketAddr::V6(std::net::SocketAddrV6::new(
             address,

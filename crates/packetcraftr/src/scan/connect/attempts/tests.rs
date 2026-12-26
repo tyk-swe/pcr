@@ -48,7 +48,7 @@ fn local_deadline_prevents_control_and_port_inference() {
 #[derive(Clone, Copy)]
 struct Peer(Option<SocketAddr>);
 
-impl tcp::Provider for Peer {
+impl Provider for Peer {
     type Stream = Self;
 
     fn connect(&self, _: SocketAddr, _: &Deadline) -> Result<Self, tcp::Error> {

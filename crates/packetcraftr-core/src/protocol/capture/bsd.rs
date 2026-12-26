@@ -134,7 +134,7 @@ pub(crate) fn validate_family_binding(
 }
 
 impl Codec for BsdNullCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &null_schema().protocol
     }
 
@@ -172,7 +172,7 @@ impl Codec for BsdNullCodec {
 }
 
 impl Codec for BsdLoopCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &loop_schema().protocol
     }
 

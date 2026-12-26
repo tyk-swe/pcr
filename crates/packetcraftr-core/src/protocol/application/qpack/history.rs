@@ -123,7 +123,7 @@ impl History {
     fn insert(&mut self, field: Field, work: &mut Work<'_>) -> Result<(), Failure> {
         let bytes = field.size();
         let target = self.capacity.checked_sub(bytes).ok_or(Failure::Invalid)?;
-        let charge = bytes + 2 * std::mem::size_of::<Entry>();
+        let charge = bytes + 2 * size_of::<Entry>();
         let used = self
             .history_bytes
             .checked_add(charge)

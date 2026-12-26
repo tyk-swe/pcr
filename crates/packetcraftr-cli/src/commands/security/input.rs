@@ -556,7 +556,7 @@ mod tests {
 
     fn current_hunt() -> Vec<u8> {
         std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../examples/documents/output-hunt-success.json"),
         )
         .unwrap()
@@ -677,7 +677,7 @@ mod tests {
     fn engagement_results_are_summarized_not_copied() {
         let read_example = |name: &str| {
             std::fs::read(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../examples/documents")
                     .join(name),
             )

@@ -43,7 +43,7 @@ where
             crate::engine::operation::Operation::new(self, scan.limits.max_duration)
                 .with_neighbor_mode(crate::engine::operation::NeighborMode::Authorized);
         if lookup.is_some() {
-            operation = crate::scan::NeighborBounds::authorize(&scan, operation)?;
+            operation = scan::NeighborBounds::authorize(&scan, operation)?;
         }
         let started = self.now();
         let mut sink = sink;
@@ -169,7 +169,7 @@ where
             .as_ref()
             .is_some_and(|reverse| reverse.transport != crate::dns::TransportMode::Tcp)
         {
-            operation = crate::scan::NeighborBounds::authorize(&scan, operation)?;
+            operation = scan::NeighborBounds::authorize(&scan, operation)?;
         }
         let started = self.now();
         // Probe events stream as they settle; the tracker keeps only what

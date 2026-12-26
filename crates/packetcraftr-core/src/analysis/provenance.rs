@@ -126,7 +126,7 @@ impl SourceSet {
                 limit: self.0.lease.budget.limit,
             })?;
         let charge = capacity
-            .checked_mul(std::mem::size_of::<SourceFrame>())
+            .checked_mul(size_of::<SourceFrame>())
             .and_then(|n| n.checked_add(256))
             .ok_or(Error::Limit {
                 limit: self.0.lease.budget.limit,
@@ -271,7 +271,7 @@ impl Accumulator {
     pub(crate) fn snapshot(&self) -> Result<SourceSet, Error> {
         let capacity = self.frames.len();
         let charge = capacity
-            .checked_mul(std::mem::size_of::<SourceFrame>())
+            .checked_mul(size_of::<SourceFrame>())
             .and_then(|n| n.checked_add(256))
             .ok_or(Error::Limit {
                 limit: self.lease.budget.limit,
@@ -344,9 +344,7 @@ impl Tracker {
     }
 
     pub(crate) fn single(&self, source: SourceFrame) -> Result<SourceSet, Error> {
-        let lease = self
-            .budget
-            .reserve(256 + std::mem::size_of::<SourceFrame>())?;
+        let lease = self.budget.reserve(256 + size_of::<SourceFrame>())?;
         Ok(SourceSet(Arc::new(Data {
             frames: vec![source],
             lease,

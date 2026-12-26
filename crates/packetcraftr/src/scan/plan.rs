@@ -28,7 +28,7 @@ pub struct Probe {
     pub udp_profile: Option<std::sync::Arc<super::profile::UdpProfile>>,
 }
 
-impl crate::probe::runner::Sequenced for Probe {
+impl probe::runner::Sequenced for Probe {
     fn sequence(&self) -> u64 {
         self.sequence
     }

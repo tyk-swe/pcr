@@ -237,14 +237,12 @@ fn execute_offline(
                 crate::publication::emit_published(
                     invocation,
                     crate::output::contract::Command::Fuzz,
-                    crate::output::envelope::Published::<output::Report>::try_from(report)
-                        .map_err(CliError::classified)?,
+                    Published::<output::Report>::try_from(report).map_err(CliError::classified)?,
                 )
             } else {
                 rendering::render_text(
                     invocation,
-                    crate::output::envelope::Published::try_from(report)
-                        .map_err(CliError::classified)?,
+                    Published::try_from(report).map_err(CliError::classified)?,
                     stream.presentation(),
                 )
             }
@@ -277,8 +275,8 @@ fn execute_live(
         rendering::render_live_complete,
         |collector: packetcraftr::fuzz::Collector, report| Ok(collector.finish(report)),
         |report| {
-            let published = crate::output::envelope::Published::<output::Report>::try_from(report)
-                .map_err(CliError::classified)?;
+            let published =
+                Published::<output::Report>::try_from(report).map_err(CliError::classified)?;
             if format == Format::Json {
                 crate::publication::emit_published(
                     invocation,

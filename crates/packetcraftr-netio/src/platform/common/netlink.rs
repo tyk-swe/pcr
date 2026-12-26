@@ -29,7 +29,7 @@ use crate::{
 };
 
 // Namespace services are a bounded cache, rather than immortal historical work.
-const RESIDENT_CAPACITY: usize = crate::workers::CONTROL_CAPACITY;
+const RESIDENT_CAPACITY: usize = workers::CONTROL_CAPACITY;
 
 mod inbox;
 

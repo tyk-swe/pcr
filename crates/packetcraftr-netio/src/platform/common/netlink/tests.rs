@@ -164,7 +164,7 @@ fn retired_identities_release_capacity_and_headroom() {
         )
         .unwrap();
         let (respond, reply) = mpsc::sync_channel(1);
-        let mut request = self::request();
+        let mut request = request();
         request.respond = respond;
         assert!(
             inbox

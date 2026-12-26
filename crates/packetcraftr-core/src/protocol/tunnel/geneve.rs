@@ -115,7 +115,7 @@ fn nonzero_reserved_field(reserved1: u8, reserved2: u8) -> Option<&'static str> 
 pub(crate) struct GeneveCodec;
 
 impl Codec for GeneveCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &geneve_schema().protocol
     }
 

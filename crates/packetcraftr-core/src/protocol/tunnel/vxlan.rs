@@ -68,7 +68,7 @@ fn nonzero_reserved_field(reserved1: u32, reserved2: u8) -> Option<&'static str>
 pub(crate) struct VxlanCodec;
 
 impl Codec for VxlanCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &vxlan_schema().protocol
     }
 

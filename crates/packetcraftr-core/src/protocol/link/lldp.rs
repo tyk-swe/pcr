@@ -178,7 +178,7 @@ fn scan(chain: &[u8]) -> Scan {
 pub(crate) struct LldpCodec;
 
 impl Codec for LldpCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &lldp_schema().protocol
     }
 

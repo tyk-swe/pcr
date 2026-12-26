@@ -244,7 +244,7 @@ fn display_len(value: impl std::fmt::Display) -> usize {
     use std::fmt::Write;
 
     struct Counter(usize);
-    impl std::fmt::Write for Counter {
+    impl Write for Counter {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
             self.0 += text.len();
             Ok(())

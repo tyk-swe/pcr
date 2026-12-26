@@ -71,7 +71,7 @@ reflective_layer! {
 pub(crate) struct LlcCodec;
 
 impl Codec for LlcCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &llc_schema().protocol
     }
 
@@ -220,7 +220,7 @@ pub(crate) const fn snap_discriminator(oui: u32, protocol_id: u16) -> u64 {
 pub(crate) struct SnapCodec;
 
 impl Codec for SnapCodec {
-    fn protocol_id(&self) -> &'static crate::layer::Id {
+    fn protocol_id(&self) -> &'static Id {
         &snap_schema().protocol
     }
 
